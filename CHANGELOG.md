@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   instead of glibc malloc, so GLT sampler worker processes return freed memory to the OS rather than growing for the
   whole job. Set `LD_PRELOAD=` (empty) in the container environment to go back to glibc malloc. The Dataflow image is
   unchanged by @kmontemayor2-sc
+- Store the compact CSR row pointers (`indptr`) as int32 when the partition's edge count for an edge type fits, in both
+  the rank-local and the full-range row layout, halving the one array sized by the node-id range. Add
+  `0003-glt-int32-indptr.patch` so the GLT build reads it; samplers it does not cover reject int32 rows with an error.
+  Anything that reads `Topology.indptr` must not assume int64 by @mkolodner-sc
 
 ## [0.4.0] - Nov 19, 2026
 
