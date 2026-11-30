@@ -37,8 +37,10 @@ torch::Tensor smallEdgeIds() {
     return torch::tensor(std::vector<int64_t>{0, 1, 2, 3, 4, 5}, torch::kLong);
 }
 
-RegisteredCsr smallCsr(bool withEdge, torch::ScalarType indexDtype = torch::kLong) {
-    return RegisteredCsr{smallIndptr(), smallIndices(indexDtype), smallEdgeIds(), kOffset, withEdge};
+RegisteredCsr smallCsr(bool withEdge,
+                       torch::ScalarType indexDtype = torch::kLong,
+                       torch::ScalarType indptrDtype = torch::kLong) {
+    return RegisteredCsr{smallIndptr().to(indptrDtype), smallIndices(indexDtype), smallEdgeIds(), kOffset, withEdge};
 }
 
 torch::Tensor ids(const std::vector<int64_t>& values) {
@@ -97,16 +99,22 @@ TEST(NeighborLookupTest, IdsOutsideThePartitionHaveNoNeighbors) {
     EXPECT_EQ(toVector(*edgeIds), (Vec{0, 1, 2}));
 }
 
-TEST(NeighborLookupTest, Int32IndicesGiveTheSameReplyAsInt64Indices) {
+TEST(NeighborLookupTest, Int32IndicesAndRowPointersGiveTheSameReplyAsInt64) {
     const std::vector<int64_t> requested{100, 103, 101, 102};
     auto [neighbors64, counts64, edgeIds64] = lookupNeighbors(smallCsr(true, torch::kLong), ids(requested), 10);
-    auto [neighbors32, counts32, edgeIds32] = lookupNeighbors(smallCsr(true, torch::kInt), ids(requested), 10);
 
-    EXPECT_EQ(neighbors32.scalar_type(), torch::kInt64);
-    EXPECT_EQ(toVector(neighbors32), toVector(neighbors64));
-    EXPECT_EQ(toVector(counts32), toVector(counts64));
-    ASSERT_TRUE(edgeIds32.has_value());
-    EXPECT_EQ(toVector(*edgeIds32), toVector(*edgeIds64));
+    for (const torch::ScalarType indexDtype : {torch::kLong, torch::kInt}) {
+        for (const torch::ScalarType indptrDtype : {torch::kLong, torch::kInt}) {
+            auto [neighbors, counts, edgeIds] =
+                lookupNeighbors(smallCsr(true, indexDtype, indptrDtype), ids(requested), 10);
+
+            EXPECT_EQ(neighbors.scalar_type(), torch::kInt64);
+            EXPECT_EQ(toVector(neighbors), toVector(neighbors64));
+            EXPECT_EQ(toVector(counts), toVector(counts64));
+            ASSERT_TRUE(edgeIds.has_value());
+            EXPECT_EQ(toVector(*edgeIds), toVector(*edgeIds64));
+        }
+    }
 }
 
 TEST(NeighborLookupTest, NegativeOrHugeReqNumReturnsEveryNeighbor) {
@@ -127,24 +135,27 @@ TEST(NeighborLookupTest, LongRowsAreSubSampledWithMatchingEdgeIds) {
         neighborValues.push_back(1000 + position);
         edgeIdValues.push_back(5000 + position);
     }
-    const RegisteredCsr csr{torch::tensor(std::vector<int64_t>{0, 50}, torch::kLong),
-                            torch::tensor(neighborValues, torch::kLong),
-                            torch::tensor(edgeIdValues, torch::kLong),
-                            /*compressedIdOffset=*/0,
-                            /*withEdge=*/true};
+    // The sub-sample path reads the row pointers for the degree, so cover both row-pointer widths.
+    for (const torch::ScalarType indptrDtype : {torch::kLong, torch::kInt}) {
+        const RegisteredCsr csr{torch::tensor(std::vector<int64_t>{0, 50}, torch::kLong).to(indptrDtype),
+                                torch::tensor(neighborValues, torch::kLong),
+                                torch::tensor(edgeIdValues, torch::kLong),
+                                /*compressedIdOffset=*/0,
+                                /*withEdge=*/true};
 
-    auto [neighbors, counts, edgeIds] = lookupNeighbors(csr, ids({0}), /*reqNum=*/8);
+        auto [neighbors, counts, edgeIds] = lookupNeighbors(csr, ids({0}), /*reqNum=*/8);
 
-    EXPECT_EQ(toVector(counts), (Vec{8}));
-    ASSERT_EQ(neighbors.numel(), 8);
-    ASSERT_TRUE(edgeIds.has_value());
-    const Vec sampledNeighbors = toVector(neighbors);
-    const Vec sampledEdgeIds = toVector(*edgeIds);
-    for (size_t i = 0; i < sampledNeighbors.size(); ++i) {
-        EXPECT_GE(sampledNeighbors[i], 1000);
-        EXPECT_LT(sampledNeighbors[i], 1050);
-        // The edge id must come from the same position as the neighbor.
-        EXPECT_EQ(sampledEdgeIds[i] - 5000, sampledNeighbors[i] - 1000);
+        EXPECT_EQ(toVector(counts), (Vec{8}));
+        ASSERT_EQ(neighbors.numel(), 8);
+        ASSERT_TRUE(edgeIds.has_value());
+        const Vec sampledNeighbors = toVector(neighbors);
+        const Vec sampledEdgeIds = toVector(*edgeIds);
+        for (size_t i = 0; i < sampledNeighbors.size(); ++i) {
+            EXPECT_GE(sampledNeighbors[i], 1000);
+            EXPECT_LT(sampledNeighbors[i], 1050);
+            // The edge id must come from the same position as the neighbor.
+            EXPECT_EQ(sampledEdgeIds[i] - 5000, sampledNeighbors[i] - 1000);
+        }
     }
 }
 
@@ -274,10 +285,13 @@ TEST(NeighborLookupTest, RegisterCsrRejectsInvalidInputs) {
     const torch::Tensor indices = smallIndices(torch::kLong);
     const std::string edgeType = "follows";
 
-    // indptr must be int64.
+    // indptr must be int32 or int64.
     EXPECT_THROW(
-        registerCsr(kSamplerForValidation, edgeType, smallIndptr().to(torch::kInt), indices, std::nullopt, 0, false),
+        registerCsr(kSamplerForValidation, edgeType, smallIndptr().to(torch::kFloat), indices, std::nullopt, 0, false),
         c10::Error);
+    EXPECT_NO_THROW(
+        registerCsr(kSamplerForValidation, edgeType, smallIndptr().to(torch::kInt), indices, std::nullopt, 0, false));
+    unregisterCsr(kSamplerForValidation);
     // indptr must start at 0.
     EXPECT_THROW(registerCsr(kSamplerForValidation,
                              edgeType,
