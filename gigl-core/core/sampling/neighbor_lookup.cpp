@@ -144,23 +144,19 @@ void copyOrSampleRow(c10::ArrayRef<ColT> columns,
     }
 }
 
-// `outEdgeIds` is only written when `writeEdgeIds`; otherwise it may be over an empty tensor.
+// `edgeIds` is the CSR's edge ids, or empty when the reply carries none. `outEdgeIds` is only written when `edgeIds`
+// is not empty; otherwise it may be over an empty tensor.
 template<typename RowT, typename ColT>
 void gatherRows(const RegisteredCsr& csr,
                 const std::vector<int64_t>& localRows,
                 c10::ArrayRef<int64_t> counts,
                 int64_t reqNum,
                 at::TensorAccessor<int64_t, 1> outNeighbors,
-                bool writeEdgeIds,
+                c10::ArrayRef<int64_t> edgeIds,
                 at::TensorAccessor<int64_t, 1> outEdgeIds) {
     const c10::ArrayRef<RowT> rowPtr(csr.indptr.data_ptr<RowT>(), csr.indptr.numel());
     const c10::ArrayRef<ColT> colIdx(csr.indices.data_ptr<ColT>(), csr.indices.numel());
-    c10::ArrayRef<int64_t> edgeIds;
-    if (writeEdgeIds) {
-        TORCH_CHECK(csr.edgeIds.has_value(), "gatherRows: edge ids were requested but the graph has none");
-        const torch::Tensor& edgeIdTensor = *csr.edgeIds;
-        edgeIds = c10::ArrayRef<int64_t>(edgeIdTensor.data_ptr<int64_t>(), edgeIdTensor.numel());
-    }
+    const bool writeEdgeIds = !edgeIds.empty();
     int64_t offset = 0;
     for (size_t i = 0; i < counts.size(); ++i) {
         if (counts[i] == 0) {
@@ -291,12 +287,14 @@ std::tuple<torch::Tensor, torch::Tensor, std::optional<torch::Tensor>> lookupNei
     if (csr.withEdge) {
         edgeIdsOut = torch::empty({0}, longOptions);
     }
-    bool writeEdgeIds = false;
+    // Empty unless the reply carries edge ids.
+    c10::ArrayRef<int64_t> edgeIds;
     if (csr.withEdge && total > 0) {
         // GLT's SampleWithEdge raises the same way for a non-empty sample without edge ids.
         TORCH_CHECK(csr.edgeIds.has_value(), "lookupNeighbors: edge ids were requested but the graph has none");
+        const torch::Tensor& edgeIdTensor = *csr.edgeIds;
+        edgeIds = c10::ArrayRef<int64_t>(edgeIdTensor.data_ptr<int64_t>(), edgeIdTensor.numel());
         edgeIdsOut = torch::empty({total}, longOptions);
-        writeEdgeIds = true;
     }
     if (total > 0) {
         // Single-threaded on purpose. Parallelism already comes from serving many requests at once on the RPC
@@ -318,17 +316,13 @@ std::tuple<torch::Tensor, torch::Tensor, std::optional<torch::Tensor>> lookupNei
         const c10::ArrayRef<int64_t> countView(counts.data_ptr<int64_t>(), counts.numel());
         const bool colIsInt32 = csr.indices.scalar_type() == torch::kInt32;
         if (rowPtrIsInt32 && colIsInt32) {
-            gatherRows<int32_t, int32_t>(
-                csr, localRows, countView, reqNum, neighborsOut, writeEdgeIds, edgeIdsAccessor);
+            gatherRows<int32_t, int32_t>(csr, localRows, countView, reqNum, neighborsOut, edgeIds, edgeIdsAccessor);
         } else if (rowPtrIsInt32) {
-            gatherRows<int32_t, int64_t>(
-                csr, localRows, countView, reqNum, neighborsOut, writeEdgeIds, edgeIdsAccessor);
+            gatherRows<int32_t, int64_t>(csr, localRows, countView, reqNum, neighborsOut, edgeIds, edgeIdsAccessor);
         } else if (colIsInt32) {
-            gatherRows<int64_t, int32_t>(
-                csr, localRows, countView, reqNum, neighborsOut, writeEdgeIds, edgeIdsAccessor);
+            gatherRows<int64_t, int32_t>(csr, localRows, countView, reqNum, neighborsOut, edgeIds, edgeIdsAccessor);
         } else {
-            gatherRows<int64_t, int64_t>(
-                csr, localRows, countView, reqNum, neighborsOut, writeEdgeIds, edgeIdsAccessor);
+            gatherRows<int64_t, int64_t>(csr, localRows, countView, reqNum, neighborsOut, edgeIds, edgeIdsAccessor);
         }
     }
     return std::make_tuple(neighbors, counts, edgeIdsOut);
