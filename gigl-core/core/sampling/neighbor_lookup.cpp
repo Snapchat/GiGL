@@ -157,7 +157,9 @@ void gatherRows(const RegisteredCsr& csr,
     const c10::ArrayRef<ColT> colIdx(csr.indices.data_ptr<ColT>(), csr.indices.numel());
     c10::ArrayRef<int64_t> edgeIds;
     if (writeEdgeIds) {
-        edgeIds = c10::ArrayRef<int64_t>(csr.edgeIds.value().data_ptr<int64_t>(), csr.edgeIds.value().numel());
+        TORCH_CHECK(csr.edgeIds.has_value(), "gatherRows: edge ids were requested but the graph has none");
+        const torch::Tensor& edgeIdTensor = *csr.edgeIds;
+        edgeIds = c10::ArrayRef<int64_t>(edgeIdTensor.data_ptr<int64_t>(), edgeIdTensor.numel());
     }
     int64_t offset = 0;
     for (size_t i = 0; i < counts.size(); ++i) {
