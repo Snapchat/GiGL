@@ -22,11 +22,12 @@ edge-type key::
     Setup, once per sampler
       BaseDistNeighborSampler.__init__            gigl/distributed/base_sampler.py
         -> rpc_register(callee)                   returns the callee id, identical on every rank
-        -> _agree_on_native_neighbor_lookup       base_sampler.py (a collective)
+        -> _enable_native_neighbor_lookup_on_all_ranks
+                                                  base_sampler.py (a collective)
              -> register_partition_csr            this module; compiles _serve_remote_lookup in this process
                   -> registerCsr (C++)            neighbor_lookup.{h,cpp}: process-global registry
                                                   keyed by (callee id, edge-type key)
-             -> all_gather                        every rank agrees to use the native path, or all fall back
+             -> all_gather                        every rank registered, or every rank raises
 
     Local read (nodes this rank owns)
       _sample_one_hop -> lookup_local -> torch.ops.gigl_core.lookup_neighbors   python_neighbor_lookup.cpp
@@ -41,7 +42,7 @@ edge-type key::
 
 The registry is keyed by the callee id because the serving process has no other handle to the sampler: the request
 names the sampler only by that id, and ``rpc_register`` guarantees the id is the same on every rank. The files are
-``gigl/distributed/base_sampler.py`` (the caller and the agreement), this module (the Python API),
+``gigl/distributed/base_sampler.py`` (the caller and the all-ranks check), this module (the Python API),
 ``gigl-core/core/sampling/python_neighbor_lookup.cpp`` (the torch operator and the pybind functions) and
 ``gigl-core/core/sampling/neighbor_lookup.{h,cpp}`` (the registry and the kernel).
 
@@ -75,7 +76,8 @@ _HOMOGENEOUS_EDGE_TYPE_KEY: Final[str] = "homogeneous_edge"
 NativeLookupReply = tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]
 
 # Registered by importing ``gigl_core.neighbor_lookup``. The cast gives the operator its schema's types; TorchScript
-# resolves this global to the operator itself.
+# resolves this global to the operator itself. An annotated assignment does not type-check: ``ty`` rejects an
+# ``OpOverloadPacket`` as a ``Callable``.
 _lookup_neighbors_op = cast(
     Callable[[int, str, torch.Tensor, int], NativeLookupReply],
     torch.ops.gigl_core.lookup_neighbors,
@@ -114,6 +116,10 @@ def _serve_remote_lookup(
 ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """The function the server runs for a native neighbor request; compiled by ``_load_lookup_function``.
 
+    This wrapper exists because ``torch.jit.script`` cannot compile a ``torch.ops`` packet directly, and ``rpc_async``
+    does not treat a ``torch.ops`` op as a builtin (it would pickle it as a Python call, taking the interpreter lock on
+    the server), so the scripted wrapper gives RPC a ``ScriptFunction`` with a qualified name.
+
     Args:
         sampler_id (int): The sampler's RPC sampling callee id.
         edge_type (str): The registry key of the edge type, from ``_edge_type_key``.
@@ -146,8 +152,8 @@ def _unsupported_reason(graph: Graph) -> Optional[str]:
     if graph.mode != "CPU":
         return f"graph mode is {graph.mode}, not CPU"
     topo = graph.topo
-    if topo.indptr.dtype != torch.int64:
-        return f"indptr is {topo.indptr.dtype}, not int64"
+    if topo.indptr.dtype not in (torch.int32, torch.int64):
+        return f"indptr is {topo.indptr.dtype}, not int32 or int64"
     if topo.indices.dtype not in (torch.int32, torch.int64):
         return f"indices are {topo.indices.dtype}, not int32 or int64"
     if not (topo.indptr.is_contiguous() and topo.indices.is_contiguous()):
@@ -162,11 +168,11 @@ def register_partition_csr(
     with_weight: bool,
     device: torch.device,
     seed: Optional[int],
-) -> bool:
+) -> Optional[str]:
     """Registers this partition's CSR for native neighbor lookups, local and remote, addressed to ``sampler_id``.
 
-    Never raises: a failure is logged and reported as ``False``, so that the caller's agreement across ranks still runs
-    and every rank falls back together.
+    Never raises: a failure is returned as a reason, so that the caller's ``all_gather`` across ranks still runs on every
+    rank (GLT's ``all_gather`` waits with no timeout, so a rank that raised first would hang the others).
 
     Args:
         sampler_id (int): The sampler's RPC sampling callee id, identical on every rank.
@@ -177,7 +183,8 @@ def register_partition_csr(
         seed (Optional[int]): The sampler's random seed, or ``None``. Seeds the lookup's sub-sampling as GLT's sampler seeds its own.
 
     Returns:
-        bool: Whether every edge type was registered. When ``False`` nothing is registered and the reason is logged.
+        Optional[str]: ``None`` if every edge type was registered, else the reason this rank cannot register.
+        When a reason is returned, nothing is registered.
     """
     graphs: dict[str, Graph] = {}
     if isinstance(local_graph, dict):
@@ -188,6 +195,7 @@ def register_partition_csr(
     reason: Optional[str] = None
     if device.type != "cpu":
         reason = f"the sampler device is {device}, not CPU"
+    # TODO: support weighted sampling in the native lookup.
     elif with_weight:
         reason = "weighted sampling is on"
     else:
@@ -197,10 +205,7 @@ def register_partition_csr(
                 reason = f"edge type '{key}': {graph_reason}"
                 break
     if reason is not None:
-        logger.info(
-            f"This partition cannot serve native neighbor requests ({reason}); the job uses GLT's Python callee."
-        )
-        return False
+        return reason
     try:
         _load_lookup_function()
         if seed is not None:
@@ -216,14 +221,13 @@ def register_partition_csr(
                 compressed_id_offset=get_compressed_id_offset(topo),
                 with_edge=with_edge,
             )
-    except Exception:
+    except Exception as e:
         logger.exception(
-            "Registering this partition's CSR for native neighbor requests failed; the job uses GLT's Python "
-            "callee."
+            "Registering this partition's CSR for native neighbor requests failed."
         )
         native_lookup.unregister_csr(sampler_id)
-        return False
-    return True
+        return f"registration raised {type(e).__name__}: {e}"
+    return None
 
 
 def lookup_remote(
@@ -252,12 +256,11 @@ def lookup_remote(
         Python callback on the future: a callback would take the interpreter lock on an RPC thread, which also serves
         peers.
     """
-    future = rpc.rpc_async(
+    return rpc.rpc_async(
         worker_name,
         _load_lookup_function(),
         args=(sampler_id, _edge_type_key(etype), ids, req_num),
     )
-    return cast(torch.futures.Future[NativeLookupReply], future)
 
 
 def lookup_local(

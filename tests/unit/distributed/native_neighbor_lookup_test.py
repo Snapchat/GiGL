@@ -36,6 +36,9 @@ from gigl.distributed.dist_dataset import DistDataset
 from gigl.distributed.dist_neighbor_sampler import DistNeighborSampler
 from gigl.distributed.dist_ppr_sampler import DistPPRNeighborSampler
 from gigl.distributed.utils import get_free_port
+from gigl.distributed.utils import (
+    native_neighbor_lookup as native_neighbor_lookup_module,
+)
 from gigl.distributed.utils.degree import compute_and_broadcast_degree_tensor
 from gigl.distributed.utils.native_neighbor_lookup import (
     _edge_type_key,
@@ -166,6 +169,7 @@ def _sample_on_partition(
     with_edge: bool,
     flag_value: str,
     unsupported_rank: Optional[int],
+    raising_rank: Optional[int],
     output: dict,
 ) -> None:
     """Samples every node from this rank with the native neighbor lookup on or off and records the results."""
@@ -186,10 +190,41 @@ def _sample_on_partition(
 
     # A rank that cannot serve the native path, as a weighted or GPU sampler cannot.
     register_patch = mock.patch.object(
-        base_sampler_module, "register_partition_csr", return_value=False
+        base_sampler_module,
+        "register_partition_csr",
+        return_value="weighted sampling is on",
     )
     if rank == unsupported_rank:
         register_patch.start()
+    # A rank whose registration raises.
+    raising_patch = mock.patch.object(
+        native_neighbor_lookup_module.native_lookup,
+        "register_csr",
+        side_effect=ValueError("registration failed"),
+    )
+    if rank == raising_rank:
+        raising_patch.start()
+    if unsupported_rank is not None or raising_rank is not None:
+        # Every rank must raise from the first sampler, and none may hang.
+        try:
+            BaseDistNeighborSampler(
+                data=dataset,
+                num_neighbors=[-1],
+                with_edge=with_edge,
+                concurrency=1,
+                device=torch.device("cpu"),
+            )
+        except RuntimeError as error:
+            output[rank] = {"error": str(error)}
+        else:
+            output[rank] = {"error": None}
+        if rank == unsupported_rank:
+            register_patch.stop()
+        if rank == raising_rank:
+            raising_patch.stop()
+        shutdown_rpc()
+        torch.distributed.destroy_process_group()
+        return
     # Production samplers run on the CPU; this keeps the test independent of the machine's GPU.
     one_hop_sampler = BaseDistNeighborSampler(
         data=dataset,
@@ -217,8 +252,6 @@ def _sample_on_partition(
         max_ppr_nodes=12,
         num_neighbors_per_hop=_LARGE_FANOUT,
     )
-    if rank == unsupported_rank:
-        register_patch.stop()
     samplers = [one_hop_sampler, k_hop_sampler, ppr_sampler]
     for sampler in samplers:
         sampler.start_loop()
@@ -306,6 +339,7 @@ def _run(
     with_edge: bool,
     flag_value: str,
     unsupported_rank: Optional[int] = None,
+    raising_rank: Optional[int] = None,
 ) -> dict[int, Any]:
     output = mp.Manager().dict()
     mp.spawn(
@@ -319,6 +353,7 @@ def _run(
             with_edge,
             flag_value,
             unsupported_rank,
+            raising_rank,
             output,
         ),
         nprocs=_NUM_PARTITIONS,
@@ -453,11 +488,8 @@ class NativeNeighborLookupParityTest(TestCase):
             [expected_dtype] * len(_edge_types(heterogeneous)),
         )
 
-    def test_one_rank_that_cannot_serve_turns_it_off_on_every_rank(self) -> None:
-        python_path = _run(
-            "out", True, heterogeneous=True, with_edge=True, flag_value="off"
-        )
-        fallback_path = _run(
+    def test_one_rank_that_cannot_serve_makes_every_rank_raise(self) -> None:
+        results = _run(
             "out",
             True,
             heterogeneous=True,
@@ -466,15 +498,21 @@ class NativeNeighborLookupParityTest(TestCase):
             unsupported_rank=1,
         )
         for rank in range(_NUM_PARTITIONS):
-            fallback_result = fallback_path[rank]
-            self.assertEqual(fallback_result["native_flags"], [False, False, False])
-            self.assertGreater(fallback_result["python_neighbor_requests"], 0)
-            self.assertEqual(fallback_result["native_neighbor_requests"], 0)
-            self.assertEqual(fallback_result["local_native_lookups"], 0)
-            self.assertGreater(fallback_result["glt_local_one_hops"], 0)
-            self._assert_same_samples(
-                python_path[rank], fallback_result, rank, True, "out"
-            )
+            self.assertIsNotNone(results[rank]["error"])
+            self.assertIn(NATIVE_NEIGHBOR_LOOKUP_ENV, results[rank]["error"])
+
+    def test_one_rank_whose_registration_raises_makes_every_rank_raise(self) -> None:
+        results = _run(
+            "out",
+            True,
+            heterogeneous=True,
+            with_edge=True,
+            flag_value="on",
+            raising_rank=1,
+        )
+        for rank in range(_NUM_PARTITIONS):
+            self.assertIsNotNone(results[rank]["error"])
+            self.assertIn(NATIVE_NEIGHBOR_LOOKUP_ENV, results[rank]["error"])
 
 
 class NativeLookupTest(TestCase):
@@ -491,13 +529,34 @@ class NativeLookupTest(TestCase):
         super().tearDown()
 
     @parameterized.expand(
-        [param("int32", dtype=torch.int32), param("int64", dtype=torch.int64)]
+        [
+            param(
+                "int32_indices_int32_indptr",
+                dtype=torch.int32,
+                indptr_dtype=torch.int32,
+            ),
+            param(
+                "int32_indices_int64_indptr",
+                dtype=torch.int32,
+                indptr_dtype=torch.int64,
+            ),
+            param(
+                "int64_indices_int32_indptr",
+                dtype=torch.int64,
+                indptr_dtype=torch.int32,
+            ),
+            param(
+                "int64_indices_int64_indptr",
+                dtype=torch.int64,
+                indptr_dtype=torch.int64,
+            ),
+        ]
     )
     def test_rows_with_an_offset_copy_in_order(
-        self, _name: str, dtype: torch.dtype
+        self, _name: str, dtype: torch.dtype, indptr_dtype: torch.dtype
     ) -> None:
         # Rows 10, 11 and 12 of the global id space; row 11 is empty.
-        indptr = torch.tensor([0, 2, 2, 5])
+        indptr = torch.tensor([0, 2, 2, 5], dtype=indptr_dtype)
         indices = torch.tensor([7, 8, 1, 2, 3], dtype=dtype)
         edge_ids = torch.tensor([70, 80, 10, 20, 30])
         self.native.register_csr(
@@ -586,15 +645,15 @@ class RegisterPartitionCsrTest(TestCase):
 
     @parameterized.expand(
         [
-            param("cpu", device="cpu", with_weight=False, expected=True),
-            param("weighted", device="cpu", with_weight=True, expected=False),
-            param("gpu_device", device="cuda", with_weight=False, expected=False),
+            param("cpu", device="cpu", with_weight=False, can_register=True),
+            param("weighted", device="cpu", with_weight=True, can_register=False),
+            param("gpu_device", device="cuda", with_weight=False, can_register=False),
         ]
     )
     def test_registers_only_what_the_lookup_supports(
-        self, _name: str, device: str, with_weight: bool, expected: bool
+        self, _name: str, device: str, with_weight: bool, can_register: bool
     ) -> None:
-        registered = register_partition_csr(
+        failure_reason = register_partition_csr(
             7,
             self.graph,
             with_edge=False,
@@ -602,11 +661,30 @@ class RegisterPartitionCsrTest(TestCase):
             device=torch.device(device),
             seed=None,
         )
-        self.assertEqual(registered, expected)
+        if can_register:
+            self.assertIsNone(failure_reason)
+        else:
+            self.assertIsNotNone(failure_reason)
+
+    def test_a_registration_error_is_returned_not_raised(self) -> None:
+        with mock.patch.object(
+            native_neighbor_lookup_module.native_lookup,
+            "register_csr",
+            side_effect=ValueError("registration failed"),
+        ):
+            failure_reason = register_partition_csr(
+                7,
+                self.graph,
+                with_edge=False,
+                with_weight=False,
+                device=torch.device("cpu"),
+                seed=None,
+            )
+        self.assertIsNotNone(failure_reason)
 
     def test_a_non_cpu_graph_is_not_registered(self) -> None:
         self.graph.mode = "ZERO_COPY"
-        self.assertFalse(
+        self.assertIsNotNone(
             register_partition_csr(
                 7,
                 {_FOLLOWS: self.graph},

@@ -170,9 +170,10 @@ def resolve_rank_local_csr_rows() -> bool:
 # With it on, one hop uses one kernel and one random stream for local and remote nodes.
 # Allowed values (case-insensitive): "on" or "off". Unset or empty means "on".
 #   on:  Samplers use the native lookup for local nodes and send native neighbor requests for remote
-#        ones. A sampler that cannot serve them (a non-CPU sampler device or graph, weighted sampling,
-#        or a CSR layout the lookup does not support) makes every rank fall back to "off"
-#        automatically.
+#        ones. If any rank cannot serve them (a non-CPU sampler device or graph, weighted sampling,
+#        or a CSR layout the lookup does not support), every rank raises a RuntimeError that names
+#        the failed ranks and their reasons. There is no automatic fallback; set "off" to run
+#        without the native lookup.
 #   off: GLT's sampler serves local nodes and GLT's Python RPC callee serves remote requests.
 # Sampled neighbors are identical on both paths whenever no neighbor list is longer than the
 # requested fan-out; longer lists are sampled uniformly with replacement on both paths, from

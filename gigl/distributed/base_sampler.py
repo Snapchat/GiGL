@@ -479,11 +479,13 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         # rpc register
         rpc_sample_callee = RpcSamplingCallee(self.sampler, self.device)
         self.rpc_sample_callee_id = rpc_register(rpc_sample_callee)
-        # GiGL: serve local and remote one-hop lookups with the native neighbor lookup unless turned off or unsupported.
+        # GiGL: serve local and remote one-hop lookups with the native neighbor lookup unless turned off. If any rank
+        # cannot serve it, every rank raises.
         # How registration, local reads and remote reads fit together: gigl/distributed/utils/native_neighbor_lookup.py.
         self._native_neighbor_lookup = False
         if resolve_native_neighbor_lookup():
-            self._native_neighbor_lookup = self._agree_on_native_neighbor_lookup()
+            self._enable_native_neighbor_lookup_on_all_ranks()
+            self._native_neighbor_lookup = True
         rpc_subgraph_callee = RpcSubGraphCallee(self.sampler, self.device)
         self.rpc_subgraph_callee_id = rpc_register(rpc_subgraph_callee)
 
@@ -903,11 +905,17 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             if p_ids.shape[0] > 0:
                 yield pidx, p_ids, torch.masked_select(orders, p_mask)
 
-    def _agree_on_native_neighbor_lookup(self) -> bool:
-        """Registers this partition's CSR for native neighbor lookups and agrees with every rank to use them.
+    def _enable_native_neighbor_lookup_on_all_ranks(self) -> None:
+        """Registers this partition's CSR for native neighbor lookups, and raises on every rank if any rank cannot.
 
-        The agreement is one ``all_gather`` over the sampling RPC group, so it also orders every rank's registration
-        before any rank's first request.
+        Each rank registers its own CSR, then sends its status (``None``, or the reason it cannot register) with one
+        ``all_gather`` over the sampling RPC group. If any rank sent a reason, every rank raises one ``RuntimeError``
+        that names each failed rank and its reason. There is no fallback to GLT's Python callee; to run without the
+        native lookup, set ``GIGL_NATIVE_NEIGHBOR_LOOKUP=off``.
+
+        A rank never raises before the ``all_gather``, because GLT's ``all_gather`` waits with no timeout and the other
+        ranks would hang.
+        The ``all_gather`` also orders every rank's registration before any rank's first request.
 
         This runs once per sampler, from ``__init__``, right after ``rpc_register`` of the sampling callee.
         In colocated mode that is once per sampling worker process per loader.
@@ -919,13 +927,15 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         ``rpc_register``.
         It is never on the per-batch path.
 
-        Returns:
-            bool: Whether every rank registered its CSR. When ``False``, every rank uses GLT's Python callee.
+        Example:
+            With 4 ranks, if rank 2 uses weighted sampling, all 4 ranks raise a ``RuntimeError`` that names rank 2 and
+            "weighted sampling is on".
 
         Raises:
-            RuntimeError: If a process in the group has ``GIGL_NATIVE_NEIGHBOR_LOOKUP`` set differently.
+            RuntimeError: If any rank cannot register its CSR, or if a process in the group has
+                ``GIGL_NATIVE_NEIGHBOR_LOOKUP`` set differently.
         """
-        registered = register_partition_csr(
+        failure_reason = register_partition_csr(
             self.rpc_sample_callee_id,
             self.dist_graph.local_graph,
             with_edge=self.with_edge,
@@ -934,7 +944,7 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             seed=self.seed,
         )
         # Tagged, so a process with the flag off (whose next collective is ``rpc_register``) fails loudly here.
-        gathered = all_gather((_NATIVE_NEIGHBOR_LOOKUP_GATHER_TAG, registered))
+        gathered = all_gather((_NATIVE_NEIGHBOR_LOOKUP_GATHER_TAG, failure_reason))
         for worker_name, value in gathered.items():
             if not (
                 isinstance(value, tuple)
@@ -942,14 +952,18 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             ):
                 raise RuntimeError(
                     f"{NATIVE_NEIGHBOR_LOOKUP_ENV} must be set identically on every process; {worker_name} sent "
-                    f"{value!r} to the native neighbor lookup agreement"
+                    f"{value!r} to the native neighbor lookup all-ranks check"
                 )
-        agreed = all(value[1] for value in gathered.values())
-        if not agreed:
-            logger.info(
-                f"native neighbor lookup off for sampler {self.rpc_sample_callee_id}: a rank cannot serve it"
+        failures: list[str] = []
+        for worker_name, value in gathered.items():
+            if value[1] is not None:
+                failures.append(f"{worker_name}: {value[1]}")
+        if failures:
+            raise RuntimeError(
+                f"The native neighbor lookup cannot be used for sampler {self.rpc_sample_callee_id}; "
+                f"failed ranks and reasons: {'; '.join(failures)}. "
+                f"Set {NATIVE_NEIGHBOR_LOOKUP_ENV}=off to run without it."
             )
-        return agreed
 
     async def _sample_one_hop(
         self,
