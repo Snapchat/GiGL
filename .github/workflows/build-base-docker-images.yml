@@ -41,6 +41,7 @@ jobs:
       with:
         github-token: ${{ secrets.GITHUB_TOKEN }}
         pr_number: ${{ inputs.pr_number }}
+        sha: ${{ inputs.commit_sha }}
     - name: Read SUPPORTED_PYTHON_VERSIONS
       id: versions
       run: python3 .github/scripts/supported_python_versions.py >> "${GITHUB_OUTPUT}"
