@@ -25,19 +25,22 @@ namespace gigl {
 // The CSR of one edge type of one partition. The tensors are references to the dataset's
 // storage, not copies.
 struct RegisteredCsr {
-    torch::Tensor indptr;                 // int32 or int64 [rowCount + 1]
-    torch::Tensor indices;                // int32 or int64 [edgeCount]
-    std::optional<torch::Tensor> edgeIds; // int64 [edgeCount]; none when the graph has no edge ids
-    int64_t compressedIdOffset;           // global id of row 0
-    bool withEdge;                        // whether replies carry edge ids
+    torch::Tensor indptr;                     // int32 or int64 [rowCount + 1]
+    torch::Tensor indices;                    // int32 or int64 [edgeCount]
+    std::optional<torch::Tensor> edgeIds;     // int64 [edgeCount]; none when the graph has no edge ids
+    std::optional<torch::Tensor> edgeWeights; // float32 [edgeCount]; none means rows are sampled uniformly
+    int64_t compressedIdOffset;               // global id of row 0
+    bool withEdge;                            // whether replies carry edge ids
 };
 
 // Registers (or replaces) the CSR of (samplerId, edgeType). Validates dtypes, devices and shapes.
+// With edgeWeights, a row longer than reqNum is sampled by weight; without, uniformly.
 void registerCsr(int64_t samplerId,
                  const std::string& edgeType,
                  torch::Tensor indptr,
                  torch::Tensor indices,
                  std::optional<torch::Tensor> edgeIds,
+                 std::optional<torch::Tensor> edgeWeights,
                  int64_t compressedIdOffset,
                  bool withEdge);
 
@@ -56,8 +59,9 @@ void setRandomSeed(uint32_t seed);
 // edge ids (std::nullopt, which TorchScript returns as None, when the registration has withEdge
 // false; an empty tensor when it has withEdge true and the sample is empty). An id outside the partition's rows
 // has no neighbors. A row with at most reqNum neighbors is copied in stored order, exactly as
-// GLT does. A row with more is sampled uniformly with replacement, as GLT does, from this
-// thread's own generator, so those draws differ from GLT's.
+// GLT does. A row with more is sampled with replacement, as GLT does: by edge weight
+// (CPUWeightedSampler) when the registration has weights, otherwise uniformly (CPURandomSampler). The draws come
+// from this thread's own generator, so they differ from GLT's.
 std::tuple<torch::Tensor, torch::Tensor, std::optional<torch::Tensor>> lookupNeighbors(int64_t samplerId,
                                                                                        const std::string& edgeType,
                                                                                        const torch::Tensor& ids,

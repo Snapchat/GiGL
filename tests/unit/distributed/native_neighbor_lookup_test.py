@@ -188,11 +188,11 @@ def _sample_on_partition(
     if heterogeneous:
         input_type = _USER
 
-    # A rank that cannot serve the native path, as a weighted or GPU sampler cannot.
+    # A rank that cannot serve the native path, as a GPU sampler cannot.
     register_patch = mock.patch.object(
         base_sampler_module,
         "register_partition_csr",
-        return_value="weighted sampling is on",
+        return_value="the sampler device is cuda:0, not CPU",
     )
     if rank == unsupported_rank:
         register_patch.start()
@@ -560,7 +560,7 @@ class NativeLookupTest(TestCase):
         indices = torch.tensor([7, 8, 1, 2, 3], dtype=dtype)
         edge_ids = torch.tensor([70, 80, 10, 20, 30])
         self.native.register_csr(
-            7, _edge_type_key(_ABC), indptr, indices, edge_ids, 10, True
+            7, _edge_type_key(_ABC), indptr, indices, edge_ids, None, 10, True
         )
         output = lookup_local(7, _ABC, torch.tensor([12, 9, 10, 11, 13, 12]), 1000)
         self.assertEqual(output.nbr_num.tolist(), [3, 0, 2, 0, 0, 3])
@@ -575,6 +575,7 @@ class NativeLookupTest(TestCase):
             torch.tensor([0, 1]),
             torch.tensor([4]),
             None,
+            None,
             0,
             False,
         )
@@ -587,6 +588,7 @@ class NativeLookupTest(TestCase):
             "homogeneous_edge",
             torch.tensor([0, 1, 1]),
             torch.tensor([4]),
+            None,
             None,
             0,
             True,
@@ -605,12 +607,70 @@ class NativeLookupTest(TestCase):
             torch.tensor([0, 6]),
             torch.arange(100, 106),
             None,
+            None,
             0,
             False,
         )
         output = lookup_local(7, None, torch.tensor([0, 0]), 4)
         self.assertEqual(output.nbr_num.tolist(), [4, 4])
         self.assertTrue(all(100 <= value < 106 for value in output.nbr.tolist()))
+
+    def test_weighted_long_rows_never_draw_a_zero_weight_neighbor(self) -> None:
+        self.native.register_csr(
+            7,
+            "homogeneous_edge",
+            torch.tensor([0, 6]),
+            torch.arange(100, 106),
+            None,
+            torch.tensor([1.0, 0.0, 1.0, 0.0, 1.0, 1.0]),
+            0,
+            False,
+        )
+        output = lookup_local(7, None, torch.zeros(200, dtype=torch.int64), 4)
+        self.assertEqual(output.nbr_num.tolist(), [4] * 200)
+        self.assertEqual(set(output.nbr.tolist()) & {101, 103}, set())
+        self.assertEqual(set(output.nbr.tolist()), {100, 102, 104, 105})
+
+    def test_weighted_short_rows_are_copied_including_zero_weight_neighbors(
+        self,
+    ) -> None:
+        self.native.register_csr(
+            7,
+            "homogeneous_edge",
+            torch.tensor([0, 3]),
+            torch.arange(100, 103),
+            None,
+            torch.tensor([0.0, 1.0, 0.0]),
+            0,
+            False,
+        )
+        output = lookup_local(7, None, torch.tensor([0]), 3)
+        self.assertEqual(output.nbr.tolist(), [100, 101, 102])
+
+    def test_weights_registered_on_the_graph_are_ignored_without_with_weight(
+        self,
+    ) -> None:
+        graph = Graph(
+            Topology(
+                edge_index=torch.stack([torch.zeros(6).long(), torch.arange(6)]),
+                edge_weights=torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                layout="CSR",
+            ),
+            mode="CPU",
+        )
+        self.assertIsNone(
+            register_partition_csr(
+                7,
+                graph,
+                with_edge=False,
+                with_weight=False,
+                device=torch.device("cpu"),
+                seed=None,
+            )
+        )
+        output = lookup_local(7, None, torch.zeros(200, dtype=torch.int64), 4)
+        # Uniform draws reach the zero-weight neighbors.
+        self.assertGreater(len(set(output.nbr.tolist())), 2)
 
     def test_unregistered_sampler_raises(self) -> None:
         with self.assertRaises(RuntimeError):
@@ -624,6 +684,7 @@ class NativeLookupTest(TestCase):
                 torch.tensor([0, 3]),
                 torch.tensor([4]),
                 None,
+                None,
                 0,
                 False,
             )
@@ -633,7 +694,11 @@ class RegisterPartitionCsrTest(TestCase):
     def setUp(self) -> None:
         super().setUp()
         self.graph = Graph(
-            Topology(edge_index=torch.tensor([[0, 0, 1], [1, 2, 2]]), layout="CSR"),
+            Topology(
+                edge_index=torch.tensor([[0, 0, 1], [1, 2, 2]]),
+                edge_weights=torch.tensor([1.0, 0.0, 1.0]),
+                layout="CSR",
+            ),
             mode="CPU",
         )
 
@@ -646,7 +711,7 @@ class RegisterPartitionCsrTest(TestCase):
     @parameterized.expand(
         [
             param("cpu", device="cpu", with_weight=False, can_register=True),
-            param("weighted", device="cpu", with_weight=True, can_register=False),
+            param("weighted", device="cpu", with_weight=True, can_register=True),
             param("gpu_device", device="cuda", with_weight=False, can_register=False),
         ]
     )
@@ -665,6 +730,22 @@ class RegisterPartitionCsrTest(TestCase):
             self.assertIsNone(failure_reason)
         else:
             self.assertIsNotNone(failure_reason)
+
+    def test_weighted_sampling_needs_edge_weights(self) -> None:
+        graph = Graph(
+            Topology(edge_index=torch.tensor([[0, 0, 1], [1, 2, 2]]), layout="CSR"),
+            mode="CPU",
+        )
+        for with_weight in (True, False):
+            failure_reason = register_partition_csr(
+                7,
+                graph,
+                with_edge=False,
+                with_weight=with_weight,
+                device=torch.device("cpu"),
+                seed=None,
+            )
+            self.assertEqual(failure_reason is not None, with_weight)
 
     def test_a_registration_error_is_returned_not_raised(self) -> None:
         with mock.patch.object(

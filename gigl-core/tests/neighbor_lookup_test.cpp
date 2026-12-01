@@ -40,7 +40,8 @@ torch::Tensor smallEdgeIds() {
 RegisteredCsr smallCsr(bool withEdge,
                        torch::ScalarType indexDtype = torch::kLong,
                        torch::ScalarType indptrDtype = torch::kLong) {
-    return RegisteredCsr{smallIndptr().to(indptrDtype), smallIndices(indexDtype), smallEdgeIds(), kOffset, withEdge};
+    return RegisteredCsr{
+        smallIndptr().to(indptrDtype), smallIndices(indexDtype), smallEdgeIds(), std::nullopt, kOffset, withEdge};
 }
 
 torch::Tensor ids(const std::vector<int64_t>& values) {
@@ -140,6 +141,7 @@ TEST(NeighborLookupTest, LongRowsAreSubSampledWithMatchingEdgeIds) {
         const RegisteredCsr csr{torch::tensor(std::vector<int64_t>{0, 50}, torch::kLong).to(indptrDtype),
                                 torch::tensor(neighborValues, torch::kLong),
                                 torch::tensor(edgeIdValues, torch::kLong),
+                                std::nullopt,
                                 /*compressedIdOffset=*/0,
                                 /*withEdge=*/true};
 
@@ -166,6 +168,7 @@ TEST(NeighborLookupTest, SameSeedGivesSameSubSampleOnFreshThreads) {
     }
     const RegisteredCsr csr{torch::tensor(std::vector<int64_t>{0, 200}, torch::kLong),
                             torch::tensor(neighborValues, torch::kLong),
+                            std::nullopt,
                             std::nullopt,
                             /*compressedIdOffset=*/0,
                             /*withEdge=*/false};
@@ -201,7 +204,8 @@ TEST(NeighborLookupTest, EmptyIdsGiveEmptyReply) {
 }
 
 TEST(NeighborLookupTest, EdgeIdsAreRequiredOnlyWhenTheSampleIsNotEmpty) {
-    const RegisteredCsr csr{smallIndptr(), smallIndices(torch::kLong), std::nullopt, kOffset, /*withEdge=*/true};
+    const RegisteredCsr csr{
+        smallIndptr(), smallIndices(torch::kLong), std::nullopt, std::nullopt, kOffset, /*withEdge=*/true};
 
     // Row 1 has no neighbors, so there is nothing to attach edge ids to: an empty tensor, not an error.
     auto [neighbors, counts, edgeIds] = lookupNeighbors(csr, ids({101}), /*reqNum=*/5);
@@ -221,13 +225,31 @@ TEST(NeighborLookupTest, RejectsMalformedIds) {
 }
 
 TEST(NeighborLookupTest, RegisteredCsrIsFoundByEdgeTypeAndRemovedBySampler) {
-    registerCsr(
-        kSamplerForRoundTrip, "follows", smallIndptr(), smallIndices(torch::kLong), smallEdgeIds(), kOffset, true);
+    registerCsr(kSamplerForRoundTrip,
+                "follows",
+                smallIndptr(),
+                smallIndices(torch::kLong),
+                smallEdgeIds(),
+                std::nullopt,
+                kOffset,
+                true);
     // Same sampler, other edge type, other topology: neighbors shifted by 1000.
-    registerCsr(
-        kSamplerForRoundTrip, "blocks", smallIndptr(), smallIndices(torch::kLong) + 1000, std::nullopt, kOffset, false);
-    registerCsr(
-        kSamplerForUnregisterA, "follows", smallIndptr(), smallIndices(torch::kLong), std::nullopt, kOffset, false);
+    registerCsr(kSamplerForRoundTrip,
+                "blocks",
+                smallIndptr(),
+                smallIndices(torch::kLong) + 1000,
+                std::nullopt,
+                std::nullopt,
+                kOffset,
+                false);
+    registerCsr(kSamplerForUnregisterA,
+                "follows",
+                smallIndptr(),
+                smallIndices(torch::kLong),
+                std::nullopt,
+                std::nullopt,
+                kOffset,
+                false);
 
     auto [followsNeighbors, followsCounts, followsEdgeIds] =
         lookupNeighbors(kSamplerForRoundTrip, "follows", ids({103}), 5);
@@ -252,8 +274,14 @@ TEST(NeighborLookupTest, RegisteredCsrIsFoundByEdgeTypeAndRemovedBySampler) {
 }
 
 TEST(NeighborLookupTest, UnknownSamplerOrEdgeTypeRaises) {
-    registerCsr(
-        kSamplerForUnregisterB, "follows", smallIndptr(), smallIndices(torch::kLong), std::nullopt, kOffset, false);
+    registerCsr(kSamplerForUnregisterB,
+                "follows",
+                smallIndptr(),
+                smallIndices(torch::kLong),
+                std::nullopt,
+                std::nullopt,
+                kOffset,
+                false);
 
     EXPECT_THROW(lookupNeighbors(kSamplerForUnregisterB, "missing", ids({100}), 1), c10::Error);
     EXPECT_THROW(lookupNeighbors(kSamplerForUnregisterB + 1000, "follows", ids({100}), 1), c10::Error);
@@ -262,12 +290,20 @@ TEST(NeighborLookupTest, UnknownSamplerOrEdgeTypeRaises) {
 }
 
 TEST(NeighborLookupTest, RegisteringAgainReplacesAndKeepsInFlightTensorsAlive) {
-    registerCsr(kSamplerForReplace, "follows", smallIndptr(), smallIndices(torch::kLong), std::nullopt, kOffset, false);
+    registerCsr(kSamplerForReplace,
+                "follows",
+                smallIndptr(),
+                smallIndices(torch::kLong),
+                std::nullopt,
+                std::nullopt,
+                kOffset,
+                false);
     // Same key, different offset and neighbors.
     registerCsr(kSamplerForReplace,
                 "follows",
                 smallIndptr(),
                 smallIndices(torch::kLong) + 500,
+                std::nullopt,
                 std::nullopt,
                 /*compressedIdOffset=*/0,
                 false);
@@ -286,17 +322,24 @@ TEST(NeighborLookupTest, RegisterCsrRejectsInvalidInputs) {
     const std::string edgeType = "follows";
 
     // indptr must be int32 or int64.
-    EXPECT_THROW(
-        registerCsr(kSamplerForValidation, edgeType, smallIndptr().to(torch::kFloat), indices, std::nullopt, 0, false),
-        c10::Error);
-    EXPECT_NO_THROW(
-        registerCsr(kSamplerForValidation, edgeType, smallIndptr().to(torch::kInt), indices, std::nullopt, 0, false));
+    EXPECT_THROW(registerCsr(kSamplerForValidation,
+                             edgeType,
+                             smallIndptr().to(torch::kFloat),
+                             indices,
+                             std::nullopt,
+                             std::nullopt,
+                             0,
+                             false),
+                 c10::Error);
+    EXPECT_NO_THROW(registerCsr(
+        kSamplerForValidation, edgeType, smallIndptr().to(torch::kInt), indices, std::nullopt, std::nullopt, 0, false));
     unregisterCsr(kSamplerForValidation);
     // indptr must start at 0.
     EXPECT_THROW(registerCsr(kSamplerForValidation,
                              edgeType,
                              torch::tensor(std::vector<int64_t>{1, 3, 3, 4, 6}, torch::kLong),
                              indices,
+                             std::nullopt,
                              std::nullopt,
                              0,
                              false),
@@ -307,20 +350,39 @@ TEST(NeighborLookupTest, RegisterCsrRejectsInvalidInputs) {
                              torch::tensor(std::vector<int64_t>{0, 3, 3, 4, 7}, torch::kLong),
                              indices,
                              std::nullopt,
+                             std::nullopt,
                              0,
                              false),
                  c10::Error);
     // indices must be int32 or int64.
-    EXPECT_THROW(
-        registerCsr(kSamplerForValidation, edgeType, smallIndptr(), indices.to(torch::kFloat), std::nullopt, 0, false),
-        c10::Error);
+    EXPECT_THROW(registerCsr(kSamplerForValidation,
+                             edgeType,
+                             smallIndptr(),
+                             indices.to(torch::kFloat),
+                             std::nullopt,
+                             std::nullopt,
+                             0,
+                             false),
+                 c10::Error);
     // edge ids must be int64 and as long as indices.
-    EXPECT_THROW(
-        registerCsr(kSamplerForValidation, edgeType, smallIndptr(), indices, smallEdgeIds().to(torch::kInt), 0, true),
-        c10::Error);
-    EXPECT_THROW(
-        registerCsr(kSamplerForValidation, edgeType, smallIndptr(), indices, smallEdgeIds().slice(0, 0, 4), 0, true),
-        c10::Error);
+    EXPECT_THROW(registerCsr(kSamplerForValidation,
+                             edgeType,
+                             smallIndptr(),
+                             indices,
+                             smallEdgeIds().to(torch::kInt),
+                             std::nullopt,
+                             0,
+                             true),
+                 c10::Error);
+    EXPECT_THROW(registerCsr(kSamplerForValidation,
+                             edgeType,
+                             smallIndptr(),
+                             indices,
+                             smallEdgeIds().slice(0, 0, 4),
+                             std::nullopt,
+                             0,
+                             true),
+                 c10::Error);
 
     // None of the failed calls registered anything.
     EXPECT_THROW(lookupNeighbors(kSamplerForValidation, edgeType, ids({100}), 1), c10::Error);
@@ -332,11 +394,161 @@ TEST(NeighborLookupTest, EmptyEdgeIdTensorCountsAsNoEdgeIds) {
                 smallIndptr(),
                 smallIndices(torch::kLong),
                 torch::empty({0}, torch::kLong),
+                std::nullopt,
                 kOffset,
                 /*withEdge=*/true);
 
     // Same as registering without edge ids: a non-empty sample with withEdge raises.
     EXPECT_THROW(lookupNeighbors(kSamplerForValidation, "follows", ids({100}), 1), c10::Error);
 
+    unregisterCsr(kSamplerForValidation);
+}
+
+// A CSR with one row of `degree` neighbors (neighbor id = 1000 + position, edge id = 5000 + position) and the given
+// per-edge weights.
+RegisteredCsr weightedRowCsr(const std::vector<float>& weights) {
+    const int64_t degree = static_cast<int64_t>(weights.size());
+    Vec neighborValues;
+    Vec edgeIdValues;
+    for (int64_t position = 0; position < degree; ++position) {
+        neighborValues.push_back(1000 + position);
+        edgeIdValues.push_back(5000 + position);
+    }
+    return RegisteredCsr{torch::tensor(Vec{0, degree}, torch::kLong),
+                         torch::tensor(neighborValues, torch::kLong),
+                         torch::tensor(edgeIdValues, torch::kLong),
+                         torch::tensor(weights, torch::kFloat),
+                         /*compressedIdOffset=*/0,
+                         /*withEdge=*/true};
+}
+
+TEST(NeighborLookupTest, WeightedRowsWithAtMostReqNumNeighborsAreCopiedInOrderIncludingZeroWeights) {
+    const RegisteredCsr csr = weightedRowCsr({0.0f, 2.0f, 0.0f});
+
+    for (const int64_t reqNum : {int64_t{3}, int64_t{10}}) {
+        auto [neighbors, counts, edgeIds] = lookupNeighbors(csr, ids({0}), reqNum);
+
+        EXPECT_EQ(toVector(neighbors), (Vec{1000, 1001, 1002}));
+        EXPECT_EQ(toVector(counts), (Vec{3}));
+        ASSERT_TRUE(edgeIds.has_value());
+        EXPECT_EQ(toVector(*edgeIds), (Vec{5000, 5001, 5002}));
+    }
+}
+
+TEST(NeighborLookupTest, ZeroWeightEdgeIsNeverDrawnFromALongRow) {
+    const RegisteredCsr csr = weightedRowCsr({1.0f, 0.0f, 1.0f, 1.0f});
+
+    for (int trial = 0; trial < 500; ++trial) {
+        auto [trialNeighbors, trialCounts, trialEdgeIds] = lookupNeighbors(csr, ids({0}), /*reqNum=*/3);
+        ASSERT_EQ(trialNeighbors.numel(), 3);
+        for (const int64_t neighbor : toVector(trialNeighbors)) {
+            EXPECT_NE(neighbor, 1001);
+        }
+    }
+}
+
+TEST(NeighborLookupTest, WeightedDrawCountsFollowTheWeights) {
+    const RegisteredCsr csr = weightedRowCsr({1.0f, 3.0f, 0.5f});
+
+    // reqNum 2 < degree 3, so each request is two weighted draws; 5,000 requests make 10,000 draws.
+    int64_t heavyCount = 0;
+    int64_t lightCount = 0;
+    for (int trial = 0; trial < 5000; ++trial) {
+        auto [neighbors, counts, edgeIds] = lookupNeighbors(csr, ids({0}), /*reqNum=*/2);
+        for (const int64_t neighbor : toVector(neighbors)) {
+            if (neighbor == 1001) {
+                ++heavyCount;
+            } else if (neighbor == 1000) {
+                ++lightCount;
+            }
+        }
+    }
+    // Weights 1 : 3 : 0.5 give probabilities 2/9, 6/9 and 1/9 of the 10,000 draws.
+    EXPECT_NEAR(static_cast<double>(heavyCount) / 10000.0, 6.0 / 9.0, 0.03);
+    EXPECT_NEAR(static_cast<double>(lightCount) / 10000.0, 2.0 / 9.0, 0.03);
+}
+
+TEST(NeighborLookupTest, WeightedDrawsCarryMatchingEdgeIds) {
+    const RegisteredCsr csr = weightedRowCsr({1.0f, 2.0f, 3.0f, 4.0f, 5.0f});
+
+    auto [neighbors, counts, edgeIds] = lookupNeighbors(csr, ids({0}), /*reqNum=*/4);
+
+    ASSERT_TRUE(edgeIds.has_value());
+    const Vec sampledNeighbors = toVector(neighbors);
+    const Vec sampledEdgeIds = toVector(*edgeIds);
+    ASSERT_EQ(sampledNeighbors.size(), 4u);
+    for (size_t i = 0; i < sampledNeighbors.size(); ++i) {
+        EXPECT_EQ(sampledEdgeIds[i] - 5000, sampledNeighbors[i] - 1000);
+    }
+}
+
+TEST(NeighborLookupTest, SameSeedGivesSameWeightedSubSampleOnFreshThreads) {
+    std::vector<float> weights(200);
+    for (size_t position = 0; position < weights.size(); ++position) {
+        weights[position] = 1.0f + static_cast<float>(position);
+    }
+    const RegisteredCsr csr = weightedRowCsr(weights);
+
+    auto drawOnFreshThread = [&](uint32_t seed) {
+        setRandomSeed(seed);
+        Vec drawn;
+        std::thread worker([&] {
+            auto [neighbors, counts, edgeIds] = lookupNeighbors(csr, ids({0}), /*reqNum=*/16);
+            drawn = toVector(neighbors);
+        });
+        worker.join();
+        return drawn;
+    };
+
+    const Vec first = drawOnFreshThread(7);
+    const Vec second = drawOnFreshThread(7);
+    const Vec other = drawOnFreshThread(8);
+
+    EXPECT_EQ(first.size(), 16u);
+    EXPECT_EQ(first, second);
+    EXPECT_NE(first, other);
+}
+
+TEST(NeighborLookupTest, RegisterCsrRejectsInvalidEdgeWeights) {
+    const torch::Tensor indices = smallIndices(torch::kLong);
+    const std::string edgeType = "follows";
+    const torch::Tensor goodWeights = torch::ones({6}, torch::kFloat);
+
+    // Weights must be float32.
+    EXPECT_THROW(registerCsr(kSamplerForValidation,
+                             edgeType,
+                             smallIndptr(),
+                             indices,
+                             std::nullopt,
+                             goodWeights.to(torch::kDouble),
+                             0,
+                             false),
+                 c10::Error);
+    // Weights must be as long as indices.
+    EXPECT_THROW(registerCsr(kSamplerForValidation,
+                             edgeType,
+                             smallIndptr(),
+                             indices,
+                             std::nullopt,
+                             goodWeights.slice(0, 0, 4),
+                             0,
+                             false),
+                 c10::Error);
+    // Weights must be on the CPU.
+    EXPECT_THROW(registerCsr(kSamplerForValidation,
+                             edgeType,
+                             smallIndptr(),
+                             indices,
+                             std::nullopt,
+                             goodWeights.to(torch::Device(torch::kMeta)),
+                             0,
+                             false),
+                 c10::Error);
+
+    // None of the failed calls registered anything.
+    EXPECT_THROW(lookupNeighbors(kSamplerForValidation, edgeType, ids({100}), 1), c10::Error);
+
+    EXPECT_NO_THROW(
+        registerCsr(kSamplerForValidation, edgeType, smallIndptr(), indices, std::nullopt, goodWeights, 0, false));
     unregisterCsr(kSamplerForValidation);
 }

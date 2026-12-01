@@ -7,6 +7,9 @@
 //   https://github.com/alibaba/graphlearn-for-pytorch/blob/88ff111ac0d9e45c6c9d2d18cfc5883dca07e9f9/graphlearn_torch/csrc/cpu/random_sampler.cc#L75-L92
 // - UniformSample (copy when degree <= req_num, else uniform with replacement):
 //   https://github.com/alibaba/graphlearn-for-pytorch/blob/88ff111ac0d9e45c6c9d2d18cfc5883dca07e9f9/graphlearn_torch/csrc/cpu/random_sampler.cc#L137-L176
+// - GLT's CPUWeightedSampler::WeightedSample (copy when degree <= req_num, else weighted with replacement from
+//   std::discrete_distribution over the row's float weights):
+//   https://github.com/alibaba/graphlearn-for-pytorch/blob/88ff111ac0d9e45c6c9d2d18cfc5883dca07e9f9/graphlearn_torch/csrc/cpu/weighted_sampler.cc#L147-L191
 // - RpcSamplingCallee.call, the Python callee this path replaces:
 //   https://github.com/alibaba/graphlearn-for-pytorch/blob/88ff111ac0d9e45c6c9d2d18cfc5883dca07e9f9/graphlearn_torch/python/distributed/dist_neighbor_sampler.py#L58-L77
 // - NeighborSampler.sample_one_hop (shape of an empty output):
@@ -104,12 +107,15 @@ std::mt19937& threadEngine() {
     return engine;
 }
 
-// Fills one row's reply at `offset`. `columns` and `edgeIds` are the row's slice of the CSR; `edgeIds` is empty when
-// the reply carries no edge ids. The row's reply is `min(reqNum, degree)` long, and `outEdgeIds` is only written when
+// Fills one row's reply at `offset`. `columns`, `edgeIds` and `weights` are the row's slice of the CSR; `edgeIds` is
+// empty when the reply carries no edge ids, and `weights` is empty when rows are sampled uniformly. A row longer than
+// `reqNum` is drawn from std::discrete_distribution over `weights`, as GLT's WeightedSample does, when `weights` is
+// not empty. The row's reply is `min(reqNum, degree)` long, and `outEdgeIds` is only written when
 // `edgeIds` is not empty.
 template<typename ColT>
 void copyOrSampleRow(c10::ArrayRef<ColT> columns,
                      c10::ArrayRef<int64_t> edgeIds,
+                     c10::ArrayRef<float> weights,
                      int64_t reqNum,
                      at::TensorAccessor<int64_t, 1> outNeighbors,
                      at::TensorAccessor<int64_t, 1> outEdgeIds,
@@ -127,10 +133,15 @@ void copyOrSampleRow(c10::ArrayRef<ColT> columns,
         rowEdgeIds = &outEdgeIds[offset];
     }
     if (reqNum < degree) {
-        std::uniform_int_distribution<int64_t> distribution(0, degree - 1);
         auto& engine = threadEngine();
+        const bool weighted = !weights.empty();
+        std::uniform_int_distribution<int64_t> uniformDistribution(0, degree - 1);
+        std::discrete_distribution<int64_t> weightedDistribution;
+        if (weighted) {
+            weightedDistribution = std::discrete_distribution<int64_t>(weights.begin(), weights.end());
+        }
         for (int64_t i = 0; i < reqNum; ++i) {
-            const int64_t position = distribution(engine);
+            const int64_t position = weighted ? weightedDistribution(engine) : uniformDistribution(engine);
             rowNeighbors[i] = static_cast<int64_t>(columns[position]);
             if (withEdgeIds) {
                 rowEdgeIds[i] = edgeIds[position];
@@ -154,6 +165,10 @@ void gatherRows(const RegisteredCsr& csr,
                 at::TensorAccessor<int64_t, 1> outNeighbors,
                 c10::ArrayRef<int64_t> edgeIds,
                 at::TensorAccessor<int64_t, 1> outEdgeIds) {
+    c10::ArrayRef<float> edgeWeights;
+    if (csr.edgeWeights.has_value()) {
+        edgeWeights = c10::ArrayRef<float>(csr.edgeWeights->data_ptr<float>(), csr.edgeWeights->numel());
+    }
     const c10::ArrayRef<RowT> rowPtr(csr.indptr.data_ptr<RowT>(), csr.indptr.numel());
     const c10::ArrayRef<ColT> colIdx(csr.indices.data_ptr<ColT>(), csr.indices.numel());
     const bool writeEdgeIds = !edgeIds.empty();
@@ -169,7 +184,12 @@ void gatherRows(const RegisteredCsr& csr,
         if (writeEdgeIds) {
             rowEdgeIds = edgeIds.slice(start, degree);
         }
-        copyOrSampleRow<ColT>(colIdx.slice(start, degree), rowEdgeIds, reqNum, outNeighbors, outEdgeIds, offset);
+        c10::ArrayRef<float> rowWeights;
+        if (!edgeWeights.empty()) {
+            rowWeights = edgeWeights.slice(start, degree);
+        }
+        copyOrSampleRow<ColT>(
+            colIdx.slice(start, degree), rowEdgeIds, rowWeights, reqNum, outNeighbors, outEdgeIds, offset);
         offset += counts[i];
     }
 }
@@ -181,6 +201,7 @@ void registerCsr(int64_t samplerId,
                  torch::Tensor indptr,
                  torch::Tensor indices,
                  std::optional<torch::Tensor> edgeIds,
+                 std::optional<torch::Tensor> edgeWeights,
                  int64_t compressedIdOffset,
                  bool withEdge) {
     TORCH_CHECK(indptr.device().is_cpu(), "registerCsr: indptr must be on the CPU");
@@ -207,8 +228,21 @@ void registerCsr(int64_t samplerId,
         TORCH_CHECK(edgeIds->scalar_type() == torch::kInt64, "registerCsr: edge ids must be int64");
         TORCH_CHECK(edgeIds->size(0) == indices.size(0), "registerCsr: edge ids and indices differ in length");
     }
-    auto csr = std::make_shared<const RegisteredCsr>(
-        RegisteredCsr{std::move(indptr), std::move(indices), std::move(edgeIds), compressedIdOffset, withEdge});
+    if (edgeWeights.has_value()) {
+        TORCH_CHECK(edgeWeights->device().is_cpu(), "registerCsr: edge weights must be on the CPU");
+        TORCH_CHECK(edgeWeights->is_contiguous(), "registerCsr: edge weights must be contiguous");
+        TORCH_CHECK(edgeWeights->dim() == 1, "registerCsr: edge weights must be 1-D");
+        TORCH_CHECK(edgeWeights->scalar_type() == torch::kFloat32,
+                    "registerCsr: edge weights must be float32, got ",
+                    edgeWeights->scalar_type());
+        TORCH_CHECK(edgeWeights->size(0) == indices.size(0), "registerCsr: edge weights and indices differ in length");
+    }
+    auto csr = std::make_shared<const RegisteredCsr>(RegisteredCsr{std::move(indptr),
+                                                                   std::move(indices),
+                                                                   std::move(edgeIds),
+                                                                   std::move(edgeWeights),
+                                                                   compressedIdOffset,
+                                                                   withEdge});
     std::unique_lock<std::shared_mutex> lock(registryMutex());
     registry()[{samplerId, edgeType}] = std::move(csr);
 }
