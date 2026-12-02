@@ -65,7 +65,10 @@ def _sample_hop_on_partition(rank: int, master_port: int, output: dict) -> None:
     init_worker_group(world_size=2, rank=rank)
     init_rpc(master_addr="127.0.0.1", master_port=master_port, num_rpc_threads=4)
     sampler = BaseDistNeighborSampler(
-        data=_partition_dataset(rank), num_neighbors=[1], concurrency=1
+        data=_partition_dataset(rank),
+        num_neighbors=[1],
+        concurrency=1,
+        device=torch.device("cpu"),
     )
     sampler.start_loop()
     barrier()
