@@ -142,8 +142,7 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
-    # TODO(kmonte): Reduce this :(
-    timeout-minutes: 120
+    timeout-minutes: 100 # Tests as of 2026-12-02 are taking ~76 mins to complete, ~30% buffer
     steps:
     - name: Run Python Unit Tests
       uses: snapchat/gigl/.github/actions/run-command-on-pr@main

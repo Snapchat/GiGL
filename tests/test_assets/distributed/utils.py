@@ -1,6 +1,7 @@
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 import torch
+from graphlearn_torch.distributed import shutdown_rpc
 
 from gigl.common import LocalUri
 from gigl.distributed.graph_store.remote_dist_dataset import RemoteDistDataset
@@ -71,6 +72,41 @@ def create_test_process_group() -> None:
         world_size=1,
         init_method=get_process_group_init_method(),
     )
+
+
+# One check for ``run_checks``: ``(name, check, args)``, run as ``check(*args)``.
+Check = tuple[str, Callable[..., None], tuple]
+
+
+def run_checks(_: int, checks: Sequence[Check]) -> None:
+    """Runs every check in this one process, with a fresh process group per check.
+
+    This is the ``mp.spawn`` target of ``TestCase.run_checks_in_one_process``; call that method from tests.
+    The first argument is the spawn rank and is ignored.
+
+    GLT cannot re-init RPC after ``shutdown_rpc()``, so RPC is shut down once after all checks.
+    Each check must therefore shut down only its own loader/sampler (never call ``shutdown_rpc``)
+    and must not create its own process group.
+
+    Args:
+        _: The rank supplied by ``mp.spawn``. Ignored.
+        checks: The checks to run, in order.
+
+    Raises:
+        Exception: Whatever a check raises; the failing check's name is added as a note.
+    """
+    for name, check, args in checks:
+        # This process is a fresh spawn and checks do not touch the process group, so none exists here.
+        # If one does, a check broke that contract, and ``init_process_group`` raises.
+        create_test_process_group()
+        try:
+            check(*args)
+        except Exception as e:
+            e.add_note(f"check: {name}")
+            raise
+        finally:
+            torch.distributed.destroy_process_group()
+    shutdown_rpc()
 
 
 class MockGraphStoreInfo(GraphStoreInfo):

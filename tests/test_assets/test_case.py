@@ -1,19 +1,25 @@
 import time
-from collections.abc import MutableMapping
+from collections.abc import MutableMapping, Sequence
 from multiprocessing.context import SpawnProcess
 from typing import Final, Optional
 
 import psutil
 import torch
+import torch.multiprocessing as mp
 from absl.testing import absltest
 
 from gigl.common.logger import Logger
-from tests.test_assets.distributed.utils import assert_tensor_equality
+from tests.test_assets.distributed.utils import (
+    Check,
+    assert_tensor_equality,
+    run_checks,
+)
 
 logger = Logger()
 
 DEFAULT_TIMEOUT_SECONDS: Final[float] = 60.0 * 10  # 10 minutes
 DEFAULT_POLL_INTERVAL_SECONDS: Final[float] = 0.1
+DEFAULT_CHECKS_TIMEOUT_SECONDS: Final[float] = 60.0 * 20  # 20 minutes
 
 
 # TODO(kmonte): Migrate us to use this class.
@@ -92,6 +98,30 @@ class TestCase(absltest.TestCase):
             self.fail(
                 f"Timeout of {timeout_seconds}s reached. Processes did not complete within the timeout."
             )
+
+    def run_checks_in_one_process(
+        self,
+        checks: Sequence[Check],
+        timeout_seconds: float = DEFAULT_CHECKS_TIMEOUT_SECONDS,
+    ) -> None:
+        """Run every check, in order, in one spawned process and fail if any check fails.
+
+        Spawning (and re-importing) a process per check dominates distributed test time, so checks share one.
+
+        Each check must shut down only its own loader/sampler (never call ``shutdown_rpc``)
+        and must not create its own process group; see ``run_checks``.
+
+        Args:
+            checks: ``(name, check, args)`` tuples, run as ``check(*args)``.
+                ``check`` must be a module-level function, because it is pickled for the spawned process.
+            timeout_seconds: Maximum time to wait for the spawned process.
+        """
+        process_context = mp.spawn(fn=run_checks, args=(checks,), join=False)
+        # join() raises if the process failed, and returns False if it is still running at the timeout.
+        if not process_context.join(timeout=timeout_seconds):
+            self.kill_all_children_processes()
+            names = [name for name, _, _ in checks]
+            self.fail(f"Checks {names} did not finish within {timeout_seconds}s.")
 
     def assert_tensor_equality(
         self, tensor_a: torch.Tensor, tensor_b: torch.Tensor, dim: Optional[int] = None

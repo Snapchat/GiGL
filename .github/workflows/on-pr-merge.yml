@@ -25,6 +25,7 @@ jobs:
     # Our tests take a long time to run, so this is not ideal.
     if: github.event_name == 'merge_group'
     runs-on: ubuntu-24.04
+    timeout-minutes: 100 # Tests as of 2026-12-02 are taking ~76 mins to complete, ~30% buffer
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Setup development environment
