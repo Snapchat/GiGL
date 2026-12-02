@@ -6,7 +6,9 @@ for every id. Each test builds the same three-partition graph both ways, samples
 rank, and compares the outputs exactly.
 """
 
+import os
 from typing import Any, Literal
+from unittest import mock
 
 import torch
 import torch.multiprocessing as mp
@@ -27,6 +29,7 @@ from gigl.distributed.base_sampler import (
     _GlobalIdNeighborSampler,
     _is_range_partitioned_compact,
 )
+from gigl.distributed.constants import RANK_LOCAL_CSR_ROWS_ENV
 from gigl.distributed.dist_dataset import DistDataset
 from gigl.distributed.dist_ppr_sampler import DistPPRNeighborSampler
 from gigl.distributed.utils import get_free_port
@@ -113,23 +116,25 @@ def _to_lists(value: Any) -> Any:
 def _sample_on_partition(
     rank: int,
     rpc_port: int,
-    process_group_ports: dict[tuple[Literal["in", "out"], bool], int],
+    process_group_ports: dict[tuple[Literal["in", "out"], bool, bool], int],
     output: dict,
 ) -> None:
-    """Sample every node from this rank for each edge_dir and partition book kind.
+    """Sample every node from this rank for each edge_dir, partition book kind and row layout.
 
-    All four cases run in this one process, one after another, over a single RPC session
+    All six cases run in this one process, one after another, over a single RPC session
     (GLT cannot re-initialize RPC after a shutdown), so the module imports and RPC setup
-    are paid once. Results are stored in ``output`` under (rank, edge_dir, range_partitioned).
+    are paid once. Results are stored in ``output`` under
+    (rank, edge_dir, range_partitioned, rank_local_rows).
     """
     init_worker_group(world_size=_NUM_PARTITIONS, rank=rank)
     init_rpc(master_addr="127.0.0.1", master_port=rpc_port, num_rpc_threads=4)
     for (
         edge_dir,
         range_partitioned,
+        rank_local_rows,
     ), process_group_port in process_group_ports.items():
-        output[(rank, edge_dir, range_partitioned)] = _sample_case(
-            rank, process_group_port, edge_dir, range_partitioned
+        output[(rank, edge_dir, range_partitioned, rank_local_rows)] = _sample_case(
+            rank, process_group_port, edge_dir, range_partitioned, rank_local_rows
         )
     shutdown_rpc()
 
@@ -139,6 +144,7 @@ def _sample_case(
     process_group_port: int,
     edge_dir: Literal["in", "out"],
     range_partitioned: bool,
+    rank_local_rows: bool,
 ) -> dict[str, Any]:
     """Sample every node from this rank, through routing and directly, and return the results."""
     torch.distributed.init_process_group(
@@ -147,14 +153,24 @@ def _sample_case(
         rank=rank,
         world_size=_NUM_PARTITIONS,
     )
-    dataset = _partition_dataset(rank, edge_dir, range_partitioned)
+    rank_local_rows_value = "off"
+    if rank_local_rows:
+        rank_local_rows_value = "on"
+    # The dataset build reads the value when it runs.
+    with mock.patch.dict(os.environ, {RANK_LOCAL_CSR_ROWS_ENV: rank_local_rows_value}):
+        dataset = _partition_dataset(rank, edge_dir, range_partitioned)
     assert isinstance(dataset.graph, dict)
-    start, _ = _PARTITION_RANGES[rank]
+    start, end = _PARTITION_RANGES[rank]
     expected_offset = 0
+    expected_rows = _NUM_NODES
     if range_partitioned:
-        expected_offset = start
+        expected_rows = end
+        if rank_local_rows:
+            expected_offset = start
+            expected_rows = end - start
     for graph in dataset.graph.values():
         assert get_compressed_id_offset(graph.topo) == expected_offset
+        assert graph.topo.indptr.numel() == expected_rows + 1
 
     degrees = compute_and_broadcast_degree_tensor(dataset.graph, edge_dir)
     sampler = BaseDistNeighborSampler(
@@ -195,13 +211,17 @@ def _sample_case(
     return result
 
 
-def _run() -> dict[tuple[int, str, bool], Any]:
-    """Spawn the partitions once and return results keyed by (rank, edge_dir, range_partitioned)."""
+def _run() -> dict[tuple[int, str, bool, bool], Any]:
+    """Spawn the partitions once and return results keyed by (rank, edge_dir, range_partitioned, rank_local_rows)."""
     output = mp.Manager().dict()
     process_group_ports = {
-        (edge_dir, range_partitioned): get_free_port()
+        (edge_dir, range_partitioned, rank_local_rows): get_free_port()
         for edge_dir in ("in", "out")
-        for range_partitioned in (False, True)
+        for range_partitioned, rank_local_rows in (
+            (False, True),
+            (True, True),
+            (True, False),
+        )
     }
     mp.spawn(
         _sample_on_partition,
@@ -241,8 +261,8 @@ class RangePartitionedSamplingTest(TestCase):
         results = _run()
         for edge_dir in ("in", "out"):
             for rank in range(_NUM_PARTITIONS):
-                every_row = results[(rank, edge_dir, False)]
-                offset_rows = results[(rank, edge_dir, True)]
+                every_row = results[(rank, edge_dir, False, True)]
+                offset_rows = results[(rank, edge_dir, True, True)]
                 self.assertEqual(set(offset_rows), set(every_row))
                 for edge_type in (_FOLLOWS, _LIKES):
                     for kind, result in (("tensor", every_row), ("range", offset_rows)):
@@ -257,11 +277,18 @@ class RangePartitionedSamplingTest(TestCase):
                     self.assertEqual(
                         offset_rows[key], expected, f"{edge_dir} rank {rank} {key}"
                     )
+                # With rank-local rows off, every rank has offset 0 and rows up to its range end.
+                full_range_rows = results[(rank, edge_dir, True, False)]
+                self.assertEqual(set(full_range_rows), set(every_row))
+                for key, expected in every_row.items():
+                    self.assertEqual(
+                        full_range_rows[key], expected, f"{edge_dir} rank {rank} {key}"
+                    )
             # The graph must give the samplers real work: some neighbors from every partition.
-            sampled = results[(0, edge_dir, False)][f"routed/{_FOLLOWS}/-1"]
+            sampled = results[(0, edge_dir, False, True)][f"routed/{_FOLLOWS}/-1"]
             self.assertGreater(len(sampled["nbr"]), _NUM_NODES)
             self.assertEqual(
-                results[(0, edge_dir, False)]["degrees"]["user"][27:], [0, 0, 0]
+                results[(0, edge_dir, False, True)]["degrees"]["user"][27:], [0, 0, 0]
             )
 
 

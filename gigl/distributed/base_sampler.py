@@ -3,7 +3,7 @@ import queue
 import traceback
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Dict, Iterator, Literal, Optional, Union
+from typing import Dict, Final, Iterator, Literal, Optional, Union
 
 import torch
 from graphlearn_torch.channel import ChannelBase, SampleMessage
@@ -23,6 +23,7 @@ from graphlearn_torch.distributed.event_loop import (
 )
 from graphlearn_torch.distributed.rpc import (
     RpcDataPartitionRouter,
+    all_gather,
     rpc_register,
     rpc_request_async,
     rpc_sync_data_partitions,
@@ -45,6 +46,10 @@ from graphlearn_torch.utils import (
 from jaxtyping import Int64, Integer
 
 from gigl.common.logger import Logger
+from gigl.distributed.constants import (
+    NATIVE_NEIGHBOR_LOOKUP_ENV,
+    resolve_native_neighbor_lookup,
+)
 from gigl.distributed.sampler import (
     EDGE_PACKED_FEATURES_METADATA_KEY,
     NEGATIVE_LABEL_METADATA_KEY,
@@ -55,6 +60,12 @@ from gigl.distributed.sampler import (
 from gigl.distributed.utils.fused_feature import (
     FusedDistFeature,
     build_fused_dist_feature,
+)
+from gigl.distributed.utils.native_neighbor_lookup import (
+    NativeLookupReply,
+    lookup_local,
+    lookup_remote,
+    register_partition_csr,
 )
 from gigl.distributed.utils.partition_routing import group_by_partition
 from gigl.distributed.utils.sampling_errors import (
@@ -137,6 +148,9 @@ def _is_range_partitioned_compact(data: DistDataset) -> bool:
     GiGL's compact build (:class:`gigl.utils.csr.CompactTopology`) under a range partition book
     stores rows from the rank's range start, as recorded in ``compressed_id_offset``.
     This holds on every rank, including rank 0, whose offset is 0, so all ranks agree.
+    It stays true under ``GIGL_RANK_LOCAL_CSR_ROWS=off``, where every offset is 0 and each rank stores a
+    row for every id below its range end; negative sampling and subgraph extraction in GiGL's samplers
+    still raise.
     Graphs that fall back to GLT's build, and tensor partition books, keep a row per id.
 
     Args:
@@ -233,6 +247,9 @@ class _GlobalIdNeighborSampler(NeighborSampler):
                 "Subgraph extraction is not supported on a range-partitioned compact topology"
             )
         super().lazy_init_subgraph_op()
+
+
+_NATIVE_NEIGHBOR_LOOKUP_GATHER_TAG: Final[str] = "gigl_native_neighbor_lookup"
 
 
 class BaseDistNeighborSampler(GLTDistNeighborSampler):
@@ -462,6 +479,13 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         # rpc register
         rpc_sample_callee = RpcSamplingCallee(self.sampler, self.device)
         self.rpc_sample_callee_id = rpc_register(rpc_sample_callee)
+        # GiGL: serve local and remote one-hop lookups with the native neighbor lookup unless turned off. If any rank
+        # cannot serve it, every rank raises.
+        # How registration, local reads and remote reads fit together: gigl/distributed/utils/native_neighbor_lookup.py.
+        self._native_neighbor_lookup = False
+        if resolve_native_neighbor_lookup():
+            self._enable_native_neighbor_lookup_on_all_ranks()
+            self._native_neighbor_lookup = True
         rpc_subgraph_callee = RpcSubGraphCallee(self.sampler, self.device)
         self.rpc_subgraph_callee_id = rpc_register(rpc_subgraph_callee)
 
@@ -881,6 +905,66 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             if p_ids.shape[0] > 0:
                 yield pidx, p_ids, torch.masked_select(orders, p_mask)
 
+    def _enable_native_neighbor_lookup_on_all_ranks(self) -> None:
+        """Registers this partition's CSR for native neighbor lookups, and raises on every rank if any rank cannot.
+
+        Each rank registers its own CSR, then sends its status (``None``, or the reason it cannot register) with one
+        ``all_gather`` over the sampling RPC group. If any rank sent a reason, every rank raises one ``RuntimeError``
+        that names each failed rank and its reason. There is no fallback to GLT's Python callee; to run without the
+        native lookup, set ``GIGL_NATIVE_NEIGHBOR_LOOKUP=off``.
+
+        A rank never raises before the ``all_gather``, because GLT's ``all_gather`` waits with no timeout and the other
+        ranks would hang.
+        The ``all_gather`` also orders every rank's registration before any rank's first request.
+
+        This runs once per sampler, from ``__init__``, right after ``rpc_register`` of the sampling callee.
+        In colocated mode that is once per sampling worker process per loader.
+        In graph-store mode it is once per registered channel, because each ``REGISTER_INPUT`` builds a new sampler in
+        the long-lived worker process (the ``create_dist_sampler`` call in ``_handle_command``,
+        ``gigl/distributed/graph_store/shared_dist_sampling_producer.py:716``).
+
+        It is a collective: every process in the sampling RPC group must call it in the same order, like
+        ``rpc_register``.
+        It is never on the per-batch path.
+
+        Example:
+            With 4 ranks, if rank 2 uses weighted sampling, all 4 ranks raise a ``RuntimeError`` that names rank 2 and
+            "weighted sampling is on".
+
+        Raises:
+            RuntimeError: If any rank cannot register its CSR, or if a process in the group has
+                ``GIGL_NATIVE_NEIGHBOR_LOOKUP`` set differently.
+        """
+        failure_reason = register_partition_csr(
+            self.rpc_sample_callee_id,
+            self.dist_graph.local_graph,
+            with_edge=self.with_edge,
+            with_weight=self.with_weight,
+            device=self.device,
+            seed=self.seed,
+        )
+        # Tagged, so a process with the flag off (whose next collective is ``rpc_register``) fails loudly here.
+        gathered = all_gather((_NATIVE_NEIGHBOR_LOOKUP_GATHER_TAG, failure_reason))
+        for worker_name, value in gathered.items():
+            if not (
+                isinstance(value, tuple)
+                and value[0] == _NATIVE_NEIGHBOR_LOOKUP_GATHER_TAG
+            ):
+                raise RuntimeError(
+                    f"{NATIVE_NEIGHBOR_LOOKUP_ENV} must be set identically on every process; {worker_name} sent "
+                    f"{value!r} to the native neighbor lookup all-ranks check"
+                )
+        failures: list[str] = []
+        for worker_name, value in gathered.items():
+            if value[1] is not None:
+                failures.append(f"{worker_name}: {value[1]}")
+        if failures:
+            raise RuntimeError(
+                f"The native neighbor lookup cannot be used for sampler {self.rpc_sample_callee_id}; "
+                f"failed ranks and reasons: {'; '.join(failures)}. "
+                f"Set {NATIVE_NEIGHBOR_LOOKUP_ENV}=off to run without it."
+            )
+
     async def _sample_one_hop(
         self,
         srcs: Int64[torch.Tensor, "num_srcs"],
@@ -894,6 +978,10 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         a change to it is noticed.
 
         Lines marked ``# GiGL:`` differ from GLT 0.2.4; everything else is copied.
+
+        With the native neighbor lookup on, local and remote nodes go through the same C++ kernel, so one hop uses
+        one kernel and one random stream. The local lookup is a torch operator call, which releases the interpreter
+        lock. With it off, local nodes use ``self.sampler.sample_one_hop`` and remote nodes use GLT's Python callee.
 
         Args:
             srcs: Source node ids for this hop.
@@ -910,7 +998,13 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         if self.data.graph_caching:
             nbr_out: Optional[NeighborOutput] = None
             if srcs.numel() > 0:
-                nbr_out = self.sampler.sample_one_hop(srcs, num_nbr, etype)
+                # GiGL: with the native lookup on, local nodes use the same C++ kernel as remote ones.
+                if self._native_neighbor_lookup:
+                    nbr_out = lookup_local(
+                        self.rpc_sample_callee_id, etype, srcs, num_nbr
+                    )
+                else:
+                    nbr_out = self.sampler.sample_one_hop(srcs, num_nbr, etype)
             return nbr_out  # type: ignore[return-value]
 
         orders: Int64[torch.Tensor, "num_srcs"] = torch.arange(
@@ -932,38 +1026,68 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             node_pb = node_pb[src_ntype]
         partition_results: list[PartialNeighborOutput] = []
         remote_orders_list: list[Int64[torch.Tensor, "_num_selected"]] = []
-        futs: list[torch.futures.Future[NeighborOutput]] = []
+        # GLT's futures resolve to ``NeighborOutput``; native ones to the tuple of its fields.
+        futs: list[
+            Union[
+                torch.futures.Future[NeighborOutput],
+                torch.futures.Future[NativeLookupReply],
+            ]
+        ] = []
         # GiGL: one grouped routing call replaces GLT's per-partition mask loop.
         for pidx, p_ids, p_orders in self._group_hop_srcs_by_partition(
             srcs, orders, partition_ids, node_pb
         ):
             if pidx == self.data.partition_idx:
-                p_nbr_out: NeighborOutput = self.sampler.sample_one_hop(
-                    p_ids, num_nbr, etype
-                )
+                # GiGL: with the native lookup on, local nodes use the same C++ kernel as remote ones.
+                if self._native_neighbor_lookup:
+                    p_nbr_out: NeighborOutput = lookup_local(
+                        self.rpc_sample_callee_id, etype, p_ids, num_nbr
+                    )
+                else:
+                    p_nbr_out = self.sampler.sample_one_hop(p_ids, num_nbr, etype)
                 partition_results.append(PartialNeighborOutput(p_orders, p_nbr_out))
             else:
                 remote_orders_list.append(p_orders)
                 to_worker = self.rpc_router.get_to_worker(pidx)
-                futs.append(
-                    rpc_request_async(
-                        to_worker,
-                        self.rpc_sample_callee_id,
-                        args=(p_ids.cpu(), num_nbr, etype),
+                # GiGL: a native request is served without the interpreter lock.
+                if self._native_neighbor_lookup:
+                    futs.append(
+                        lookup_remote(
+                            to_worker,
+                            self.rpc_sample_callee_id,
+                            etype,
+                            p_ids.cpu(),
+                            num_nbr,
+                        )
                     )
-                )
+                else:
+                    futs.append(
+                        rpc_request_async(
+                            to_worker,
+                            self.rpc_sample_callee_id,
+                            args=(p_ids.cpu(), num_nbr, etype),
+                        )
+                    )
         if len(remote_orders_list) == 0:
             if len(partition_results) > 0:
                 return partition_results[0].output
             return torch.tensor([], device=device, dtype=torch.int64)  # type: ignore[return-value]
         # GiGL: GLT's ``if not len(futs) == 0`` guard is dropped; it is always true here.
         res_fut_list: list[
-            torch.futures.Future[NeighborOutput]
+            Union[
+                torch.futures.Future[NeighborOutput],
+                torch.futures.Future[NativeLookupReply],
+            ]
         ] = await wrap_torch_future(torch.futures.collect_all(futs))
         for i, res_fut in enumerate(res_fut_list):
+            reply = res_fut.wait()
+            # GiGL: a native reply is the tuple of ``NeighborOutput``'s fields; GLT's callee returns a
+            # ``NeighborOutput``.
+            if self._native_neighbor_lookup:
+                reply = NeighborOutput(*reply)
             partition_results.append(
                 PartialNeighborOutput(
-                    index=remote_orders_list[i], output=res_fut.wait().to(device)
+                    index=remote_orders_list[i], output=reply.to(device)
                 )
             )
         return self._stitch_sample_results(srcs, partition_results)

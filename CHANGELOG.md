@@ -6,8 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.4.0] - Nov 19, 2026
+
+This release has been a long time coming, and there have been many people who worked on it. Thank you to everyone,
+@mkolodner-sc, @dsaini2-sc, @yliu2-sc, @zfan3-sc, @svij-sc, and @kmontemayor2-sc.
+
+Some highlights:
+
+1. GiGL now has Graph Transformer architectures built in
+2. GiGL now supports running on mulitple Python versions
+3. GiGL Data Preprocessor now writes to Parquet by default (saving ~40% Dataflow CPU and RAM at scale)
+4. GiGL can injest Parquet for live subgraph sampling (approx 14x faster than TFRecord)
+5. GiGL can partition edges at scale ~10x faster
+6. GiGL samples at scale > 2x faster
+
 ### Added
 
+- The mocked test datasets also hold Parquet files, and their preprocessed metadata sets `parquet_uri_prefix` next to
+  `tfrecord_uri_prefix`. All mocked datasets are regenerated with one new version, so GLT tests load them with
+  `ParquetDataLoader` by @kmontemayor2-sc
+- Add `GIGL_RANK_LOCAL_CSR_ROWS=off` to keep the full-range CSR layout under range partitioning (every rank stores a row
+  for each id below its range end, offset 0) instead of the rank-local rows from #885. Callers that sample with global
+  ids through GLT's own samplers get no neighbors on ranks above 0 with the rank-local layout. The variable is read once
+  when the dataset is built and must be the same on every machine by @kmontemayor2-sc
 - Add Parquet output to the data preprocessor, with one `node_id` / `src` / `dst` column per id, a fixed-width float32
   `features` column, one column per label, and a `FixedSizeBinary` column of packed bytes for quantized features. Each
   entity directory gets a `_row_counts.json` manifest and the metadata records `parquet_uri_prefix` by @kmontemayor2-sc
@@ -70,15 +91,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   cost per message; `mpt_uv` splits each payload across 16 extra TCP connections, which is 2-5x faster for
   multi-megabyte payloads and about 25% slower per small message; `cma` copies the payload straight out of the sender's
   memory (same host only, needs ptrace access) and is faster than `basic` only for multi-megabyte payloads. Each value
-  is described at `SAMPLING_RPC_CHANNELS_ENV` in `gigl/distributed/constants.py`. Unset, the default equals
-  GraphLearn-Torch's (`mpt_uv,basic`). Use the same value on every node of a job. A bad value fails in the parent
-  process before workers are spawned for the colocated sampling producer and the graph-store sampling backend, and in
-  the process that initializes RPC (the `mp.spawn` child, or each loader worker at startup) for the dataset-building
-  process and the colocated loader worker. The colocated loader worker, the dataset-building process, the colocated
-  sampling producer and the graph-store sampling worker subprocesses honor the variable. The graph-store `init_server`
-  and `init_client` (which accept `is_dynamic`) and GraphLearn-Torch's own `init_server`/`init_client` keep
-  GraphLearn-Torch's `init_rpc` and its default channels; they still share `basic` with every other process. A unit test
-  hashes the upstream source so a GraphLearn-Torch upgrade that changes it is noticed
+  is described at `SAMPLING_RPC_CHANNELS_ENV` in `gigl/distributed/constants.py`. Unset, the default is `basic`
+  (GraphLearn-Torch's is `mpt_uv,basic`; set `GIGL_SAMPLING_RPC_CHANNELS=mpt_uv,basic` to use it). On an 80-machine
+  colocated inference workload `basic` was about 1.8x faster per batch than `mpt_uv` and used about 4x less sampler CPU.
+  Use the same value on every node of a job. A bad value fails in the parent process before workers are spawned for the
+  colocated sampling producer and the graph-store sampling backend, and in the process that initializes RPC (the
+  `mp.spawn` child, or each loader worker at startup) for the dataset-building process and the colocated loader worker.
+  The colocated loader worker, the dataset-building process, the colocated sampling producer and the graph-store
+  sampling worker subprocesses honor the variable. The graph-store `init_server` and `init_client` (which accept
+  `is_dynamic`) and GraphLearn-Torch's own `init_server`/`init_client` keep GraphLearn-Torch's `init_rpc` and its
+  channels (`mpt_uv,basic`); they still share `basic` with every other process. A unit test hashes the upstream source
+  so a GraphLearn-Torch upgrade that changes it is noticed
 - Route ids to partitions with one stable sort instead of a mask and two `masked_select` calls per partition, in the
   neighbor samplers' one-hop sampling and in `FusedDistFeature` remote lookups. GraphLearn-Torch's per-partition loop
   releases and reacquires the GIL in every torch op, so with many partitions it dominates the sampler's event-loop
@@ -136,7 +159,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   spellings and returns a `bool`, because Python 3.12 removes `distutils` by @kmontemayor2-sc
 - Support the Python minors listed in `SUPPORTED_PYTHON_VERSIONS` in `gigl/dep_vars.env` (3.11 to 3.13,
   `requires-python = ">=3.11,<3.14"`), and publish `gigl-core` wheels for each by @kmontemayor2-sc in
-  https://github.com/Snapchat/GiGL/pull/PENDING
+  https://github.com/Snapchat/GiGL/pull/845
   - 3.11 stays the default, and the full CI suite runs on Python 3.11.14. Each image runs a pinned patch: 3.11.14 (the
     `.python-version` value), 3.12.14 or 3.13.15.
   - **Breaking:** Docker images and the KFP pipeline are published once per Python minor, with a `-py311`, `-py312` or
@@ -179,6 +202,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- The `transform` extra installs on macOS arm64: `tensorflow-data-validation`, `tensorflow-metadata`,
+  `tensorflow-transform` and `tfx-bsl` are no longer excluded on darwin, so `make mock_assets` no longer fails with
+  `ModuleNotFoundError: tensorflow_metadata` by @kmontemayor2-sc
+- The `pyg27-torch28-cpu` extra installs `pyg_lib`, `torch_cluster`, `torch_scatter`, `torch_sparse` and
+  `torch_spline_conv` on macOS arm64, so PyG's `NeighborLoader` works there by @kmontemayor2-sc
+- `ty` is configured with `python-platform = "linux"`, so type checking no longer reports Linux-only APIs such as
+  `os.posix_fallocate` when run on macOS by @kmontemayor2-sc
 - `GraphTransformerEncoder` k-hop relation attention and messages no longer use sampled edges into an anchor's last-hop
   tokens. Those edges exist only because another seed in the batch, such as an ABLP positive label, was expanded, so
   they leaked the label at train time and made embeddings depend on batch composition
@@ -203,9 +233,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `use_all2all`; the sampling producers raise `ValueError` if `use_all2all` is set by @kmontemayor2-sc
 - Remove `GraphBackend`, `GnnModel`, and `GraphBuilderFactory`; instantiate `PygGraphBuilder()` directly, remove the
   dataloader `graph_backend` keyword, and remove the model `graph_backend` property by @kmontemayor2-sc in
-  https://github.com/Snapchat/GiGL/pull/PENDING
+  https://github.com/Snapchat/GiGL/pull/770
 - Remove the deprecated `RESOURCE_CONFIG_PATH` environment variable; use `GIGL_RESOURCE_CONFIG_URI` instead by
-  @kmontemayor2-sc in https://github.com/Snapchat/GiGL/pull/PENDING
+  @kmontemayor2-sc in https://github.com/Snapchat/GiGL/pull/710
 
 ## [0.3.1] - Jun 4, 2026
 
