@@ -96,14 +96,15 @@ def run_checks(_: int, checks: Sequence[Check]) -> None:
         Exception: Whatever a check raises; the failing check's name is added as a note.
     """
     for name, check, args in checks:
-        if not torch.distributed.is_initialized():
-            create_test_process_group()
+        # This process is a fresh spawn and checks do not touch the process group, so none exists here.
+        # If one does, a check broke that contract, and ``init_process_group`` raises.
+        create_test_process_group()
         try:
             check(*args)
         except Exception as e:
             e.add_note(f"check: {name}")
             raise
-        if torch.distributed.is_initialized():
+        finally:
             torch.distributed.destroy_process_group()
     shutdown_rpc()
 
