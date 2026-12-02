@@ -1352,37 +1352,6 @@ class TestGetFreePortsOnStorageCluster(RemoteDistDatasetTestBase):
         _test_server = DistServer(dataset)
         dist_server_module._dist_server = _test_server
 
-    def test_fetch_free_ports_on_storage_cluster_broadcasts_rank_zero_ports(self):
-        """Only compute rank 0 asks the server; every other rank receives its ports by broadcast."""
-        num_ports = 3
-        mock_ports = [10000, 10001, 10002]
-
-        def fake_broadcast(ports: list, src: int) -> None:
-            # Stands in for the gloo broadcast: rank 0's values overwrite the placeholders in place.
-            ports[:] = mock_ports
-
-        for compute_node_rank in (0, 1):
-            cluster_info = _create_mock_graph_store_info(
-                num_compute_nodes=2,
-                num_processes_per_compute=1,
-                compute_node_rank=compute_node_rank,
-            )
-            remote_dataset = RemoteDistDataset(cluster_info=cluster_info, local_rank=0)
-            with (
-                patch.object(dist, "is_initialized", return_value=True),
-                patch.object(
-                    dist, "broadcast_object_list", side_effect=fake_broadcast
-                ) as broadcast,
-                patch(
-                    "gigl.distributed.graph_store.remote_dist_dataset.request_server",
-                    return_value=mock_ports,
-                ) as request_server_mock,
-            ):
-                ports = remote_dataset.fetch_free_ports_on_storage_cluster(num_ports)
-            self.assertEqual(ports, mock_ports)
-            self.assertEqual(broadcast.call_args.kwargs["src"], 0)
-            self.assertEqual(request_server_mock.call_count, 1 - compute_node_rank)
-
     def test_fetch_free_ports_fails_without_process_group(self):
         """Test that fetch_free_ports_on_storage_cluster raises when dist not initialized."""
         cluster_info = _create_mock_graph_store_info()

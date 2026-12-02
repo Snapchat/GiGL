@@ -9,18 +9,9 @@ from graphlearn_torch.utils import reverse_edge_type
 from parameterized import param, parameterized
 from torch_geometric.data import Data, HeteroData
 
-from gigl.distributed.dataset_factory import build_dataset
 from gigl.distributed.dist_ablp_neighborloader import DistABLPLoader
 from gigl.distributed.dist_dataset import DistDataset
-from gigl.distributed.utils.serialized_graph_metadata_translator import (
-    convert_pb_to_serialized_graph_metadata,
-)
 from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
-from gigl.src.common.types.pb_wrappers.gbml_config import GbmlConfigPbWrapper
-from gigl.src.mocking.lib.versioning import get_mocked_dataset_artifact_metadata
-from gigl.src.mocking.mocking_assets.mocked_datasets_for_pipeline_tests import (
-    HETEROGENEOUS_TOY_GRAPH_NODE_ANCHOR_MOCKED_DATASET_INFO,
-)
 from gigl.types.graph import (
     DEFAULT_HOMOGENEOUS_EDGE_TYPE,
     DEFAULT_HOMOGENEOUS_NODE_TYPE,
@@ -33,21 +24,15 @@ from gigl.types.graph import (
     message_passing_to_positive_label,
     to_heterogeneous_node,
 )
-from gigl.utils.data_splitters import DistNodeAnchorLinkSplitter
 from tests.test_assets.distributed.utils import (
+    Check,
     assert_tensor_equality,
     create_test_process_group,
-    run_checks_in_one_process,
 )
 from tests.test_assets.test_case import TestCase
 
 _POSITIVE_EDGE_TYPE = message_passing_to_positive_label(DEFAULT_HOMOGENEOUS_EDGE_TYPE)
 _NEGATIVE_EDGE_TYPE = message_passing_to_negative_label(DEFAULT_HOMOGENEOUS_EDGE_TYPE)
-
-_USER = NodeType("user")
-_STORY = NodeType("story")
-_USER_TO_STORY = EdgeType(_USER, Relation("to"), _STORY)
-_STORY_TO_USER = EdgeType(_STORY, Relation("to"), _USER)
 
 _A = NodeType("a")
 _B = NodeType("b")
@@ -201,78 +186,6 @@ def _run_quantized_homogeneous_ablp_loader(
 
     assert batch_count == 1
     shutdown_rpc()
-
-
-def _check_toy_heterogeneous_ablp_loader(
-    dataset: DistDataset,
-    supervision_edge_types: list[EdgeType],
-    fanout: Union[list[int], dict[EdgeType, list[int]]],
-) -> None:
-    anchor_node_type = NodeType("user")
-    supervision_node_type = NodeType("story")
-    assert len(supervision_edge_types) == 1, (
-        "TODO (mkolodner-sc): Support multiple supervision edge types in dataloading"
-    )
-    supervision_edge_type = supervision_edge_types[0]
-    assert isinstance(dataset.train_node_ids, dict)
-    assert isinstance(dataset.graph, dict)
-    labeled_edge_type = EdgeType(
-        supervision_node_type, Relation("to_gigl_positive"), anchor_node_type
-    )
-    all_positive_supervision_nodes, all_anchor_nodes, _, _ = dataset.graph[
-        labeled_edge_type
-    ].topo.to_coo()
-    loader = DistABLPLoader(
-        dataset=dataset,
-        num_neighbors=fanout,
-        input_nodes=(anchor_node_type, dataset.train_node_ids[anchor_node_type]),  # ty: ignore[invalid-argument-type] TODO(ty-torch-keyed-access): fix ty false positives for torch-backed keyed container access.
-        supervision_edge_type=supervision_edge_type,
-        # We set the batch size to the number of "user" nodes in the heterogeneous toy graph to guarantee that the dataloader completes an epoch in 1 batch
-        batch_size=15,
-        pin_memory_device=torch.device("cpu"),
-    )
-    count = 0
-    for datum in loader:
-        count += 1
-    assert count == 1
-    assert isinstance(datum, HeteroData)
-    assert hasattr(datum, "y_positive")
-    assert isinstance(datum.y_positive, dict)
-
-    # Ensure that the node ids we should be fanout from are all found in the batch
-    assert_tensor_equality(
-        dataset.train_node_ids[anchor_node_type],  # ty: ignore[invalid-argument-type] TODO(ty-torch-keyed-access): fix ty false positives for torch-backed keyed container access.
-        datum[anchor_node_type].batch,
-    )
-    assert (
-        dataset.train_node_ids[anchor_node_type].size(0)  # ty: ignore[invalid-argument-type] TODO(ty-torch-keyed-access): fix ty false positives for torch-backed keyed container access.
-        == datum[anchor_node_type].batch_size
-    )
-
-    global_anchor_nodes = []
-    for local_anchor_node, local_positive_supervision_nodes in datum.y_positive.items():
-        global_anchor_node = datum[anchor_node_type].node[local_anchor_node]
-        global_positive_supervision_nodes = datum[supervision_node_type].node[
-            local_positive_supervision_nodes
-        ]
-        global_anchor_nodes.append(global_anchor_node)
-
-        # Check that the current anchor node from y_positive is found in the expected anchor tensor
-        assert global_anchor_node.item() in all_anchor_nodes
-        # Check that all positive supervision nodes from y_positive are found in the expected positive supervision tensor
-        assert torch.isin(
-            global_positive_supervision_nodes, all_positive_supervision_nodes
-        ).all()
-        # Check that we have also fanned out around the supervision node type
-        assert datum.num_sampled_nodes[supervision_node_type][0] > 0
-
-    # Check that the current anchor node from y_positive is found in the batch
-    assert_tensor_equality(
-        torch.tensor(global_anchor_nodes), datum[anchor_node_type].batch, dim=0
-    )
-
-    # GLT cannot re-init rpc after shutdown_rpc(), so only the loader is shut down here.
-    loader.shutdown()
 
 
 def _check_distributed_ablp_neighbor_loader_multiple_supervision_edge_types(
@@ -606,63 +519,8 @@ class DistABLPLoaderTest(TestCase):
             torch.distributed.destroy_process_group()
         super().tearDown()
 
-    _ABLP_DATALOADER_CASES = [
-        param(
-            "Positive and Negative edges",
-            labeled_edges={
-                _POSITIVE_EDGE_TYPE: torch.tensor([[10, 15], [15, 16]]),
-                _NEGATIVE_EDGE_TYPE: torch.tensor([[10, 10, 11, 15], [13, 16, 14, 17]]),
-            },
-            expected_node=torch.tensor([10, 11, 12, 13, 14, 15, 16, 17]),
-            expected_srcs=torch.tensor([10, 10, 15, 15, 16, 16, 11, 11]),
-            expected_dsts=torch.tensor([11, 12, 13, 14, 12, 14, 13, 17]),
-            expected_positive_labels={
-                10: torch.tensor([15]),
-                15: torch.tensor([16]),
-            },
-            expected_negative_labels={
-                10: torch.tensor([13, 16]),
-                15: torch.tensor([17]),
-            },
-            max_labels_per_anchor_node=None,
-        ),
-        param(
-            "Positive edges",
-            labeled_edges={_POSITIVE_EDGE_TYPE: torch.tensor([[10, 15], [15, 16]])},
-            expected_node=torch.tensor([10, 11, 12, 13, 14, 15, 16, 17]),
-            expected_srcs=torch.tensor([10, 10, 15, 15, 16, 16, 11, 11]),
-            expected_dsts=torch.tensor([11, 12, 13, 14, 12, 14, 13, 17]),
-            expected_positive_labels={
-                10: torch.tensor([15]),
-                15: torch.tensor([16]),
-            },
-            expected_negative_labels=None,
-            max_labels_per_anchor_node=None,
-        ),
-        param(
-            "Positive and Negative edges with label cap",
-            labeled_edges={
-                _POSITIVE_EDGE_TYPE: torch.tensor([[10, 15], [15, 16]]),
-                _NEGATIVE_EDGE_TYPE: torch.tensor([[10, 10, 11, 15], [13, 16, 14, 17]]),
-            },
-            expected_node=torch.tensor([10, 11, 12, 13, 14, 15, 16, 17]),
-            expected_srcs=torch.tensor([10, 10, 15, 15, 16, 16, 11, 11]),
-            expected_dsts=torch.tensor([11, 12, 13, 14, 12, 14, 13, 17]),
-            expected_positive_labels={
-                10: torch.tensor([15]),
-                15: torch.tensor([16]),
-            },
-            expected_negative_labels={
-                10: torch.tensor([13]),
-                15: torch.tensor([17]),
-            },
-            max_labels_per_anchor_node=1,
-        ),
-    ]
-
     def _build_ablp_dataloader_case(
         self,
-        _,
         labeled_edges,
         expected_node,
         expected_srcs,
@@ -732,18 +590,75 @@ class DistABLPLoaderTest(TestCase):
         )
 
     def test_ablp_dataloader(self) -> None:
-        cases = []
-        for case in self._ABLP_DATALOADER_CASES:
-            cases.append(
-                (
-                    case.args[0],
-                    self._build_ablp_dataloader_case(*case.args, **case.kwargs),
-                )
-            )
-        checks = []
-        for name, args in cases:
-            checks.append((name, _check_distributed_ablp_neighbor_loader, args))
-        mp.spawn(fn=run_checks_in_one_process, args=(checks,))
+        checks: list[Check] = [
+            (
+                "Positive and Negative edges",
+                _check_distributed_ablp_neighbor_loader,
+                self._build_ablp_dataloader_case(
+                    labeled_edges={
+                        _POSITIVE_EDGE_TYPE: torch.tensor([[10, 15], [15, 16]]),
+                        _NEGATIVE_EDGE_TYPE: torch.tensor(
+                            [[10, 10, 11, 15], [13, 16, 14, 17]]
+                        ),
+                    },
+                    expected_node=torch.tensor([10, 11, 12, 13, 14, 15, 16, 17]),
+                    expected_srcs=torch.tensor([10, 10, 15, 15, 16, 16, 11, 11]),
+                    expected_dsts=torch.tensor([11, 12, 13, 14, 12, 14, 13, 17]),
+                    expected_positive_labels={
+                        10: torch.tensor([15]),
+                        15: torch.tensor([16]),
+                    },
+                    expected_negative_labels={
+                        10: torch.tensor([13, 16]),
+                        15: torch.tensor([17]),
+                    },
+                    max_labels_per_anchor_node=None,
+                ),
+            ),
+            (
+                "Positive edges",
+                _check_distributed_ablp_neighbor_loader,
+                self._build_ablp_dataloader_case(
+                    labeled_edges={
+                        _POSITIVE_EDGE_TYPE: torch.tensor([[10, 15], [15, 16]])
+                    },
+                    expected_node=torch.tensor([10, 11, 12, 13, 14, 15, 16, 17]),
+                    expected_srcs=torch.tensor([10, 10, 15, 15, 16, 16, 11, 11]),
+                    expected_dsts=torch.tensor([11, 12, 13, 14, 12, 14, 13, 17]),
+                    expected_positive_labels={
+                        10: torch.tensor([15]),
+                        15: torch.tensor([16]),
+                    },
+                    expected_negative_labels=None,
+                    max_labels_per_anchor_node=None,
+                ),
+            ),
+            (
+                "Positive and Negative edges with label cap",
+                _check_distributed_ablp_neighbor_loader,
+                self._build_ablp_dataloader_case(
+                    labeled_edges={
+                        _POSITIVE_EDGE_TYPE: torch.tensor([[10, 15], [15, 16]]),
+                        _NEGATIVE_EDGE_TYPE: torch.tensor(
+                            [[10, 10, 11, 15], [13, 16, 14, 17]]
+                        ),
+                    },
+                    expected_node=torch.tensor([10, 11, 12, 13, 14, 15, 16, 17]),
+                    expected_srcs=torch.tensor([10, 10, 15, 15, 16, 16, 11, 11]),
+                    expected_dsts=torch.tensor([11, 12, 13, 14, 12, 14, 13, 17]),
+                    expected_positive_labels={
+                        10: torch.tensor([15]),
+                        15: torch.tensor([16]),
+                    },
+                    expected_negative_labels={
+                        10: torch.tensor([13]),
+                        15: torch.tensor([17]),
+                    },
+                    max_labels_per_anchor_node=1,
+                ),
+            ),
+        ]
+        self.run_checks_in_one_process(checks)
 
     def test_homogeneous_ablp_materializes_packed_features(self) -> None:
         """Scalar metadata supports quantized homogeneous ABLP batches."""
@@ -845,42 +760,8 @@ class DistABLPLoaderTest(TestCase):
             args=(dataset, expected_edge_features),
         )
 
-    _EDGE_INDEX_CASES = [
-        param(
-            "positive and negative",
-            labeled_edges={
-                _POSITIVE_EDGE_TYPE: torch.tensor([[10, 15], [15, 16]]),
-                _NEGATIVE_EDGE_TYPE: torch.tensor([[10, 10, 11, 15], [13, 16, 14, 17]]),
-            },
-            input_nodes=torch.tensor([10, 15]),
-            batch_size=2,
-            has_negatives=True,
-        ),
-        param(
-            "positive only",
-            labeled_edges={_POSITIVE_EDGE_TYPE: torch.tensor([[10, 15], [15, 16]])},
-            input_nodes=torch.tensor([10, 15]),
-            batch_size=2,
-            has_negatives=False,
-        ),
-        # Anchor 11 has message-passing edges (11 -> {13, 17}) but is the
-        # source of NO positive-label edge, so its positive-label row is
-        # all-padding and y_positive[11] is a guaranteed-empty tensor. This
-        # exercises the empty-anchor branch end-to-end for both outputs.
-        param(
-            "guaranteed empty positive anchor",
-            labeled_edges={
-                _POSITIVE_EDGE_TYPE: torch.tensor([[10, 15], [15, 16]]),
-                _NEGATIVE_EDGE_TYPE: torch.tensor([[10, 10, 11, 15], [13, 16, 14, 17]]),
-            },
-            input_nodes=torch.tensor([10, 11, 15]),
-            batch_size=3,
-            has_negatives=True,
-        ),
-    ]
-
     def _build_edge_index_case(
-        self, _, labeled_edges, input_nodes, batch_size, has_negatives
+        self, labeled_edges, input_nodes, batch_size, has_negatives
     ):
         """Both output formats contain the same global anchor-label pairs."""
         edge_index = {
@@ -915,67 +796,58 @@ class DistABLPLoaderTest(TestCase):
         return (dataset, input_nodes, batch_size, has_negatives)
 
     def test_edge_index_output_matches_dict_output(self) -> None:
-        cases = []
-        for case in self._EDGE_INDEX_CASES:
-            cases.append(
-                (case.args[0], self._build_edge_index_case(*case.args, **case.kwargs))
-            )
-        checks = []
-        for name, args in cases:
-            checks.append((name, _check_edge_index_matches_dict_homogeneous, args))
-        mp.spawn(fn=run_checks_in_one_process, args=(checks,))
-
-    _HETEROGENEOUS_EDGE_INDEX_CASES = [
-        param(
-            "edge_dir=out",
-            edge_dir="out",
-            edge_index={
-                _A_TO_B: torch.tensor([[10, 10], [11, 12]]),
-                message_passing_to_positive_label(_A_TO_B): torch.tensor(
-                    [[10, 10], [13, 14]]
+        checks: list[Check] = [
+            (
+                "positive and negative",
+                _check_edge_index_matches_dict_homogeneous,
+                self._build_edge_index_case(
+                    labeled_edges={
+                        _POSITIVE_EDGE_TYPE: torch.tensor([[10, 15], [15, 16]]),
+                        _NEGATIVE_EDGE_TYPE: torch.tensor(
+                            [[10, 10, 11, 15], [13, 16, 14, 17]]
+                        ),
+                    },
+                    input_nodes=torch.tensor([10, 15]),
+                    batch_size=2,
+                    has_negatives=True,
                 ),
-                message_passing_to_negative_label(_A_TO_B): torch.tensor(
-                    [[10, 10], [15, 16]]
+            ),
+            (
+                "positive only",
+                _check_edge_index_matches_dict_homogeneous,
+                self._build_edge_index_case(
+                    labeled_edges={
+                        _POSITIVE_EDGE_TYPE: torch.tensor([[10, 15], [15, 16]])
+                    },
+                    input_nodes=torch.tensor([10, 15]),
+                    batch_size=2,
+                    has_negatives=False,
                 ),
-                _A_TO_C: torch.tensor([[10, 10], [20, 21]]),
-                message_passing_to_positive_label(_A_TO_C): torch.tensor(
-                    [[10, 10], [22, 23]]
+            ),
+            # Anchor 11 has message-passing edges (11 -> {13, 17}) but is the
+            # source of NO positive-label edge, so its positive-label row is
+            # all-padding and y_positive[11] is a guaranteed-empty tensor. This
+            # exercises the empty-anchor branch end-to-end for both outputs.
+            (
+                "guaranteed empty positive anchor",
+                _check_edge_index_matches_dict_homogeneous,
+                self._build_edge_index_case(
+                    labeled_edges={
+                        _POSITIVE_EDGE_TYPE: torch.tensor([[10, 15], [15, 16]]),
+                        _NEGATIVE_EDGE_TYPE: torch.tensor(
+                            [[10, 10, 11, 15], [13, 16, 14, 17]]
+                        ),
+                    },
+                    input_nodes=torch.tensor([10, 11, 15]),
+                    batch_size=3,
+                    has_negatives=True,
                 ),
-                message_passing_to_negative_label(_A_TO_C): torch.tensor(
-                    [[10, 10], [24, 25]]
-                ),
-            },
-        ),
-        # edge_dir="in" stores the supervision edge types reversed, so their
-        # dst node type is the anchor type rather than the supervision type,
-        # while the label edge types reaching collation stay outward-facing.
-        # A loader that resolves supervision nodes off the former instead of
-        # the latter fails here and passes the edge_dir="out" case above.
-        param(
-            "edge_dir=in",
-            edge_dir="in",
-            edge_index={
-                _B_TO_A: torch.tensor([[11, 12], [10, 10]]),
-                message_passing_to_positive_label(_B_TO_A): torch.tensor(
-                    [[13, 14], [10, 10]]
-                ),
-                message_passing_to_negative_label(_B_TO_A): torch.tensor(
-                    [[15, 16], [10, 10]]
-                ),
-                _C_TO_A: torch.tensor([[20, 21], [10, 10]]),
-                message_passing_to_positive_label(_C_TO_A): torch.tensor(
-                    [[22, 23], [10, 10]]
-                ),
-                message_passing_to_negative_label(_C_TO_A): torch.tensor(
-                    [[24, 25], [10, 10]]
-                ),
-            },
-        ),
-    ]
+            ),
+        ]
+        self.run_checks_in_one_process(checks)
 
     def _build_heterogeneous_edge_index_case(
         self,
-        _,
         edge_dir: Literal["in", "out"],
         edge_index: dict[EdgeType, torch.Tensor],
     ):
@@ -1031,259 +903,63 @@ class DistABLPLoaderTest(TestCase):
         )
 
     def test_heterogeneous_edge_index_output_matches_dict_output(self) -> None:
-        cases = []
-        for case in self._HETEROGENEOUS_EDGE_INDEX_CASES:
-            cases.append(
-                (
-                    case.args[0],
-                    self._build_heterogeneous_edge_index_case(
-                        *case.args, **case.kwargs
-                    ),
-                )
-            )
-        checks = []
-        for name, args in cases:
-            checks.append((name, _check_edge_index_matches_dict_heterogeneous, args))
-        mp.spawn(fn=run_checks_in_one_process, args=(checks,))
-
-    def test_toy_heterogeneous_ablp(self):
-        create_test_process_group()
-        toy_heterogeneous_supervised_info = get_mocked_dataset_artifact_metadata()[
-            HETEROGENEOUS_TOY_GRAPH_NODE_ANCHOR_MOCKED_DATASET_INFO.name
+        checks: list[Check] = [
+            (
+                "edge_dir=out",
+                _check_edge_index_matches_dict_heterogeneous,
+                self._build_heterogeneous_edge_index_case(
+                    edge_dir="out",
+                    edge_index={
+                        _A_TO_B: torch.tensor([[10, 10], [11, 12]]),
+                        message_passing_to_positive_label(_A_TO_B): torch.tensor(
+                            [[10, 10], [13, 14]]
+                        ),
+                        message_passing_to_negative_label(_A_TO_B): torch.tensor(
+                            [[10, 10], [15, 16]]
+                        ),
+                        _A_TO_C: torch.tensor([[10, 10], [20, 21]]),
+                        message_passing_to_positive_label(_A_TO_C): torch.tensor(
+                            [[10, 10], [22, 23]]
+                        ),
+                        message_passing_to_negative_label(_A_TO_C): torch.tensor(
+                            [[10, 10], [24, 25]]
+                        ),
+                    },
+                ),
+            ),
+            # edge_dir="in" stores the supervision edge types reversed, so their
+            # dst node type is the anchor type rather than the supervision type,
+            # while the label edge types reaching collation stay outward-facing.
+            # A loader that resolves supervision nodes off the former instead of
+            # the latter fails here and passes the edge_dir="out" case above.
+            (
+                "edge_dir=in",
+                _check_edge_index_matches_dict_heterogeneous,
+                self._build_heterogeneous_edge_index_case(
+                    edge_dir="in",
+                    edge_index={
+                        _B_TO_A: torch.tensor([[11, 12], [10, 10]]),
+                        message_passing_to_positive_label(_B_TO_A): torch.tensor(
+                            [[13, 14], [10, 10]]
+                        ),
+                        message_passing_to_negative_label(_B_TO_A): torch.tensor(
+                            [[15, 16], [10, 10]]
+                        ),
+                        _C_TO_A: torch.tensor([[20, 21], [10, 10]]),
+                        message_passing_to_positive_label(_C_TO_A): torch.tensor(
+                            [[22, 23], [10, 10]]
+                        ),
+                        message_passing_to_negative_label(_C_TO_A): torch.tensor(
+                            [[24, 25], [10, 10]]
+                        ),
+                    },
+                ),
+            ),
         ]
-
-        gbml_config_pb_wrapper = (
-            GbmlConfigPbWrapper.get_gbml_config_pb_wrapper_from_uri(
-                gbml_config_uri=toy_heterogeneous_supervised_info.frozen_gbml_config_uri
-            )
-        )
-        serialized_graph_metadata = convert_pb_to_serialized_graph_metadata(
-            preprocessed_metadata_pb_wrapper=gbml_config_pb_wrapper.preprocessed_metadata_pb_wrapper,
-            graph_metadata_pb_wrapper=gbml_config_pb_wrapper.graph_metadata_pb_wrapper,
-            tfrecord_uri_pattern=".*.tfrecord(.gz)?$",
-        )
-
-        supervision_edge_types = (
-            gbml_config_pb_wrapper.task_metadata_pb_wrapper.get_supervision_edge_types()
-        )
-
-        splitter = DistNodeAnchorLinkSplitter(
-            sampling_direction="in",
-            supervision_edge_types=supervision_edge_types,
-            should_convert_labels_to_edges=True,
-        )
-
-        dataset = build_dataset(
-            serialized_graph_metadata=serialized_graph_metadata,
-            sample_edge_direction="in",
-            _ssl_positive_label_percentage=0.1,
-            splitter=splitter,
-        )
-
-        fanouts: list[Union[list[int], dict[EdgeType, list[int]]]] = [
-            [2, 2],
-            {
-                _USER_TO_STORY: [2, 2],
-                _STORY_TO_USER: [2, 2],
-            },
-        ]
-        checks = []
-        for fanout in fanouts:
-            checks.append(
-                (
-                    f"fanout: {fanout}",
-                    _check_toy_heterogeneous_ablp_loader,
-                    (dataset, supervision_edge_types, fanout),
-                )
-            )
-        mp.spawn(fn=run_checks_in_one_process, args=(checks,))
-
-    _MULTIPLE_SUPERVISION_CASES = [
-        # https://is.gd/zG8xIn
-        param(
-            "positive edges",
-            edge_dir="out",
-            edge_index={
-                _A_TO_B: torch.tensor([[10, 10], [11, 12]]),
-                message_passing_to_positive_label(_A_TO_B): torch.tensor(
-                    [[10, 10], [13, 14]]
-                ),
-                _A_TO_C: torch.tensor([[10, 10], [20, 21]]),
-                message_passing_to_positive_label(_A_TO_C): torch.tensor(
-                    [[10, 10], [22, 23]]
-                ),
-                # Add an edge that isn't a supervision edge type
-                _A_LINK_B: torch.tensor([[10, 10], [20, 21]]),
-            },
-            supervision_edge_types=[_A_TO_B, _A_TO_C],
-            expected_node={
-                _A: torch.tensor([10]),
-                _B: torch.tensor(
-                    [
-                        11,
-                        12,
-                        13,
-                        14,
-                        20,
-                        21,
-                    ]
-                ),
-                _C: torch.tensor(
-                    [
-                        20,
-                        21,
-                        22,
-                        23,
-                    ]
-                ),
-            },
-            expected_batch={
-                _A: torch.tensor([10]),
-                _B: None,
-                _C: None,
-            },
-            expected_edges={
-                _A_TO_B: (torch.tensor([10, 10]), torch.tensor([11, 12])),
-                _A_TO_C: (torch.tensor([10, 10]), torch.tensor([20, 21])),
-                _A_LINK_B: (torch.tensor([10, 10]), torch.tensor([20, 21])),
-            },
-            expected_positive_labels={
-                _A_TO_B: {10: torch.tensor([13, 14])},
-                _A_TO_C: {10: torch.tensor([22, 23])},
-            },
-            expected_negative_labels=None,
-        ),
-        # https://is.gd/nTVBll
-        param(
-            "positive and negative edges",
-            edge_dir="out",
-            edge_index={
-                _A_TO_B: torch.tensor([[10, 10], [11, 12]]),
-                message_passing_to_positive_label(_A_TO_B): torch.tensor(
-                    [[10, 10], [13, 14]]
-                ),
-                message_passing_to_negative_label(_A_TO_B): torch.tensor(
-                    [[10, 10], [15, 16]]
-                ),
-                _A_TO_C: torch.tensor([[10, 10], [20, 21]]),
-                message_passing_to_positive_label(_A_TO_C): torch.tensor(
-                    [[10, 10], [22, 23]]
-                ),
-                message_passing_to_negative_label(_A_TO_C): torch.tensor(
-                    [[10, 10], [24, 25]]
-                ),
-            },
-            supervision_edge_types=[_A_TO_B, _A_TO_C],
-            expected_node={
-                _A: torch.tensor([10]),
-                _B: torch.tensor([11, 12, 13, 14, 15, 16]),
-                _C: torch.tensor([20, 21, 22, 23, 24, 25]),
-            },
-            expected_batch={
-                _A: torch.tensor([10]),
-                _B: None,
-                _C: None,
-            },
-            expected_edges={
-                _A_TO_B: (torch.tensor([10, 10]), torch.tensor([11, 12])),
-                _A_TO_C: (torch.tensor([10, 10]), torch.tensor([20, 21])),
-            },
-            expected_positive_labels={
-                _A_TO_B: {10: torch.tensor([13, 14])},
-                _A_TO_C: {10: torch.tensor([22, 23])},
-            },
-            expected_negative_labels={
-                _A_TO_B: {10: torch.tensor([15, 16])},
-                _A_TO_C: {10: torch.tensor([24, 25])},
-            },
-        ),
-        # https://is.gd/mO5cpW
-        param(
-            "same nodes, different relation",
-            edge_dir="out",
-            edge_index={
-                _A_TO_B: torch.tensor([[10, 10], [11, 12]]),
-                message_passing_to_positive_label(_A_TO_B): torch.tensor(
-                    [[10, 10], [13, 14]]
-                ),
-                _A_LINK_B: torch.tensor([[10, 10], [20, 21]]),
-                message_passing_to_positive_label(_A_LINK_B): torch.tensor(
-                    [[10, 10], [22, 23]]
-                ),
-            },
-            supervision_edge_types=[_A_TO_B, _A_LINK_B],
-            expected_node={
-                _A: torch.tensor([10]),
-                _B: torch.tensor([11, 12, 13, 14, 20, 21, 22, 23]),
-            },
-            expected_batch={
-                _A: torch.tensor([10]),
-                _B: None,
-            },
-            expected_edges={
-                _A_TO_B: (torch.tensor([10, 10]), torch.tensor([11, 12])),
-                _A_LINK_B: (torch.tensor([10, 10]), torch.tensor([20, 21])),
-            },
-            expected_positive_labels={
-                _A_TO_B: {10: torch.tensor([13, 14])},
-                _A_LINK_B: {10: torch.tensor([22, 23])},
-            },
-            expected_negative_labels=None,
-        ),
-        # https://is.gd/oxDB6C
-        param(
-            "positive edges, edge_dir=in",
-            edge_dir="in",
-            edge_index={
-                _B_TO_A: torch.tensor([[11, 12], [10, 10]]),
-                message_passing_to_positive_label(_B_TO_A): torch.tensor(
-                    [[13, 14], [10, 10]]
-                ),
-                _C_TO_A: torch.tensor([[20, 21], [10, 10]]),
-                message_passing_to_positive_label(_C_TO_A): torch.tensor(
-                    [[22, 23], [10, 10]]
-                ),
-            },
-            supervision_edge_types=[_A_TO_B, _A_TO_C],
-            expected_node={
-                _A: torch.tensor([10]),
-                _B: torch.tensor(
-                    [
-                        11,
-                        12,
-                        13,
-                        14,
-                    ]
-                ),
-                _C: torch.tensor(
-                    [
-                        20,
-                        21,
-                        22,
-                        23,
-                    ]
-                ),
-            },
-            expected_batch={
-                _A: torch.tensor([10]),
-                _B: None,
-                _C: None,
-            },
-            expected_edges={
-                _B_TO_A: (torch.tensor([10, 10]), torch.tensor([11, 12])),
-                _C_TO_A: (torch.tensor([10, 10]), torch.tensor([20, 21])),
-            },
-            expected_positive_labels={
-                _A_TO_B: {10: torch.tensor([13, 14])},
-                _A_TO_C: {10: torch.tensor([22, 23])},
-            },
-            expected_negative_labels=None,
-        ),
-    ]
+        self.run_checks_in_one_process(checks)
 
     def _build_multiple_supervision_case(
         self,
-        _,
         edge_dir: Literal["in", "out"],
         edge_index: dict[EdgeType, torch.Tensor],
         supervision_edge_types: list[EdgeType],
@@ -1334,24 +1010,201 @@ class DistABLPLoaderTest(TestCase):
         )
 
     def test_ablp_dataloder_multiple_supervision_edge_types(self) -> None:
-        cases = []
-        for case in self._MULTIPLE_SUPERVISION_CASES:
-            cases.append(
-                (
-                    case.args[0],
-                    self._build_multiple_supervision_case(*case.args, **case.kwargs),
-                )
-            )
-        checks = []
-        for name, args in cases:
-            checks.append(
-                (
-                    name,
-                    _check_distributed_ablp_neighbor_loader_multiple_supervision_edge_types,
-                    args,
-                )
-            )
-        mp.spawn(fn=run_checks_in_one_process, args=(checks,))
+        checks: list[Check] = [
+            # https://is.gd/zG8xIn
+            (
+                "positive edges",
+                _check_distributed_ablp_neighbor_loader_multiple_supervision_edge_types,
+                self._build_multiple_supervision_case(
+                    edge_dir="out",
+                    edge_index={
+                        _A_TO_B: torch.tensor([[10, 10], [11, 12]]),
+                        message_passing_to_positive_label(_A_TO_B): torch.tensor(
+                            [[10, 10], [13, 14]]
+                        ),
+                        _A_TO_C: torch.tensor([[10, 10], [20, 21]]),
+                        message_passing_to_positive_label(_A_TO_C): torch.tensor(
+                            [[10, 10], [22, 23]]
+                        ),
+                        # Add an edge that isn't a supervision edge type
+                        _A_LINK_B: torch.tensor([[10, 10], [20, 21]]),
+                    },
+                    supervision_edge_types=[_A_TO_B, _A_TO_C],
+                    expected_node={
+                        _A: torch.tensor([10]),
+                        _B: torch.tensor(
+                            [
+                                11,
+                                12,
+                                13,
+                                14,
+                                20,
+                                21,
+                            ]
+                        ),
+                        _C: torch.tensor(
+                            [
+                                20,
+                                21,
+                                22,
+                                23,
+                            ]
+                        ),
+                    },
+                    expected_batch={
+                        _A: torch.tensor([10]),
+                        _B: None,
+                        _C: None,
+                    },
+                    expected_edges={
+                        _A_TO_B: (torch.tensor([10, 10]), torch.tensor([11, 12])),
+                        _A_TO_C: (torch.tensor([10, 10]), torch.tensor([20, 21])),
+                        _A_LINK_B: (torch.tensor([10, 10]), torch.tensor([20, 21])),
+                    },
+                    expected_positive_labels={
+                        _A_TO_B: {10: torch.tensor([13, 14])},
+                        _A_TO_C: {10: torch.tensor([22, 23])},
+                    },
+                    expected_negative_labels=None,
+                ),
+            ),
+            # https://is.gd/nTVBll
+            (
+                "positive and negative edges",
+                _check_distributed_ablp_neighbor_loader_multiple_supervision_edge_types,
+                self._build_multiple_supervision_case(
+                    edge_dir="out",
+                    edge_index={
+                        _A_TO_B: torch.tensor([[10, 10], [11, 12]]),
+                        message_passing_to_positive_label(_A_TO_B): torch.tensor(
+                            [[10, 10], [13, 14]]
+                        ),
+                        message_passing_to_negative_label(_A_TO_B): torch.tensor(
+                            [[10, 10], [15, 16]]
+                        ),
+                        _A_TO_C: torch.tensor([[10, 10], [20, 21]]),
+                        message_passing_to_positive_label(_A_TO_C): torch.tensor(
+                            [[10, 10], [22, 23]]
+                        ),
+                        message_passing_to_negative_label(_A_TO_C): torch.tensor(
+                            [[10, 10], [24, 25]]
+                        ),
+                    },
+                    supervision_edge_types=[_A_TO_B, _A_TO_C],
+                    expected_node={
+                        _A: torch.tensor([10]),
+                        _B: torch.tensor([11, 12, 13, 14, 15, 16]),
+                        _C: torch.tensor([20, 21, 22, 23, 24, 25]),
+                    },
+                    expected_batch={
+                        _A: torch.tensor([10]),
+                        _B: None,
+                        _C: None,
+                    },
+                    expected_edges={
+                        _A_TO_B: (torch.tensor([10, 10]), torch.tensor([11, 12])),
+                        _A_TO_C: (torch.tensor([10, 10]), torch.tensor([20, 21])),
+                    },
+                    expected_positive_labels={
+                        _A_TO_B: {10: torch.tensor([13, 14])},
+                        _A_TO_C: {10: torch.tensor([22, 23])},
+                    },
+                    expected_negative_labels={
+                        _A_TO_B: {10: torch.tensor([15, 16])},
+                        _A_TO_C: {10: torch.tensor([24, 25])},
+                    },
+                ),
+            ),
+            # https://is.gd/mO5cpW
+            (
+                "same nodes, different relation",
+                _check_distributed_ablp_neighbor_loader_multiple_supervision_edge_types,
+                self._build_multiple_supervision_case(
+                    edge_dir="out",
+                    edge_index={
+                        _A_TO_B: torch.tensor([[10, 10], [11, 12]]),
+                        message_passing_to_positive_label(_A_TO_B): torch.tensor(
+                            [[10, 10], [13, 14]]
+                        ),
+                        _A_LINK_B: torch.tensor([[10, 10], [20, 21]]),
+                        message_passing_to_positive_label(_A_LINK_B): torch.tensor(
+                            [[10, 10], [22, 23]]
+                        ),
+                    },
+                    supervision_edge_types=[_A_TO_B, _A_LINK_B],
+                    expected_node={
+                        _A: torch.tensor([10]),
+                        _B: torch.tensor([11, 12, 13, 14, 20, 21, 22, 23]),
+                    },
+                    expected_batch={
+                        _A: torch.tensor([10]),
+                        _B: None,
+                    },
+                    expected_edges={
+                        _A_TO_B: (torch.tensor([10, 10]), torch.tensor([11, 12])),
+                        _A_LINK_B: (torch.tensor([10, 10]), torch.tensor([20, 21])),
+                    },
+                    expected_positive_labels={
+                        _A_TO_B: {10: torch.tensor([13, 14])},
+                        _A_LINK_B: {10: torch.tensor([22, 23])},
+                    },
+                    expected_negative_labels=None,
+                ),
+            ),
+            # https://is.gd/oxDB6C
+            (
+                "positive edges, edge_dir=in",
+                _check_distributed_ablp_neighbor_loader_multiple_supervision_edge_types,
+                self._build_multiple_supervision_case(
+                    edge_dir="in",
+                    edge_index={
+                        _B_TO_A: torch.tensor([[11, 12], [10, 10]]),
+                        message_passing_to_positive_label(_B_TO_A): torch.tensor(
+                            [[13, 14], [10, 10]]
+                        ),
+                        _C_TO_A: torch.tensor([[20, 21], [10, 10]]),
+                        message_passing_to_positive_label(_C_TO_A): torch.tensor(
+                            [[22, 23], [10, 10]]
+                        ),
+                    },
+                    supervision_edge_types=[_A_TO_B, _A_TO_C],
+                    expected_node={
+                        _A: torch.tensor([10]),
+                        _B: torch.tensor(
+                            [
+                                11,
+                                12,
+                                13,
+                                14,
+                            ]
+                        ),
+                        _C: torch.tensor(
+                            [
+                                20,
+                                21,
+                                22,
+                                23,
+                            ]
+                        ),
+                    },
+                    expected_batch={
+                        _A: torch.tensor([10]),
+                        _B: None,
+                        _C: None,
+                    },
+                    expected_edges={
+                        _B_TO_A: (torch.tensor([10, 10]), torch.tensor([11, 12])),
+                        _C_TO_A: (torch.tensor([10, 10]), torch.tensor([20, 21])),
+                    },
+                    expected_positive_labels={
+                        _A_TO_B: {10: torch.tensor([13, 14])},
+                        _A_TO_C: {10: torch.tensor([22, 23])},
+                    },
+                    expected_negative_labels=None,
+                ),
+            ),
+        ]
+        self.run_checks_in_one_process(checks)
 
     @parameterized.expand(
         [

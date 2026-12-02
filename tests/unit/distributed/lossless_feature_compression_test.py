@@ -8,7 +8,6 @@ import numpy as np
 import tensorflow as tf
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 from absl.testing import absltest
 from graphlearn_torch.data import Feature
 from parameterized import param, parameterized
@@ -48,8 +47,8 @@ from tests.test_assets.distributed.run_distributed_dataset import (
     run_distributed_dataset,
 )
 from tests.test_assets.distributed.utils import (
+    Check,
     assert_tensor_equality,
-    run_checks_in_one_process,
 )
 from tests.test_assets.test_case import TestCase
 
@@ -220,7 +219,7 @@ def _ring_edges() -> torch.Tensor:
     )
 
 
-# GLT loaders must run in their own process, so each scenario is a module-level function run via mp.spawn by run_checks_in_one_process.
+# GLT loaders must run in their own process, so each scenario is a module-level function run in one spawned process by TestCase.run_checks_in_one_process.
 def _assert_node_batches_equal_expected(
     dataset: DistDataset, expected: torch.Tensor
 ) -> None:
@@ -697,10 +696,10 @@ class LosslessCompressionLoaderTest(TestCase):
             self._incoming_edge_loader_returns_compressed_edge_features(),
             self._ablp_loader_returns_compressed_node_and_edge_features(),
         ]
-        checks = []
+        checks: list[Check] = []
         for check, args in cases:
             checks.append((getattr(check, "__name__", "check"), check, args))
-        mp.spawn(fn=run_checks_in_one_process, args=(checks,))
+        self.run_checks_in_one_process(checks)
 
 
 class BuildDatasetLosslessCompressionTest(TestCase):

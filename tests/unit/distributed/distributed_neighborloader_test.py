@@ -37,10 +37,10 @@ from tests.test_assets.distributed.run_distributed_dataset import (
     run_distributed_dataset,
 )
 from tests.test_assets.distributed.utils import (
+    Check,
     MockRemoteDistDataset,
     assert_tensor_equality,
     create_test_process_group,
-    run_checks_in_one_process,
 )
 from tests.test_assets.test_case import TestCase
 
@@ -432,7 +432,7 @@ class DistributedNeighborLoaderTest(TestCase):
         # Let's ensure we can iterate across the dataset twice with the infinite iterator
         max_num_batches = dataset.node_ids.size(0) * 2
 
-        checks = [
+        checks: list[Check] = [
             (
                 "distributed neighbor loader",
                 _check_distributed_neighbor_loader,
@@ -449,7 +449,7 @@ class DistributedNeighborLoaderTest(TestCase):
                 (dataset, expected_data_count),
             ),
         ]
-        mp.spawn(fn=run_checks_in_one_process, args=(checks,))
+        self.run_checks_in_one_process(checks)
 
     def _build_node_labels_homogeneous_dataset(self) -> DistDataset:
         partition_output = PartitionOutput(
@@ -638,7 +638,7 @@ class DistributedNeighborLoaderTest(TestCase):
     def test_distributed_neighbor_loader_with_node_labels(self) -> None:
         homogeneous_dataset = self._build_node_labels_homogeneous_dataset()
         heterogeneous_dataset = self._build_node_labels_heterogeneous_dataset()
-        checks = [
+        checks: list[Check] = [
             (
                 "homogeneous",
                 _check_neighbor_loader_with_node_labels_homogeneous,
@@ -650,12 +650,12 @@ class DistributedNeighborLoaderTest(TestCase):
                 (heterogeneous_dataset, 1),
             ),
         ]
-        mp.spawn(fn=run_checks_in_one_process, args=(checks,))
+        self.run_checks_in_one_process(checks)
 
     def test_distributed_neighbor_loader_with_multi_label_nodes(self) -> None:
         homogeneous_dataset = self._build_multi_label_nodes_homogeneous_dataset()
         heterogeneous_dataset = self._build_multi_label_nodes_heterogeneous_dataset()
-        checks = [
+        checks: list[Check] = [
             (
                 "homogeneous",
                 _check_neighbor_loader_with_multi_label_nodes_homogeneous,
@@ -667,12 +667,12 @@ class DistributedNeighborLoaderTest(TestCase):
                 (heterogeneous_dataset, 1),
             ),
         ]
-        mp.spawn(fn=run_checks_in_one_process, args=(checks,))
+        self.run_checks_in_one_process(checks)
 
     def test_isolated_neighbor_loader(self) -> None:
         homogeneous_dataset = self._build_isolated_homogeneous_dataset()
         heterogeneous_dataset = self._build_isolated_heterogeneous_dataset()
-        checks = [
+        checks: list[Check] = [
             (
                 "homogeneous",
                 _check_isolated_homogeneous_neighbor_loader,
@@ -684,7 +684,7 @@ class DistributedNeighborLoaderTest(TestCase):
                 (heterogeneous_dataset, 18),
             ),
         ]
-        mp.spawn(fn=run_checks_in_one_process, args=(checks,))
+        self.run_checks_in_one_process(checks)
 
     def test_distributed_neighbor_loader_materializes_quantized_node_features(
         self,
@@ -1058,7 +1058,7 @@ class WithEdgeDerivationTest(TestCase):
         empty_frontier_dataset = DistDataset(rank=0, world_size=1, edge_dir="out")
         empty_frontier_dataset.build(partition_output=empty_frontier_partition_output)
 
-        checks = [
+        checks: list[Check] = [
             (
                 "featureless dataset",
                 _check_featureless_dataset_loader,
@@ -1070,7 +1070,7 @@ class WithEdgeDerivationTest(TestCase):
                 (empty_frontier_dataset,),
             ),
         ]
-        mp.spawn(fn=run_checks_in_one_process, args=(checks,))
+        self.run_checks_in_one_process(checks)
 
 
 class SamplingSeedTest(TestCase):

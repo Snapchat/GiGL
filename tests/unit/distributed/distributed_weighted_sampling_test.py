@@ -41,7 +41,7 @@ from tests.test_assets.distributed.run_distributed_partitioner import (
     InputDataStrategy,
     run_distributed_partitioner,
 )
-from tests.test_assets.distributed.utils import run_checks_in_one_process
+from tests.test_assets.distributed.utils import Check
 from tests.test_assets.test_case import TestCase
 
 _USER = NodeType("user")
@@ -794,7 +794,7 @@ class DistributedWeightedSamplingTest(TestCase):
         partial_weight_dataset = DistDataset(rank=0, world_size=1, edge_dir="out")
         partial_weight_dataset.build(partition_output=partition_output)
 
-        checks = [
+        checks: list[Check] = [
             (
                 "homogeneous",
                 _run_weighted_sampling_correctness_homogeneous,
@@ -811,7 +811,7 @@ class DistributedWeightedSamplingTest(TestCase):
                 (partial_weight_dataset, n_partial_user),
             ),
         ]
-        mp.spawn(fn=run_checks_in_one_process, args=(checks,))
+        self.run_checks_in_one_process(checks)
 
 
 if __name__ == "__main__":

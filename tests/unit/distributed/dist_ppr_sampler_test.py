@@ -55,8 +55,8 @@ from tests.test_assets.distributed.test_dataset import (
     create_homogeneous_dataset,
 )
 from tests.test_assets.distributed.utils import (
+    Check,
     create_test_process_group,
-    run_checks_in_one_process,
 )
 from tests.test_assets.test_case import TestCase
 
@@ -998,7 +998,7 @@ class DistPPRSamplerTest(TestCase):
 
     def test_ppr_sampler_correctness_homogeneous(self) -> None:
         """Verify PPR scores match NetworkX pagerank on a small homogeneous graph (edge_dir in and out)."""
-        checks = []
+        checks: list[Check] = []
         for edge_dir in _EDGE_DIRS:
             checks.append(
                 (
@@ -1007,11 +1007,11 @@ class DistPPRSamplerTest(TestCase):
                     (_TEST_ALPHA, _TEST_MAX_PPR_NODES, edge_dir),
                 )
             )
-        mp.spawn(fn=run_checks_in_one_process, args=(checks,))
+        self.run_checks_in_one_process(checks)
 
     def test_ppr_sampler_correctness_heterogeneous(self) -> None:
         """Verify PPR scores match NetworkX pagerank on a heterogeneous bipartite graph (edge_dir in and out)."""
-        checks = []
+        checks: list[Check] = []
         for edge_dir in _EDGE_DIRS:
             checks.append(
                 (
@@ -1020,11 +1020,11 @@ class DistPPRSamplerTest(TestCase):
                     (_TEST_ALPHA, _TEST_MAX_PPR_NODES, edge_dir),
                 )
             )
-        mp.spawn(fn=run_checks_in_one_process, args=(checks,))
+        self.run_checks_in_one_process(checks)
 
     def test_ppr_sampler_ablp_correctness(self) -> None:
         """Verify PPR through DistABLPLoader (edge_dir in and out), plus homogeneous ABLP seed dictionaries."""
-        checks = []
+        checks: list[Check] = []
         for edge_dir in _EDGE_DIRS:
             checks.append(
                 (
@@ -1040,7 +1040,7 @@ class DistPPRSamplerTest(TestCase):
                 (),
             )
         )
-        mp.spawn(fn=run_checks_in_one_process, args=(checks,))
+        self.run_checks_in_one_process(checks)
 
     def test_ppr_sampler_destination_only_node_type(self) -> None:
         """Verify PPR output includes destination-only node types."""
