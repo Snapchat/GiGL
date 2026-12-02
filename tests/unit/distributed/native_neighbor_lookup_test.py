@@ -560,7 +560,7 @@ class NativeLookupTest(TestCase):
         indices = torch.tensor([7, 8, 1, 2, 3], dtype=dtype)
         edge_ids = torch.tensor([70, 80, 10, 20, 30])
         self.native.register_csr(
-            7, _edge_type_key(_ABC), indptr, indices, edge_ids, 10, True
+            7, _edge_type_key(_ABC), indptr, indices, edge_ids, None, 10, True
         )
         output = lookup_local(7, _ABC, torch.tensor([12, 9, 10, 11, 13, 12]), 1000)
         self.assertEqual(output.nbr_num.tolist(), [3, 0, 2, 0, 0, 3])
@@ -575,6 +575,7 @@ class NativeLookupTest(TestCase):
             torch.tensor([0, 1]),
             torch.tensor([4]),
             None,
+            None,
             0,
             False,
         )
@@ -587,6 +588,7 @@ class NativeLookupTest(TestCase):
             "homogeneous_edge",
             torch.tensor([0, 1, 1]),
             torch.tensor([4]),
+            None,
             None,
             0,
             True,
@@ -604,6 +606,7 @@ class NativeLookupTest(TestCase):
             "homogeneous_edge",
             torch.tensor([0, 6]),
             torch.arange(100, 106),
+            None,
             None,
             0,
             False,
@@ -623,6 +626,7 @@ class NativeLookupTest(TestCase):
                 "homogeneous_edge",
                 torch.tensor([0, 3]),
                 torch.tensor([4]),
+                None,
                 None,
                 0,
                 False,
