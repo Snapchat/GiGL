@@ -600,20 +600,24 @@ class FusedDistFeature(DistFeature):
         raw_end = (
             node_label_bytes + local_raw_rows.shape[1] * local_raw_rows.element_size()
         )
-        for remote_rows, remote_index in remotes:
-            remote_rows = remote_rows.to(self.device)
-            remote_index = remote_index.to(self.device)
-            raw_output[remote_index] = remote_rows[:, node_label_bytes:raw_end].view(
-                local_raw_rows.dtype
+        # The replies are concatenated and scattered once. Most torch ops (index writes, dtype views, concatenation,
+        # device copies) release the interpreter lock, and getting it back can wait for other Python threads for up to
+        # the switch interval (5 ms by default); scattering each reply separately takes five to seven such ops per
+        # reply, so on a busy sampler the stitch would be mostly waiting. The concatenation costs one extra copy of
+        # the reply bytes, and on a GPU device holds every reply there at once.
+        remote_rows = torch.cat([rows for rows, _ in remotes]).to(self.device)
+        remote_index = torch.cat([index for _, index in remotes]).to(self.device)
+        raw_output[remote_index] = remote_rows[:, node_label_bytes:raw_end].view(
+            local_raw_rows.dtype
+        )
+        if packed_output is not None:
+            packed_output[remote_index] = remote_rows[
+                :, raw_end : raw_end + packed_output.shape[1]
+            ]
+        if node_label_output is not None:
+            node_label_output[remote_index] = remote_rows[:, :node_label_bytes].view(
+                node_label_output.dtype
             )
-            if packed_output is not None:
-                packed_output[remote_index] = remote_rows[
-                    :, raw_end : raw_end + packed_output.shape[1]
-                ]
-            if node_label_output is not None:
-                node_label_output[remote_index] = remote_rows[
-                    :, :node_label_bytes
-                ].view(node_label_output.dtype)
         return raw_output, packed_output, node_label_output
 
 
