@@ -21,6 +21,8 @@ namespace gigl {
 
 namespace {
 
+// A registry key: (lookup id, type key). The lookup id is the fused feature lookup's RPC callee id and the type key
+// names one entity type of that lookup.
 using FeatureKey = std::pair<int64_t, std::string>;
 
 // The registry is read once per request and written when a sampler is built, which in graph-store mode happens inside

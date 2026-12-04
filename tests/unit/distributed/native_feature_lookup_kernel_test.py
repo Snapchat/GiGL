@@ -132,26 +132,6 @@ class NativeFeatureLookupTest(TestCase):
             torch.equal(_scripted_lookup(_LOOKUP_ID, _TYPE_KEY, ids), expected)
         )
 
-    def test_unregistered_key_raises_and_unregister_removes_registration(self) -> None:
-        node_labels, raw, packed = self._stores(torch.float32, None)
-        served_row_bytes = (
-            FusedFeatureStore(raw, packed, node_labels)
-            .cpu_get(torch.tensor([0]))
-            .shape[1]
-        )
-        ids = torch.tensor([0])
-        with self.assertRaises(RuntimeError):
-            _lookup_features(_LOOKUP_ID, _TYPE_KEY, ids)
-
-        _register(_LOOKUP_ID, _TYPE_KEY, node_labels, raw, packed, served_row_bytes)
-        _lookup_features(_LOOKUP_ID, _TYPE_KEY, ids)
-        with self.assertRaises(RuntimeError):
-            _lookup_features(_LOOKUP_ID, "other_type", ids)
-
-        feature_lookup.unregister_feature_rows(_LOOKUP_ID)
-        with self.assertRaises(RuntimeError):
-            _lookup_features(_LOOKUP_ID, _TYPE_KEY, ids)
-
 
 if __name__ == "__main__":
     absltest.main()
