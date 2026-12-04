@@ -14,6 +14,8 @@ from gigl.transforms.graph_transformer import (
     _build_sequence_layout_from_ppr_edges,
     _get_k_hop_neighbors_sparse,
     heterodata_to_graph_transformer_input,
+    lookup_csr_values,
+    lookup_csr_values_without_host_sync,
     tensors_to_graph_transformer_input,
 )
 from tests.test_assets.test_case import TestCase
@@ -287,6 +289,38 @@ class TestGetKHopNeighborsSparse(TestCase):
         mask_indices = reachable.indices()
         nodes_reached = mask_indices[1].tolist()
         self.assertEqual(nodes_reached, [0])
+
+
+class TestLookupCsrValuesWithoutHostSync(TestCase):
+    def test_matches_lookup_csr_values(self) -> None:
+        generator = torch.Generator().manual_seed(0)
+        dense = torch.randint(1, 5, (30, 40), generator=generator).float()
+        dense[torch.rand(30, 40, generator=generator) < 0.8] = 0.0
+        matrix = dense.to_sparse_csr()
+        rows = torch.randint(0, 30, (500,), generator=generator)
+        cols = torch.randint(0, 40, (500,), generator=generator)
+        actual = lookup_csr_values_without_host_sync(matrix, rows, cols)
+        torch.testing.assert_close(actual, lookup_csr_values(matrix, rows, cols))
+        torch.testing.assert_close(actual, dense[rows, cols])
+
+    def test_unsorted_columns_within_a_row(self) -> None:
+        matrix = torch.sparse_csr_tensor(
+            crow_indices=torch.tensor([0, 2, 3]),
+            col_indices=torch.tensor([2, 0, 1]),
+            values=torch.tensor([5.0, 7.0, 9.0]),
+            size=(2, 3),
+        )
+        actual = lookup_csr_values_without_host_sync(
+            matrix, torch.tensor([0, 0, 0, 1, 1]), torch.tensor([0, 1, 2, 0, 1])
+        )
+        self.assertEqual(actual.tolist(), [7.0, 0.0, 5.0, 0.0, 9.0])
+
+    def test_empty_matrix(self) -> None:
+        matrix = torch.zeros(3, 3).to_sparse_csr()
+        actual = lookup_csr_values_without_host_sync(
+            matrix, torch.tensor([0, 2]), torch.tensor([1, 2])
+        )
+        self.assertEqual(actual.tolist(), [0.0, 0.0])
 
 
 class TestHeteroToGraphTransformerInput(TestCase):
