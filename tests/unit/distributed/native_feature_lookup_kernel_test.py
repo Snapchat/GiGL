@@ -122,7 +122,7 @@ class NativeFeatureLookupTest(TestCase):
         self.assertTrue(torch.equal(served, expected))
 
     def test_torchscript_function_serves_the_same_rows(self) -> None:
-        node_labels, raw, packed = self._stores(torch.float32, None)
+        node_labels, raw, packed = self._stores(torch.float32, OffsetId2Index(0))
         fused = FusedFeatureStore(raw, packed, node_labels)
         ids = torch.tensor([2, 4, 0])
         expected = fused.cpu_get(ids)

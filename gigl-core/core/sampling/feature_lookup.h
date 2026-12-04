@@ -25,14 +25,13 @@ namespace gigl {
 // of the served row, where rowBytes is values.size(1) * values.element_size(). The tensors are references to the
 // dataset's storage, not copies.
 //
-// At most one of idToRow and idOffset is set, by how the store's partition maps an id to a row:
+// Exactly one of idToRow and idOffset is set, by how the store's partition maps an id to a row:
 //   - idToRow, for a tensor partition book: the partition's ids are arbitrary, so a tensor maps each id to a row.
 //   - idOffset, for a range partition book: the partition holds the contiguous ids starting at idOffset.
-//   - neither, for a store indexed by id directly (GLT's Feature with no id2index).
 struct RegisteredFeatureColumns {
     torch::Tensor values;                 // 2-D, contiguous, CPU, any dtype
     std::optional<torch::Tensor> idToRow; // 1-D int64, contiguous, CPU: row = idToRow[id]
-    std::optional<int64_t> idOffset;      // row = id - idOffset; with neither, row = id
+    std::optional<int64_t> idOffset;      // row = id - idOffset
     int64_t byteOffset;                   // where the store's bytes start in a served row
     int64_t rowBytes;                     // values.size(1) * values.element_size()
 };
@@ -45,7 +44,7 @@ struct RegisteredFeatureRows {
 };
 
 // Validates the stores of one entity type and returns them as a RegisteredFeatureRows. The i-th store is values[i],
-// mapped by idToRows[i] or idOffsets[i] (at most one of the two), at byte byteOffsets[i] of a servedRowBytes-wide row.
+// mapped by idToRows[i] or idOffsets[i] (exactly one of the two), at byte byteOffsets[i] of a servedRowBytes-wide row.
 // Stores must be 2-D, on the CPU, contiguous and not lazily negated or conjugated views, and id offsets must be
 // non-negative. Their columns must be adjacent and in order, the first store at byte
 // 0, and end within the row; the bytes after the last store are padding.

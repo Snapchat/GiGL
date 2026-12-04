@@ -79,8 +79,8 @@ RegisteredFeatureRows makeFeatureRows(const std::vector<torch::Tensor>& values,
         TORCH_CHECK(columns.byteOffset + columns.rowBytes <= servedRowBytes,
                     "registerFeatureRows: a store's columns end past served_row_bytes");
         const std::optional<torch::Tensor>& idToRow = idToRows[i];
-        TORCH_CHECK(!(idToRow.has_value() && idOffsets[i].has_value()),
-                    "registerFeatureRows: a store has both an id-to-row mapping and an id offset");
+        TORCH_CHECK(idToRow.has_value() != idOffsets[i].has_value(),
+                    "registerFeatureRows: a store must have exactly one of an id-to-row mapping and an id offset");
         if (idToRow.has_value()) {
             TORCH_CHECK(idToRow->device().is_cpu(), "registerFeatureRows: id_to_rows must be on the CPU");
             TORCH_CHECK(idToRow->dim() == 1, "registerFeatureRows: id_to_rows must be 1-D");
@@ -154,9 +154,13 @@ torch::Tensor lookupFeatureRows(const RegisteredFeatureRows& rows, const torch::
         const int64_t valueRowCount = columns.values.size(0);
         const int64_t* idToRowPtr = nullptr;
         int64_t idToRowCount = 0;
+        int64_t idOffset = 0;
         if (columns.idToRow.has_value()) {
             idToRowPtr = columns.idToRow->data_ptr<int64_t>();
             idToRowCount = columns.idToRow->size(0);
+        } else if (columns.idOffset.has_value()) {
+            // makeFeatureRows sets exactly one of the two.
+            idOffset = *columns.idOffset;
         }
         for (int64_t i = 0; i < idCount; ++i) {
             int64_t row = idPtr[i];
@@ -169,14 +173,11 @@ torch::Tensor lookupFeatureRows(const RegisteredFeatureRows& rows, const torch::
                             idToRowCount,
                             " ids");
                 row = idToRowPtr[row];
-            } else if (columns.idOffset.has_value()) {
-                const bool idAtOrPastOffset = row >= *columns.idOffset;
-                TORCH_CHECK(idAtOrPastOffset,
-                            "lookupFeatureRows: id ",
-                            row,
-                            " is below the store's id offset ",
-                            *columns.idOffset);
-                row -= *columns.idOffset;
+            } else {
+                const bool idAtOrPastOffset = row >= idOffset;
+                TORCH_CHECK(
+                    idAtOrPastOffset, "lookupFeatureRows: id ", row, " is below the store's id offset ", idOffset);
+                row -= idOffset;
             }
             const bool rowInRange = row >= 0 && row < valueRowCount;
             TORCH_CHECK(
