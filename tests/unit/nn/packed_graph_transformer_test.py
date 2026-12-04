@@ -738,7 +738,7 @@ class PackedRelationMessageTest(TestCase):
         ]
     )
     def test_many_edges_into_one_target_aggregate_in_float32(
-        self, _: str, mode: str
+        self, _: str, mode: Literal["edge_type_linear", "edge_type_attention"]
     ) -> None:
         num_edges = 500
         model_dim = 8
