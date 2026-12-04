@@ -16,8 +16,7 @@ def register_feature_rows(
     A served row of an id is, for every store in order, the bytes of the store's row for that id at its byte offset,
     then zero padding up to ``served_row_bytes``.
 
-    The row of an id in store ``i`` is ``id_to_rows[i][id]`` when that is given, ``id - id_offsets[i]`` when that is
-    given, else ``id``.
+    The row of an id in store ``i`` is ``id_to_rows[i][id]`` when that is given, else ``id - id_offsets[i]``.
 
     The tensors are referenced, not copied, so the caller must keep them unchanged.
 
@@ -29,15 +28,15 @@ def register_feature_rows(
             ``None``. A store partitioned by a tensor partition book has a mapping, since its ids are arbitrary.
         id_offsets (Sequence[Optional[int]]): Each store's id offset (the first id of a range partition), or
             ``None``. A store partitioned by a range partition book has an offset, since its ids are contiguous.
-            A store has at most one of a mapping and an offset; with neither, it is indexed by id.
+            A store has exactly one of a mapping and an offset.
         byte_offsets (Sequence[int]): The byte where each store's columns start in a served row. The first store
             starts at 0 and each later one where the previous one ends.
         served_row_bytes (int): The width of a served row in bytes, padding included.
 
     Raises:
         RuntimeError: If the sequences differ in length, if a tensor is not as described or is a lazily negated or
-            conjugated view, if a store has both a mapping and an offset, if an offset is negative, if the stores are
-            not adjacent from byte 0, or if they end past ``served_row_bytes``.
+            conjugated view, if a store has both or neither of a mapping and an offset, if an offset is negative, if
+            the stores are not adjacent from byte 0, or if they end past ``served_row_bytes``.
     """
     ...
 

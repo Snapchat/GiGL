@@ -135,7 +135,7 @@ TEST(FeatureLookupTest, ExactBytesOfOneFusedRow) {
     expectSameBytes(served, expectedRow);
 }
 
-TEST(FeatureLookupTest, IdToRowMappingOffsetAndIdentityEachSelectTheRow) {
+TEST(FeatureLookupTest, IdToRowMappingAndOffsetEachSelectTheRow) {
     const torch::Tensor values = rawValues();
     const int64_t servedBytes = 12;
 
@@ -143,16 +143,12 @@ TEST(FeatureLookupTest, IdToRowMappingOffsetAndIdentityEachSelectTheRow) {
     const RegisteredFeatureRows mapped = makeFeatureRows({values}, {permutation()}, {std::nullopt}, {0}, servedBytes);
     // A range partition whose first id is 100: row = id - 100.
     const RegisteredFeatureRows offset = makeFeatureRows({values}, {std::nullopt}, {100}, {0}, servedBytes);
-    // Neither: row = id.
-    const RegisteredFeatureRows identity = makeFeatureRows({values}, {std::nullopt}, {std::nullopt}, {0}, servedBytes);
 
     const auto floatsOf = [](const torch::Tensor& served) { return columnsAs(served, 0, 12, torch::kFloat); };
     EXPECT_TRUE(
         torch::equal(floatsOf(lookupFeatureRows(mapped, ids({4, 0, 2}))), values.index_select(0, ids({2, 3, 4}))));
     EXPECT_TRUE(torch::equal(floatsOf(lookupFeatureRows(offset, ids({104, 100, 102}))),
                              values.index_select(0, ids({4, 0, 2}))));
-    EXPECT_TRUE(
-        torch::equal(floatsOf(lookupFeatureRows(identity, ids({4, 0, 2}))), values.index_select(0, ids({4, 0, 2}))));
 }
 
 TEST(FeatureLookupTest, OtherRawDtypesAreCopiedBitExactly) {
@@ -163,7 +159,7 @@ TEST(FeatureLookupTest, OtherRawDtypesAreCopiedBitExactly) {
     for (const torch::ScalarType dtype : {torch::kHalf, torch::kBFloat16, torch::kDouble}) {
         const torch::Tensor values = source.to(dtype);
         const int64_t rowBytes = 3 * static_cast<int64_t>(values.element_size());
-        const RegisteredFeatureRows rows = makeFeatureRows({values}, {std::nullopt}, {std::nullopt}, {0}, rowBytes);
+        const RegisteredFeatureRows rows = makeFeatureRows({values}, {std::nullopt}, {0}, {0}, rowBytes);
 
         const torch::Tensor served = lookupFeatureRows(rows, ids(requested));
 
@@ -178,7 +174,7 @@ TEST(FeatureLookupTest, ZeroWidthStoreIsSkipped) {
     const RegisteredFeatureRows rows =
         makeFeatureRows({labelValues(), torch::empty({kNumEntities, 0}, torch::kUInt8), rawFloats},
                         {std::nullopt, std::nullopt, std::nullopt},
-                        {std::nullopt, std::nullopt, std::nullopt},
+                        {0, 0, 0},
                         {0, 16, 16},
                         28);
 
@@ -226,12 +222,6 @@ TEST(FeatureLookupTest, OutOfRangeIdsRaise) {
     EXPECT_NO_THROW(lookupFeatureRows(pastValues, ids({0})));
     EXPECT_THROW(lookupFeatureRows(pastValues, ids({1})), c10::Error);
 
-    // Without a mapping: a row past the values, and a negative row.
-    const RegisteredFeatureRows identity = makeFeatureRows({rawValues()}, {std::nullopt}, {std::nullopt}, {0}, 12);
-    EXPECT_NO_THROW(lookupFeatureRows(identity, ids({kNumEntities - 1})));
-    EXPECT_THROW(lookupFeatureRows(identity, ids({kNumEntities})), c10::Error);
-    EXPECT_THROW(lookupFeatureRows(identity, ids({-1})), c10::Error);
-
     // With an offset: an id below the offset is a negative row, and an id past the last row is out of range.
     const RegisteredFeatureRows offset = makeFeatureRows({rawValues()}, {std::nullopt}, {100}, {0}, 12);
     EXPECT_NO_THROW(lookupFeatureRows(offset, ids({100, 104})));
@@ -242,7 +232,7 @@ TEST(FeatureLookupTest, OutOfRangeIdsRaise) {
 
     // A zero-width store still checks its rows.
     const RegisteredFeatureRows zeroWidth =
-        makeFeatureRows({torch::empty({kNumEntities, 0}, torch::kFloat)}, {std::nullopt}, {std::nullopt}, {0}, 4);
+        makeFeatureRows({torch::empty({kNumEntities, 0}, torch::kFloat)}, {std::nullopt}, {0}, {0}, 4);
     EXPECT_NO_THROW(lookupFeatureRows(zeroWidth, ids({kNumEntities - 1})));
     EXPECT_THROW(lookupFeatureRows(zeroWidth, ids({kNumEntities})), c10::Error);
 }
@@ -258,40 +248,42 @@ TEST(FeatureLookupTest, MakeFeatureRowsRejectsInvalidInputs) {
     const torch::Tensor values = rawValues(); // 12 bytes per row
     const Mappings noMapping{std::nullopt};
     const Offsets noOffset{std::nullopt};
+    const Offsets zeroOffset{int64_t{0}};
 
     // The four per-store sequences must have the same length.
-    EXPECT_THROW(makeFeatureRows({values}, {}, noOffset, {0}, 12), c10::Error);
+    EXPECT_THROW(makeFeatureRows({values}, {}, zeroOffset, {0}, 12), c10::Error);
     EXPECT_THROW(makeFeatureRows({values}, noMapping, {}, {0}, 12), c10::Error);
-    EXPECT_THROW(makeFeatureRows({values}, noMapping, noOffset, {}, 12), c10::Error);
+    EXPECT_THROW(makeFeatureRows({values}, noMapping, zeroOffset, {}, 12), c10::Error);
     // The served width must be positive.
-    EXPECT_THROW(makeFeatureRows({values}, noMapping, noOffset, {0}, 0), c10::Error);
+    EXPECT_THROW(makeFeatureRows({values}, noMapping, zeroOffset, {0}, 0), c10::Error);
     EXPECT_THROW(makeFeatureRows({}, {}, {}, {}, -4), c10::Error);
     // Values must be 2-D and contiguous.
-    EXPECT_THROW(makeFeatureRows({values.reshape({-1})}, noMapping, noOffset, {0}, 12), c10::Error);
-    EXPECT_THROW(makeFeatureRows({values.reshape({kNumEntities, 3, 1})}, noMapping, noOffset, {0}, 12), c10::Error);
-    EXPECT_THROW(makeFeatureRows({values.t()}, noMapping, noOffset, {0}, 20), c10::Error);
-    // At most one of a mapping and an offset.
-    EXPECT_THROW(makeFeatureRows({values}, {permutation()}, {int64_t{0}}, {0}, 12), c10::Error);
+    EXPECT_THROW(makeFeatureRows({values.reshape({-1})}, noMapping, zeroOffset, {0}, 12), c10::Error);
+    EXPECT_THROW(makeFeatureRows({values.reshape({kNumEntities, 3, 1})}, noMapping, zeroOffset, {0}, 12), c10::Error);
+    EXPECT_THROW(makeFeatureRows({values.t()}, noMapping, zeroOffset, {0}, 20), c10::Error);
+    // Exactly one of a mapping and an offset.
+    EXPECT_THROW(makeFeatureRows({values}, {permutation()}, zeroOffset, {0}, 12), c10::Error);
+    EXPECT_THROW(makeFeatureRows({values}, noMapping, noOffset, {0}, 12), c10::Error);
     // A mapping must be int64 and 1-D.
     EXPECT_THROW(makeFeatureRows({values}, {permutation().to(torch::kInt)}, noOffset, {0}, 12), c10::Error);
     EXPECT_THROW(makeFeatureRows({values}, {permutation().unsqueeze(1)}, noOffset, {0}, 12), c10::Error);
     // The first store must start at byte 0, and each later one where the previous one ends: no gap, no overlap.
-    EXPECT_THROW(makeFeatureRows({values}, noMapping, noOffset, {4}, 16), c10::Error);
+    EXPECT_THROW(makeFeatureRows({values}, noMapping, zeroOffset, {4}, 16), c10::Error);
     const Mappings twoNoMappings{std::nullopt, std::nullopt};
-    const Offsets twoNoOffsets{std::nullopt, std::nullopt};
-    EXPECT_NO_THROW(makeFeatureRows({values, values}, twoNoMappings, twoNoOffsets, {0, 12}, 24));
-    EXPECT_THROW(makeFeatureRows({values, values}, twoNoMappings, twoNoOffsets, {0, 16}, 28), c10::Error);
-    EXPECT_THROW(makeFeatureRows({values, values}, twoNoMappings, twoNoOffsets, {0, 8}, 24), c10::Error);
+    const Offsets twoZeroOffsets{int64_t{0}, int64_t{0}};
+    EXPECT_NO_THROW(makeFeatureRows({values, values}, twoNoMappings, twoZeroOffsets, {0, 12}, 24));
+    EXPECT_THROW(makeFeatureRows({values, values}, twoNoMappings, twoZeroOffsets, {0, 16}, 28), c10::Error);
+    EXPECT_THROW(makeFeatureRows({values, values}, twoNoMappings, twoZeroOffsets, {0, 8}, 24), c10::Error);
     // A store may not end past the served width.
-    EXPECT_THROW(makeFeatureRows({values}, noMapping, noOffset, {0}, 11), c10::Error);
+    EXPECT_THROW(makeFeatureRows({values}, noMapping, zeroOffset, {0}, 11), c10::Error);
     // A negative id offset, and lazily negated values, whose stored bytes are not their values.
     EXPECT_THROW(makeFeatureRows({values}, noMapping, {-1}, {0}, 12), c10::Error);
-    EXPECT_THROW(makeFeatureRows({torch::_neg_view(values)}, noMapping, noOffset, {0}, 12), c10::Error);
+    EXPECT_THROW(makeFeatureRows({torch::_neg_view(values)}, noMapping, zeroOffset, {0}, 12), c10::Error);
 }
 
 TEST(FeatureLookupTest, RegisteredRowsAreFoundByLookupIdAndTypeKey) {
-    registerFeatureRows(kLookupForRoundTrip, "user", filledStore(1.0F), {std::nullopt}, {std::nullopt}, {0}, 8);
-    registerFeatureRows(kLookupForRoundTrip, "item", filledStore(2.0F), {std::nullopt}, {std::nullopt}, {0}, 8);
+    registerFeatureRows(kLookupForRoundTrip, "user", filledStore(1.0F), {std::nullopt}, {0}, {0}, 8);
+    registerFeatureRows(kLookupForRoundTrip, "item", filledStore(2.0F), {std::nullopt}, {0}, {0}, 8);
 
     const torch::Tensor user = lookupFeatureRows(kLookupForRoundTrip, "user", ids({0, 3}));
     const torch::Tensor item = lookupFeatureRows(kLookupForRoundTrip, "item", ids({0, 3}));
@@ -300,32 +292,31 @@ TEST(FeatureLookupTest, RegisteredRowsAreFoundByLookupIdAndTypeKey) {
     EXPECT_TRUE(torch::equal(columnsAs(item, 0, 8, torch::kFloat), torch::full({2, 2}, 2.0F, torch::kFloat)));
 
     // The same lookup on the same ids is the same bytes as the registry-free overload.
-    const RegisteredFeatureRows direct = makeFeatureRows(filledStore(1.0F), {std::nullopt}, {std::nullopt}, {0}, 8);
+    const RegisteredFeatureRows direct = makeFeatureRows(filledStore(1.0F), {std::nullopt}, {0}, {0}, 8);
     expectSameBytes(user, lookupFeatureRows(direct, ids({0, 3})));
 
     unregisterFeatureRows(kLookupForRoundTrip);
 }
 
 TEST(FeatureLookupTest, UnknownLookupIdOrTypeKeyRaises) {
-    registerFeatureRows(kLookupForValidation, "user", filledStore(1.0F), {std::nullopt}, {std::nullopt}, {0}, 8);
+    registerFeatureRows(kLookupForValidation, "user", filledStore(1.0F), {std::nullopt}, {0}, {0}, 8);
 
     EXPECT_THROW(lookupFeatureRows(kLookupForValidation + 1000, "user", ids({0})), c10::Error);
     EXPECT_THROW(lookupFeatureRows(kLookupForValidation, "item", ids({0})), c10::Error);
     EXPECT_NO_THROW(lookupFeatureRows(kLookupForValidation, "user", ids({0})));
 
     // A failed registration leaves nothing behind.
-    EXPECT_THROW(
-        registerFeatureRows(kLookupForValidation, "item", filledStore(1.0F), {std::nullopt}, {std::nullopt}, {4}, 16),
-        c10::Error);
+    EXPECT_THROW(registerFeatureRows(kLookupForValidation, "item", filledStore(1.0F), {std::nullopt}, {0}, {4}, 16),
+                 c10::Error);
     EXPECT_THROW(lookupFeatureRows(kLookupForValidation, "item", ids({0})), c10::Error);
 
     unregisterFeatureRows(kLookupForValidation);
 }
 
 TEST(FeatureLookupTest, UnregisterRemovesEveryTypeOfOneLookupAndNoOtherLookup) {
-    registerFeatureRows(kLookupForUnregisterA, "user", filledStore(1.0F), {std::nullopt}, {std::nullopt}, {0}, 8);
-    registerFeatureRows(kLookupForUnregisterA, "item", filledStore(1.0F), {std::nullopt}, {std::nullopt}, {0}, 8);
-    registerFeatureRows(kLookupForUnregisterB, "user", filledStore(2.0F), {std::nullopt}, {std::nullopt}, {0}, 8);
+    registerFeatureRows(kLookupForUnregisterA, "user", filledStore(1.0F), {std::nullopt}, {0}, {0}, 8);
+    registerFeatureRows(kLookupForUnregisterA, "item", filledStore(1.0F), {std::nullopt}, {0}, {0}, 8);
+    registerFeatureRows(kLookupForUnregisterB, "user", filledStore(2.0F), {std::nullopt}, {0}, {0}, 8);
 
     unregisterFeatureRows(kLookupForUnregisterA);
 
@@ -337,9 +328,9 @@ TEST(FeatureLookupTest, UnregisterRemovesEveryTypeOfOneLookupAndNoOtherLookup) {
 }
 
 TEST(FeatureLookupTest, RegisteringAgainReplacesTheStores) {
-    registerFeatureRows(kLookupForReplace, "user", filledStore(1.0F), {std::nullopt}, {std::nullopt}, {0}, 8);
+    registerFeatureRows(kLookupForReplace, "user", filledStore(1.0F), {std::nullopt}, {0}, {0}, 8);
     // Same key, different values.
-    registerFeatureRows(kLookupForReplace, "user", filledStore(2.0F), {std::nullopt}, {std::nullopt}, {0}, 8);
+    registerFeatureRows(kLookupForReplace, "user", filledStore(2.0F), {std::nullopt}, {0}, {0}, 8);
 
     const torch::Tensor served = lookupFeatureRows(kLookupForReplace, "user", ids({1}));
 
@@ -351,7 +342,7 @@ TEST(FeatureLookupTest, RegisteringAgainReplacesTheStores) {
 TEST(FeatureLookupTest, LookupsDuringRepeatedReRegistrationSeeOneRegistrationOrTheOther) {
     constexpr int kLookupThreads = 4;
     constexpr int kIterations = 200;
-    registerFeatureRows(kLookupForConcurrency, "user", filledStore(1.0F), {std::nullopt}, {std::nullopt}, {0}, 8);
+    registerFeatureRows(kLookupForConcurrency, "user", filledStore(1.0F), {std::nullopt}, {0}, {0}, 8);
     const torch::Tensor expectedOne = torch::full({4, 2}, 1.0F, torch::kFloat);
     const torch::Tensor expectedTwo = torch::full({4, 2}, 2.0F, torch::kFloat);
     const torch::Tensor requested = ids({0, 1, 2, 3});
@@ -379,7 +370,7 @@ TEST(FeatureLookupTest, LookupsDuringRepeatedReRegistrationSeeOneRegistrationOrT
     // Each re-registration frees the previous registration's tensors while readers may still hold them.
     for (int i = 0; i < kIterations; ++i) {
         const float fill = (i % 2 == 0) ? 2.0F : 1.0F;
-        registerFeatureRows(kLookupForConcurrency, "user", filledStore(fill), {std::nullopt}, {std::nullopt}, {0}, 8);
+        registerFeatureRows(kLookupForConcurrency, "user", filledStore(fill), {std::nullopt}, {0}, {0}, 8);
     }
     writing.store(false);
     for (std::thread& reader : readers) {
