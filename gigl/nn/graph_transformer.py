@@ -44,6 +44,7 @@ from gigl.transforms.graph_transformer import (
     get_node_type_offsets,
     get_sparse_feature_matrices,
     lookup_csr_values,
+    lookup_csr_values_without_host_sync,
     lookup_pairwise_relation_indices,
     lookup_pairwise_relative_features,
     tensors_to_graph_transformer_input,
@@ -1431,19 +1432,22 @@ class GraphTransformerEncoder(nn.Module):
             Example: ``['hop_distance', 'ppr_weight']`` for continuous features,
             or ``['hop_distance']`` when ``hop_distance`` will be embedded via
             ``anchor_based_input_embedding_dict``.
-            The padded path reads the ``hop_distance`` attribute that
-            ``AddHeteroHopDistanceEncoding`` stored on ``data`` and raises if it
-            is missing. With ``"khop"`` sequences, the packed path computes the
-            hop from the sequence layout instead, so it runs without the
-            attribute. A batch whose k-hop layout is too large falls back to the
-            padded path, though, and that batch raises if the attribute is
-            missing. Add the transform to the pipeline (``is_undirected=False``,
-            ``sampling_direction`` equal to this encoder's, ``h_max`` at least
-            this encoder's ``hop_distance``) unless every batch is sure to fit
-            the layout budget. When the attribute is present, it must match this
-            encoder's ``hop_distance`` and direction, or the two paths disagree.
-            With ``"ppr"`` sequences both paths read the attribute from the
-            batch.
+            Both paths read the ``hop_distance`` attribute that
+            ``AddHeteroHopDistanceEncoding`` stored on ``data``, so they give the
+            same hops for any transform settings.
+
+            Without the attribute, the padded path raises. With ``"khop"``
+            sequences, the packed path then computes the hop from the sequence
+            layout, which equals ``AddHeteroHopDistanceEncoding(is_undirected=False,
+            sampling_direction=<this encoder's>, h_max >= hop_distance)``. With
+            ``"ppr"`` sequences the layout holds no hop, so the packed path also
+            raises.
+
+            A batch whose k-hop layout is too large falls back to the padded
+            path, and that batch raises if the attribute is missing. Add the
+            transform to the pipeline unless every batch is sure to fit the
+            layout budget.
+
             With ``"khop"`` sequences, an embedding for ``hop_distance`` needs
             more than ``hop_distance`` entries. With ``"ppr"`` sequences the
             values come from the batch and the size is not checked.
@@ -1547,26 +1551,21 @@ class GraphTransformerEncoder(nn.Module):
         ``dropout_rate > 0`` or ``attention_dropout_rate > 0`` the train-mode
         dropout masks differ between paths, but follow the same distribution.
 
-        With ``"khop"`` sequences, the packed path computes ``hop_distance`` from
-        the layout (the first-reach directed hop in ``sampling_direction``) and
-        ignores the batch attribute. That equals
-        ``AddHeteroHopDistanceEncoding(is_undirected=False,
-        sampling_direction=<same>, h_max >= hop_distance)``. When a packed
-        ``"khop"`` forward gets a batch that carries the attribute, the encoder
-        logs a warning once per instance. With ``"ppr"`` sequences the layout holds
-        no hop, so the packed path reads the batch attribute from its sparse CSR
-        matrix, like the padded path.
+        The packed path reads ``hop_distance`` from the batch attribute, like the
+        padded path. Only when a ``"khop"`` batch has no attribute does it compute
+        the hop from the layout (the first-reach directed hop in
+        ``sampling_direction``).
 
         Host reads: a ``"khop"`` config with no anchor attribute other than
         ``hop_distance``, no pairwise bias and no relation messages keeps a fixed
-        number of host reads per batch. Relation messages add reads. Each anchor
-        attribute other than ``hop_distance``, and ``hop_distance`` itself with
-        ``"ppr"`` sequences, is looked up in its sparse CSR matrix, which adds a
-        host read and data-dependent shapes. Each pairwise attention bias adds an
-        ``.any()`` and a ``nonzero`` host read, also with data-dependent shapes.
-        The PPR sequence builder reads the longest candidate list and uses boolean
-        masks. Such configs, and every ``"ppr"`` config, do not whole-encoder
-        compile and have no fixed host-read count.
+        number of host reads per batch, also when it reads the batch's
+        ``hop_distance``. Relation messages add reads. Each anchor attribute
+        other than ``hop_distance`` is looked up in its sparse CSR matrix, which
+        adds a host read and data-dependent shapes. Each pairwise attention bias
+        adds an ``.any()`` and a ``nonzero`` host read, also with data-dependent
+        shapes. The PPR sequence builder reads the longest candidate list and uses
+        boolean masks. Such configs, and every ``"ppr"`` config, do not
+        whole-encoder compile and have no fixed host-read count.
 
         This encoder uses ``nn.LazyLinear`` for node-level PE fusion. If you wrap
         it with ``DistributedDataParallel``, run one representative no-grad
@@ -1893,7 +1892,6 @@ class GraphTransformerEncoder(nn.Module):
                 "tokens, because: " + "; ".join(unsupported_reasons)
             )
         self._packed_fallback_count = 0
-        self._warned_packed_ignores_hop_distance = False
         # A khop sequence holds hops 0 to ``hop_distance``, so the embedding needs
         # ``hop_distance + 1`` entries. PPR sequences take their hops from the
         # batch, so there is nothing to check.
@@ -2055,11 +2053,6 @@ class GraphTransformerEncoder(nn.Module):
                 data=data,
             )
             if packed_embeddings is not None:
-                if (
-                    self._sequence_construction_method == "khop"
-                    and HOP_DISTANCE_FEATURE_NAME in data
-                ):
-                    self._warn_packed_ignores_hop_distance()
                 return packed_embeddings
             hop_distance_is_used = (
                 HOP_DISTANCE_FEATURE_NAME in self._anchor_based_input_attr_names
@@ -2195,33 +2188,34 @@ class GraphTransformerEncoder(nn.Module):
             )
 
     @torch.compiler.disable
-    def _warn_packed_ignores_hop_distance(self) -> None:
-        """Warns once per encoder that the packed path ignores a batch ``hop_distance``.
+    def _packed_batch_hop_distance(
+        self,
+        data: torch_geometric.data.hetero_data.HeteroData,
+        token_anchor: Tensor,
+        token_node: Tensor,
+    ) -> Optional[Tensor]:
+        """Looks up each packed token's hop in the batch's ``hop_distance`` attribute.
 
-        Call it only for a packed k-hop forward on a batch that carries the
-        attribute. It does nothing unless the encoder uses ``hop_distance`` as an
-        anchor-based input or attention bias.
+        The padded path reads the same attribute, so both paths give the same
+        hops, also when the attribute is undirected or has a smaller ``h_max``.
 
-        Excluded from ``torch.compile``: Dynamo would guard on the flag value.
+        Excluded from ``torch.compile``, so the sparse CSR attribute stays out of
+        the traced graph.
+
+        Args:
+            data: The batch.
+            token_anchor: ``[num_tokens]`` homogeneous node id of each token's anchor.
+            token_node: ``[num_tokens]`` homogeneous node id of each token.
+
+        Returns:
+            ``[num_tokens]`` long hops, 0 where the matrix has no entry, or None if
+            the batch has no ``hop_distance`` attribute.
         """
-        if self._warned_packed_ignores_hop_distance:
-            return
-        uses_hop_distance = (
-            HOP_DISTANCE_FEATURE_NAME in self._anchor_based_input_attr_names
-            or HOP_DISTANCE_FEATURE_NAME
-            in (self._anchor_based_attention_bias_attr_names or [])
-        )
-        if not uses_hop_distance:
-            return
-        self._warned_packed_ignores_hop_distance = True
-        logger.warning(
-            f"The packed path ignores the batch's '{HOP_DISTANCE_FEATURE_NAME}' "
-            "attribute and uses the directed hop computed from the k-hop layout. "
-            "This matches the padded path only if the batch's attribute came from "
-            "AddHeteroHopDistanceEncoding(is_undirected=False, "
-            f"sampling_direction='{self._sampling_direction}', "
-            f"h_max>={self._hop_distance})."
-        )
+        if HOP_DISTANCE_FEATURE_NAME not in data:
+            return None
+        return lookup_csr_values_without_host_sync(
+            getattr(data, HOP_DISTANCE_FEATURE_NAME), token_anchor, token_node
+        ).long()
 
     def _encode_packed(
         self,
@@ -2283,7 +2277,8 @@ class GraphTransformerEncoder(nn.Module):
 
         The token buffer ``x = node_features[layout.node_index]`` has shape
         ``[7, hidden]``. Rows 0 to 3 are anchor 0's tokens and rows 4 to 6 are
-        anchor 3's. The hop embedding is added per token from
+        anchor 3's. The hop embedding is added per token from the batch's
+        ``hop_distance`` attribute when it has one, else from
         ``token_attrs["hop_distance"]``.
 
         Every layer then runs on ``[num_tokens, hidden]``. The norm, the q/k/v
@@ -2508,12 +2503,14 @@ class GraphTransformerEncoder(nn.Module):
     ) -> Float[Tensor, "num_tokens num_columns"]:
         """Looks up each token's value of the anchor-relative attributes.
 
-        An attribute in ``layout.token_attrs`` comes from the layout: the hop
-        distance of a k-hop layout, and ``ppr_weight`` and
-        ``ppr_relation_features`` of a PPR layout. Any other attribute is a sparse
-        CSR matrix on the batch, indexed by (anchor, token node). It is looked up
-        with ``lookup_csr_values``, which reads the longest row's length back
-        from the device and has data-dependent shapes.
+        The hop distance comes from the batch's ``hop_distance`` attribute when it
+        has one, with no host read. Any other attribute in ``layout.token_attrs``
+        comes from the layout: the hop distance of a k-hop layout when the batch
+        has no attribute, and ``ppr_weight`` and ``ppr_relation_features`` of a
+        PPR layout. Any other attribute is a sparse CSR matrix on the batch,
+        indexed by (anchor, token node). It is looked up with
+        ``lookup_csr_values``, which reads the longest row's length back from the
+        device and has data-dependent shapes.
 
         Args:
             attr_names: Attributes to look up, one output column each.
@@ -2559,7 +2556,14 @@ class GraphTransformerEncoder(nn.Module):
             )
         columns: list[Tensor] = []
         for name in attr_names:
-            if name in layout.token_attrs:
+            batch_hop: Optional[Tensor] = None
+            if name == HOP_DISTANCE_FEATURE_NAME:
+                batch_hop = self._packed_batch_hop_distance(
+                    data, anchor_node_index[layout.sequence_id], layout.node_index
+                )
+            if batch_hop is not None:
+                values = batch_hop.float()
+            elif name in layout.token_attrs:
                 values = layout.token_attrs[name].float()
             else:
                 values = lookup_csr_values(
