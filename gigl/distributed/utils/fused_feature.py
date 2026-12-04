@@ -29,6 +29,12 @@ from graphlearn_torch.typing import EdgeType, NodeType
 from graphlearn_torch.utils import ensure_device, get_available_device
 from jaxtyping import Float, Int64, Integer, UInt8
 
+from gigl.distributed.utils.native_feature_lookup import (
+    lookup_remote,
+    register_type_rows,
+    unregister_lookup,
+    unsupported_store_reason,
+)
 from gigl.distributed.utils.partition_routing import group_by_partition
 
 _NODE_LABEL_DTYPE: Final = torch.int64
@@ -150,6 +156,36 @@ class FusedFeatureStore:
         unpadded = self._node_label_row_bytes + self._raw_row_bytes + self._packed_dim
         # A row is at least one element wide, as a zero-width byte view cannot be read as floats.
         return max(itemsize, (unpadded + itemsize - 1) // itemsize * itemsize)
+
+    def served_columns(self) -> tuple[list[tuple[Feature, int, torch.dtype]], int]:
+        """Each store of a served row with the byte offset of its columns and the dtype the layout reads it as.
+
+        This is the layout ``cpu_get`` writes and ``split`` reads; the native feature lookup is registered with it.
+
+        Example:
+            >>> raw = Feature(torch.ones(4, 3), id2index=torch.arange(4), with_gpu=False)
+            >>> columns, row_bytes = FusedFeatureStore(raw, None).served_columns()
+            >>> [(offset, dtype) for _, offset, dtype in columns], row_bytes
+            ([(0, torch.float32)], 12)
+
+        Returns:
+            tuple[list[tuple[Feature, int, torch.dtype]], int]: ``(store, byte offset, dtype)`` of the node labels, the
+            raw store and the sidecar, whichever exist, in that order, and the width of a served row.
+        """
+        columns: list[tuple[Feature, int, torch.dtype]] = []
+        if self._node_labels is not None:
+            columns.append((self._node_labels, 0, _NODE_LABEL_DTYPE))
+        if self._raw is not None:
+            columns.append((self._raw, self._node_label_row_bytes, self._raw_dtype))
+        if self._packed is not None:
+            columns.append(
+                (
+                    self._packed,
+                    self._node_label_row_bytes + self._raw_row_bytes,
+                    torch.uint8,
+                )
+            )
+        return columns, self._row_bytes
 
     def __getitem__(
         self, ids: Int64[torch.Tensor, "num_ids"]
@@ -289,6 +325,51 @@ class FusedDistFeature(DistFeature):
 
         self.rpc_router = rpc_router
         self.rpc_callee_id = rpc_register(RpcFeatureLookupCallee(self))
+        # Whether remote requests are native feature requests (``native_feature_lookup.py``) rather than requests to
+        # GLT's Python callee. Set by the sampler once every rank registered this lookup (``register_native_lookup``).
+        self.native_lookup = False
+
+    def _stores_by_type(
+        self,
+    ) -> dict[Optional[Union[NodeType, EdgeType]], FusedFeatureStore]:
+        """This partition's fused store of every entity type, keyed by ``None`` for homogeneous data."""
+        if isinstance(self.local_feature, FusedFeatureStore):
+            return {None: self.local_feature}
+        return dict(self.local_feature)
+
+    def register_native_lookup(self) -> Optional[str]:
+        """Registers every entity type's stores for native feature requests addressed to this lookup's callee id.
+
+        Never raises: a failure is returned as a reason, with nothing left registered, so that the caller's
+        ``all_gather`` across ranks still runs on every rank. It does not turn the native path on; the caller sets
+        ``native_lookup`` once every rank registered.
+
+        Returns:
+            Optional[str]: ``None`` if every entity type was registered, else why this rank cannot serve native
+            feature requests.
+        """
+        # Reading a malformed store's layout can raise too, so the checks are inside the try.
+        try:
+            stores = self._stores_by_type()
+            for input_type, store in stores.items():
+                columns, _ = store.served_columns()
+                for column_store, _, layout_dtype in columns:
+                    reason = unsupported_store_reason(column_store, layout_dtype)
+                    if reason is not None:
+                        return f"type {input_type!r}: {reason}"
+            for input_type, store in stores.items():
+                columns, served_row_bytes = store.served_columns()
+                offsets: list[tuple[Feature, int]] = []
+                for column_store, byte_offset, _ in columns:
+                    offsets.append((column_store, byte_offset))
+                register_type_rows(
+                    self.rpc_callee_id, input_type, offsets, served_row_bytes
+                )
+        except Exception as e:
+            # The reason reaches the sampler's all-ranks check, which raises it on every rank.
+            unregister_lookup(self.rpc_callee_id)
+            return f"registration raised {type(e).__name__}: {e}"
+        return None
 
     def _group_remote_ids_by_partition(
         self,
@@ -364,8 +445,16 @@ class FusedDistFeature(DistFeature):
             ids, partition_ids
         ):
             to_worker = self.rpc_router.get_to_worker(pidx)
-            args = (remote_ids.cpu(), input_type)
-            futs.append(rpc_request_async(to_worker, self.rpc_callee_id, args=args))
+            # GiGL: a native request is served in C++, without the interpreter lock, and replies with the same rows.
+            if self.native_lookup:
+                futs.append(
+                    lookup_remote(
+                        to_worker, self.rpc_callee_id, input_type, remote_ids.cpu()
+                    )
+                )
+            else:
+                args = (remote_ids.cpu(), input_type)
+                futs.append(rpc_request_async(to_worker, self.rpc_callee_id, args=args))
             indexes.append(remote_index)
         collect_fut = torch.futures.collect_all(futs)
         res_fut: torch.futures.Future[
@@ -506,20 +595,24 @@ class FusedDistFeature(DistFeature):
         raw_end = (
             node_label_bytes + local_raw_rows.shape[1] * local_raw_rows.element_size()
         )
-        for remote_rows, remote_index in remotes:
-            remote_rows = remote_rows.to(self.device)
-            remote_index = remote_index.to(self.device)
-            raw_output[remote_index] = remote_rows[:, node_label_bytes:raw_end].view(
-                local_raw_rows.dtype
+        # The replies are concatenated and scattered once. Most torch ops (index writes, dtype views, concatenation,
+        # device copies) release the interpreter lock, and getting it back can wait for other Python threads for up to
+        # the switch interval (5 ms by default); scattering each reply separately takes five to seven such ops per
+        # reply, so on a busy sampler the stitch would be mostly waiting. The concatenation costs one extra copy of
+        # the reply bytes, and on a GPU device holds every reply there at once.
+        remote_rows = torch.cat([rows for rows, _ in remotes]).to(self.device)
+        remote_index = torch.cat([index for _, index in remotes]).to(self.device)
+        raw_output[remote_index] = remote_rows[:, node_label_bytes:raw_end].view(
+            local_raw_rows.dtype
+        )
+        if packed_output is not None:
+            packed_output[remote_index] = remote_rows[
+                :, raw_end : raw_end + packed_output.shape[1]
+            ]
+        if node_label_output is not None:
+            node_label_output[remote_index] = remote_rows[:, :node_label_bytes].view(
+                node_label_output.dtype
             )
-            if packed_output is not None:
-                packed_output[remote_index] = remote_rows[
-                    :, raw_end : raw_end + packed_output.shape[1]
-                ]
-            if node_label_output is not None:
-                node_label_output[remote_index] = remote_rows[
-                    :, :node_label_bytes
-                ].view(node_label_output.dtype)
         return raw_output, packed_output, node_label_output
 
 

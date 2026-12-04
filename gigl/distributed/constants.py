@@ -163,6 +163,13 @@ def resolve_rank_local_csr_rows() -> bool:
     return _on_off_from_env(RANK_LOCAL_CSR_ROWS_ENV)
 
 
+# This switch turns on two native lookups together: the neighbor lookup described below, and the feature lookup.
+# The feature lookup serves remote node feature, node label and edge feature requests with a C++ row gather, sent
+# as a TorchScript RPC function (see ``gigl/distributed/utils/native_feature_lookup.py``). Fetched rows are
+# identical with the switch on or off. As with the neighbor lookup, if any rank cannot serve native feature requests
+# for its node or edge features (a store layout, dtype or id mapping the gather does not support), every rank raises a
+# RuntimeError that names the failed ranks and their reasons; set "off" to run without the native lookups.
+#
 # Whether one-hop neighbor lookups, for local and remote nodes, use a native lookup: a C++ operator over the
 # partition's CSR (see ``gigl/distributed/utils/native_neighbor_lookup.py``). Remote requests are sent as a
 # TorchScript RPC function that calls the operator, so the serving process does not take the Python interpreter
@@ -184,7 +191,7 @@ NATIVE_NEIGHBOR_LOOKUP_ENV: Final[str] = "GIGL_NATIVE_NEIGHBOR_LOOKUP"
 
 
 def resolve_native_neighbor_lookup() -> bool:
-    """Whether samplers use the native neighbor lookup for local and remote nodes, from ``GIGL_NATIVE_NEIGHBOR_LOOKUP``.
+    """Whether samplers use the native neighbor and feature lookups, from ``GIGL_NATIVE_NEIGHBOR_LOOKUP``.
 
     See the comment above ``NATIVE_NEIGHBOR_LOOKUP_ENV`` for what each value does.
 
