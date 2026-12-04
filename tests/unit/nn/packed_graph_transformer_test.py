@@ -484,16 +484,80 @@ class PackedPathTest(TestCase):
         )
         self.assertEqual(_run_packed(encoder, data).shape, (1, 8))
 
-    def test_packed_path_uses_the_layout_hop_not_the_attribute(self) -> None:
-        # A transform with a smaller h_max stores different hops than the layout
-        # derives; the packed path follows the layout.
-        data = _random_batch(0)
-        encoder = _materialized_encoder(data, _encoder_kwargs())
-        expected = _run_packed(encoder, data)
-        data[_HOP] = AddHeteroHopDistanceEncoding(h_max=1, sampling_direction="in")(
-            data
-        )[_HOP]
-        torch.testing.assert_close(_run_packed(encoder, data), expected)
+    @parameterized.expand(
+        [
+            param("undirected", is_undirected=True),
+            param("smaller_h_max", h_max=1),
+            param(
+                "undirected_hetero_explicit_anchors",
+                is_undirected=True,
+                hetero=True,
+                anchors=[7, 3, 3, 40, 0],
+            ),
+            param(
+                "undirected_neighbor_readout",
+                is_undirected=True,
+                readout_mode=_NEIGHBOR_READOUT,
+            ),
+            param(
+                "continuous_hop_input",
+                is_undirected=True,
+                anchor_based_input_embedding_dict=None,
+            ),
+        ]
+    )
+    def test_packed_path_reads_the_batch_hop_distance_like_the_padded_path(
+        self,
+        _: str,
+        h_max: int = 2,
+        is_undirected: bool = False,
+        hetero: bool = False,
+        anchors: Optional[list[int]] = None,
+        **overrides: Any,
+    ) -> None:
+        # The batch's hops differ from the directed layout hops, and both paths
+        # must read the batch's.
+        data = _random_batch(0, hetero)
+        transform = AddHeteroHopDistanceEncoding(
+            h_max=h_max, is_undirected=is_undirected, sampling_direction="in"
+        )
+        data[_HOP] = transform(copy.copy(data))[_HOP]
+        anchor_node_ids = None
+        if anchors is not None:
+            anchor_node_ids = torch.tensor(anchors)
+        encoder = _materialized_encoder(
+            data, _encoder_kwargs(hetero, dropout_rate=0.0, **overrides)
+        )
+        with torch.no_grad():
+            actual = _run_packed(encoder, data, anchor_node_ids=anchor_node_ids)
+            torch.testing.assert_close(
+                actual,
+                encoder(data, anchor_node_type=_USER, anchor_node_ids=anchor_node_ids),
+                rtol=0,
+                atol=1e-6,
+            )
+            without_attribute = copy.copy(data)
+            del without_attribute[_HOP]
+            layout_hop_output = _run_packed(
+                encoder, without_attribute, anchor_node_ids=anchor_node_ids
+            )
+        self.assertFalse(torch.allclose(actual, layout_hop_output))
+        encoder.train()
+        _assert_training_gradients_match(
+            self,
+            _gradients(
+                lambda: encoder(
+                    data, anchor_node_type=_USER, anchor_node_ids=anchor_node_ids
+                ),
+                encoder,
+            ),
+            _gradients(
+                lambda: _run_packed(encoder, data, anchor_node_ids=anchor_node_ids),
+                encoder,
+            ),
+            # The loss sums every output, so float error adds up past 1e-6.
+            atol=1e-5,
+        )
 
     def test_hop_embedding_must_cover_every_packed_hop(self) -> None:
         too_small = {_HOP: nn.Embedding(2, 16)}
@@ -594,30 +658,6 @@ class PackedPathTest(TestCase):
             self.assertIn(f"({count} so far)", record.getMessage())
         for output in outputs:
             torch.testing.assert_close(output, expected)
-
-    def test_packed_path_warns_once_that_it_ignores_the_batch_hop_distance(
-        self,
-    ) -> None:
-        data = _random_batch(0)
-        encoder = _materialized_encoder(data, _encoder_kwargs())
-        with (
-            torch.no_grad(),
-            self.assertLogs(gigl.nn.graph_transformer.logger.logger, "WARNING") as logs,
-        ):
-            _run_packed(encoder, data)
-            _run_packed(encoder, data)
-        self.assertEqual(len(logs.records), 1, logs.output)
-        self.assertIn("ignores", logs.records[0].getMessage())
-
-    def test_packed_path_does_not_warn_without_a_batch_hop_distance(self) -> None:
-        data = _random_batch(0)
-        encoder = _materialized_encoder(data, _encoder_kwargs())
-        delattr(data, _HOP)
-        with (
-            torch.no_grad(),
-            self.assertNoLogs(gigl.nn.graph_transformer.logger.logger, "WARNING"),
-        ):
-            _run_packed(encoder, data)
 
     def test_int32_edge_index(self) -> None:
         data = _random_batch(0)
