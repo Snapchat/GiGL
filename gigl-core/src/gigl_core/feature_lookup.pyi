@@ -26,9 +26,10 @@ def register_feature_rows(
         type_key (str): The registry key of the entity type.
         values (Sequence[torch.Tensor]): Each store's 2-D contiguous CPU values, of any dtype.
         id_to_rows (Sequence[Optional[torch.Tensor]]): Each store's contiguous 1-D int64 CPU id-to-row mapping, or
-            ``None``.
+            ``None``. A store partitioned by a tensor partition book has a mapping, since its ids are arbitrary.
         id_offsets (Sequence[Optional[int]]): Each store's id offset (the first id of a range partition), or
-            ``None``. A store has at most one of a mapping and an offset.
+            ``None``. A store partitioned by a range partition book has an offset, since its ids are contiguous.
+            A store has at most one of a mapping and an offset; with neither, it is indexed by id.
         byte_offsets (Sequence[int]): The byte where each store's columns start in a served row. The first store
             starts at 0 and each later one where the previous one ends.
         served_row_bytes (int): The width of a served row in bytes, padding included.

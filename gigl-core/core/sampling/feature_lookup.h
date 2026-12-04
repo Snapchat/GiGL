@@ -24,10 +24,15 @@ namespace gigl {
 // One store of a served row. Row `row` of `values` is copied, as bytes, to bytes [byteOffset, byteOffset + rowBytes)
 // of the served row, where rowBytes is values.size(1) * values.element_size(). The tensors are references to the
 // dataset's storage, not copies.
+//
+// At most one of idToRow and idOffset is set, by how the store's partition maps an id to a row:
+//   - idToRow, for a tensor partition book: the partition's ids are arbitrary, so a tensor maps each id to a row.
+//   - idOffset, for a range partition book: the partition holds the contiguous ids starting at idOffset.
+//   - neither, for a store indexed by id directly (GLT's Feature with no id2index).
 struct RegisteredFeatureColumns {
     torch::Tensor values;                 // 2-D, contiguous, CPU, any dtype
     std::optional<torch::Tensor> idToRow; // 1-D int64, contiguous, CPU: row = idToRow[id]
-    std::optional<int64_t> idOffset;      // row = id - idOffset (a range partition); with neither, row = id
+    std::optional<int64_t> idOffset;      // row = id - idOffset; with neither, row = id
     int64_t byteOffset;                   // where the store's bytes start in a served row
     int64_t rowBytes;                     // values.size(1) * values.element_size()
 };
@@ -51,6 +56,11 @@ RegisteredFeatureRows makeFeatureRows(const std::vector<torch::Tensor>& values,
                                       int64_t servedRowBytes);
 
 // Registers (or replaces) the stores of (lookupId, typeKey), validated as makeFeatureRows does.
+//
+// lookupId is the fused feature lookup's RPC callee id. GLT's rpc_register numbers callees in registration order and
+// checks that every rank got the same id, so a request names the server's stores by the id the caller holds. typeKey
+// names one entity type of the lookup; gigl/distributed/utils/native_feature_lookup.py builds it and documents how
+// registration and requests fit together.
 void registerFeatureRows(int64_t lookupId,
                          const std::string& typeKey,
                          const std::vector<torch::Tensor>& values,
