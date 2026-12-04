@@ -90,7 +90,7 @@ PPR_RELATION_FEATURES_NAME = "ppr_relation_features"
 PPR_EXPANDED_FEATURE_NAME = "ppr_is_expanded"
 
 
-def _validate_reserved_anchor_feature_usage(
+def validate_reserved_anchor_feature_usage(
     pairwise_bias_attr_names: list[str],
     anchor_bias_attr_names: list[str],
     anchor_input_attr_names: list[str],
@@ -104,6 +104,15 @@ def _validate_reserved_anchor_feature_usage(
     ``sequence_construction_method='ppr'``. Shared by
     ``heterodata_to_graph_transformer_input`` and ``GraphTransformerEncoder`` so
     the rules stay defined in one place.
+
+    Args:
+        pairwise_bias_attr_names: Names requested as pairwise attention biases.
+        anchor_bias_attr_names: Names requested as anchor-relative scalar biases.
+        anchor_input_attr_names: Names requested as anchor-relative token inputs.
+        sequence_construction_method: Sequence construction method in use.
+
+    Raises:
+        ValueError: If a reserved PPR feature is placed where it is not allowed.
     """
     # Neither reserved PPR feature may be used as a pairwise attention bias;
     # both are anchor-relative (produced per (anchor, neighbor) edge).
@@ -438,7 +447,7 @@ def tensors_to_graph_transformer_input(
     anchor_input_attr_names = anchor_based_input_attr_names or []
     pairwise_bias_attr_names = pairwise_attention_bias_attr_names or []
 
-    _validate_reserved_anchor_feature_usage(
+    validate_reserved_anchor_feature_usage(
         pairwise_bias_attr_names=pairwise_bias_attr_names,
         anchor_bias_attr_names=anchor_bias_attr_names,
         anchor_input_attr_names=anchor_input_attr_names,
@@ -2050,6 +2059,54 @@ def _lookup_csr_values(
         default_value=default_value,
     )
     return values
+
+
+def lookup_csr_values_without_host_sync(
+    csr_matrix: Tensor,
+    row_indices: Tensor,
+    col_indices: Tensor,
+) -> Tensor:
+    """Looks up ``csr_matrix[row, col]`` for each (row, col) pair, with no host read.
+
+    Gives the same values as ``_lookup_csr_values``, which reads the longest
+    queried row's length back from the device. This version sorts the matrix's
+    ``row * num_cols + col`` keys and binary-searches them instead, so it costs
+    no host read and its output shape does not depend on the data.
+
+    Example:
+        >>> matrix = torch.tensor([[0.0, 2.0], [3.0, 0.0]]).to_sparse_csr()
+        >>> lookup_csr_values_without_host_sync(
+        ...     matrix, torch.tensor([0, 1, 1]), torch.tensor([1, 0, 1])
+        ... ).tolist()
+        [2.0, 3.0, 0.0]
+
+    Args:
+        csr_matrix: ``[num_rows, num_cols]`` sparse CSR tensor.
+        row_indices: ``[n]`` row of each query.
+        col_indices: ``[n]`` column of each query.
+
+    Returns:
+        ``[n]`` float values, 0 where the matrix has no entry.
+    """
+    values = csr_matrix.values()
+    num_entries = values.numel()
+    if num_entries == 0:
+        return torch.zeros(row_indices.shape, dtype=torch.float, device=values.device)
+    num_rows, num_cols = csr_matrix.shape
+    crow_indices = csr_matrix.crow_indices().long()
+    entry_rows = torch.repeat_interleave(
+        torch.arange(num_rows, device=values.device),
+        crow_indices.diff(),
+        output_size=num_entries,
+    )
+    # Sorting keeps the search valid when a row's columns are not sorted.
+    entry_keys, entry_order = torch.sort(
+        entry_rows * num_cols + csr_matrix.col_indices().long()
+    )
+    query_keys = row_indices.long() * num_cols + col_indices.long()
+    positions = torch.searchsorted(entry_keys, query_keys).clamp(max=num_entries - 1)
+    found = entry_keys[positions] == query_keys
+    return torch.where(found, values[entry_order[positions]].float(), 0.0)
 
 
 def _lookup_csr_values_and_found(

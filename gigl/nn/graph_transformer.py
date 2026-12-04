@@ -20,6 +20,7 @@ import torch.nn.functional as F
 import torch_geometric.data.hetero_data
 from jaxtyping import Bool, Float, Int64
 from torch import Tensor
+from torch_geometric.utils import softmax
 
 from gigl.common.logger import Logger
 from gigl.nn.packed_attention import packed_attention
@@ -31,11 +32,12 @@ from gigl.transforms.graph_transformer import (
     PPR_WEIGHT_FEATURE_NAME,
     SequenceAuxiliaryData,
     TokenInputData,
-    _validate_reserved_anchor_feature_usage,
     concat_tensors,
     get_node_type_offsets,
+    lookup_csr_values_without_host_sync,
     tensors_to_graph_transformer_input,
     to_homogeneous_edge_index,
+    validate_reserved_anchor_feature_usage,
 )
 from gigl.transforms.sequence_layout import PackedLayout, pack_sequences
 from gigl.transforms.static_khop import KhopLayoutTooLargeError, khop_layout
@@ -1165,7 +1167,9 @@ class GraphTransformerEncoder(nn.Module):
             embedding per anchor. ``"anchor_neighbor_attention"`` preserves the
             existing behavior by adding the encoded anchor token to an
             attention-weighted neighbor aggregation. ``"anchor_only"`` returns
-            only the encoded anchor token.
+            only the encoded anchor token. Both run on the packed backend, but
+            ``"anchor_only"`` lets the last layer skip the neighbor tokens, so it
+            is cheaper there.
         dropout_rate: Dropout probability for feed-forward layers.
         attention_dropout_rate: Dropout probability for attention weights.
         should_l2_normalize_embedding_layer_output: Whether to L2 normalize
@@ -1189,18 +1193,22 @@ class GraphTransformerEncoder(nn.Module):
             Example: ``['hop_distance', 'ppr_weight']`` for continuous features,
             or ``['hop_distance']`` when ``hop_distance`` will be embedded via
             ``anchor_based_input_embedding_dict``.
-            The padded path reads the ``hop_distance`` attribute that
-            ``AddHeteroHopDistanceEncoding`` stored on ``data`` and raises if it
-            is missing. The packed path computes the hop from the sequence layout
-            instead, so it runs without the attribute. A batch whose k-hop layout
-            is too large falls back to the padded path, though, and that batch
-            raises if the attribute is missing. Add the transform to the pipeline
-            (``is_undirected=False``, ``sampling_direction`` equal to this
-            encoder's, ``h_max`` at least this encoder's ``hop_distance``) unless
-            every batch is sure to fit the layout budget. When the attribute is
-            present, it must match this encoder's ``hop_distance`` and direction,
-            or the two paths disagree. An embedding for ``hop_distance`` needs more
-            than ``hop_distance`` entries on a ``khop`` config.
+            Both paths read the ``hop_distance`` attribute that
+            ``AddHeteroHopDistanceEncoding`` stored on ``data``, so they give the
+            same hops for any transform settings.
+
+            Without the attribute, the padded path raises. The packed path then
+            computes the hop from the sequence layout, which equals
+            ``AddHeteroHopDistanceEncoding(is_undirected=False,
+            sampling_direction=<this encoder's>, h_max >= hop_distance)``.
+
+            A batch whose k-hop layout is too large falls back to the padded
+            path, and that batch raises if the attribute is missing. Add the
+            transform to the pipeline unless every batch is sure to fit the
+            layout budget.
+
+            An embedding for ``hop_distance`` needs more than ``hop_distance``
+            entries on a ``khop`` config.
         anchor_based_input_embedding_dict: Optional ModuleDict mapping a subset
             of ``anchor_based_input_attr_names`` to per-attribute embedding
             layers. These attributes are treated as discrete indices and their
@@ -1268,7 +1276,6 @@ class GraphTransformerEncoder(nn.Module):
         ``[tokens, hid_dim]`` buffer and a varlen attention kernel, so no FLOPs go
         to padding) when the config meets all of these:
           - ``sequence_construction_method="khop"``
-          - ``readout_mode="anchor_only"``
           - ``relation_attention_mode`` and ``relation_message_mode`` are ``"none"``
           - no attention biases
           - ``"hop_distance"`` is the only anchor-based input, if any
@@ -1286,11 +1293,11 @@ class GraphTransformerEncoder(nn.Module):
         ``dropout_rate > 0`` the train-mode dropout masks differ between paths, but
         follow the same distribution.
 
-        The packed path computes ``hop_distance`` from the layout (the first-reach
-        directed hop in ``sampling_direction``) and ignores the batch attribute.
-        That equals ``AddHeteroHopDistanceEncoding(is_undirected=False,
-        sampling_direction=<same>, h_max >= hop_distance)``. The packed path costs
-        two host reads per batch.
+        The packed path reads ``hop_distance`` from the batch attribute, like the
+        padded path. Only when the batch has no attribute does it compute the hop
+        from the layout (the first-reach directed hop in ``sampling_direction``).
+
+        The packed path costs two host reads per batch.
 
         This encoder uses ``nn.LazyLinear`` for node-level PE fusion. If you wrap
         it with ``DistributedDataParallel``, run one representative no-grad
@@ -1456,7 +1463,7 @@ class GraphTransformerEncoder(nn.Module):
         anchor_bias_attr_names = anchor_based_attention_bias_attr_names
         anchor_input_attr_names = anchor_based_input_attr_names
         pairwise_bias_attr_names = pairwise_attention_bias_attr_names
-        _validate_reserved_anchor_feature_usage(
+        validate_reserved_anchor_feature_usage(
             pairwise_bias_attr_names=pairwise_bias_attr_names,
             anchor_bias_attr_names=anchor_bias_attr_names,
             anchor_input_attr_names=anchor_input_attr_names,
@@ -1642,8 +1649,6 @@ class GraphTransformerEncoder(nn.Module):
         unsupported_reasons: list[str] = []
         if self._sequence_construction_method != "khop":
             unsupported_reasons.append("sequence_construction_method is not 'khop'")
-        if self._readout_mode != "anchor_only":
-            unsupported_reasons.append("readout_mode is not 'anchor_only'")
         if self._relation_attention_mode != "none":
             unsupported_reasons.append("relation_attention_mode is not 'none'")
         if self._relation_message_mode != "none":
@@ -1793,6 +1798,7 @@ class GraphTransformerEncoder(nn.Module):
                 num_anchor_nodes=num_anchor_nodes,
                 anchor_node_ids=anchor_node_ids,
                 device=device,
+                data=data,
             )
             if packed_embeddings is not None:
                 return packed_embeddings
@@ -1927,6 +1933,36 @@ class GraphTransformerEncoder(nn.Module):
                 f"the packed k-hop layout is too large: {error}"
             )
 
+    @torch.compiler.disable
+    def _packed_batch_hop_distance(
+        self,
+        data: torch_geometric.data.hetero_data.HeteroData,
+        token_anchor: Tensor,
+        token_node: Tensor,
+    ) -> Optional[Tensor]:
+        """Looks up each packed token's hop in the batch's ``hop_distance`` attribute.
+
+        The padded path reads the same attribute, so both paths give the same
+        hops, also when the attribute is undirected or has a smaller ``h_max``.
+
+        Excluded from ``torch.compile``, so the sparse CSR attribute stays out of
+        the traced graph.
+
+        Args:
+            data: The batch.
+            token_anchor: ``[num_tokens]`` homogeneous node id of each token's anchor.
+            token_node: ``[num_tokens]`` homogeneous node id of each token.
+
+        Returns:
+            ``[num_tokens]`` long hops, 0 where the matrix has no entry, or None if
+            the batch has no ``hop_distance`` attribute.
+        """
+        if HOP_DISTANCE_FEATURE_NAME not in data:
+            return None
+        return lookup_csr_values_without_host_sync(
+            getattr(data, HOP_DISTANCE_FEATURE_NAME), token_anchor, token_node
+        ).long()
+
     def _encode_packed(
         self,
         projected_x_dict: dict[NodeType, Tensor],
@@ -1935,6 +1971,7 @@ class GraphTransformerEncoder(nn.Module):
         num_anchor_nodes: int,
         anchor_node_ids: Optional[Tensor],
         device: torch.device,
+        data: torch_geometric.data.hetero_data.HeteroData,
     ) -> Optional[Tensor]:
         """Encodes the anchors on packed tokens.
 
@@ -2000,7 +2037,9 @@ class GraphTransformerEncoder(nn.Module):
 
         The token buffer ``x = node_features[token_cell >> hop_bits]`` has shape
         ``[7, hidden]``. Rows 0 to 3 are anchor 0's tokens and rows 4 to 6 are
-        anchor 3's. The hop embedding is added per token from ``token_cell & ((1 << hop_bits) - 1)``.
+        anchor 3's. The hop embedding is added per token from the batch's
+        ``hop_distance`` attribute when it has one, else from
+        ``token_cell & ((1 << hop_bits) - 1)``.
 
         Every layer then runs on ``[num_tokens, hidden]``. The norm, the q/k/v
         projections, the output projection and the FFN act on each row alone, so
@@ -2014,12 +2053,14 @@ class GraphTransformerEncoder(nn.Module):
         ``cu_seqlens_q=arange(num_sequences + 1)`` (``[0, 1, 2]``) with one query
         per sequence, while keys and values still cover all 7 tokens. Its output
         is ``[num_anchors, hidden]`` and goes straight to the final norm.
+        With ``readout_mode="anchor_neighbor_attention"`` the last layer runs on all
+        tokens instead, and ``_packed_neighbor_readout`` adds each anchor's
+        attention-weighted neighbors to it.
 
         Returns:
-            ``[num_anchor_nodes, out_dim]`` embeddings after the final norm and output
-            projection, or
-            None if the batch's k-hop candidate set is too large to lay out. The
-            caller then runs the padded path.
+            ``[num_anchor_nodes, out_dim]`` embeddings after the final norm, the readout
+            and the output projection, or None if the batch's k-hop candidate set is
+            too large to lay out. The caller then runs the padded path.
         """
         node_type_offsets = get_node_type_offsets(projected_x_dict)
         node_features = concat_tensors(list(projected_x_dict.values()), dim=0)
@@ -2032,6 +2073,7 @@ class GraphTransformerEncoder(nn.Module):
             anchor_local_indices = anchor_node_ids.to(device)
         else:
             anchor_local_indices = torch.arange(num_anchor_nodes, device=device)
+        anchor_node_index = node_type_offsets[anchor_node_type] + anchor_local_indices
         if self._prioritize_hop_order:
             ordering = "hop"
         else:
@@ -2040,8 +2082,7 @@ class GraphTransformerEncoder(nn.Module):
             layout, lengths, hop_bits = khop_layout(
                 edge_index,
                 num_nodes=node_features.size(0),
-                anchor_indices=node_type_offsets[anchor_node_type]
-                + anchor_local_indices,
+                anchor_indices=anchor_node_index,
                 hop_distance=self._hop_distance,
                 max_seq_len=self._max_seq_len,
                 sampling_direction=self._sampling_direction,
@@ -2052,9 +2093,13 @@ class GraphTransformerEncoder(nn.Module):
             return None
         flat_index, packed = pack_sequences(lengths, self._max_seq_len)
         token_cell = layout.flatten()[flat_index]
-        x = node_features[token_cell >> hop_bits]
+        token_node = token_cell >> hop_bits
+        x = node_features[token_node]
         if HOP_DISTANCE_FEATURE_NAME in self._anchor_based_input_attr_names:
-            token_hop = token_cell & ((1 << hop_bits) - 1)
+            token_anchor = anchor_node_index[flat_index // self._max_seq_len]
+            token_hop = self._packed_batch_hop_distance(data, token_anchor, token_node)
+            if token_hop is None:
+                token_hop = token_cell & ((1 << hop_bits) - 1)
             embedding_dict = self._anchor_based_input_embedding_dict
             if (
                 embedding_dict is not None
@@ -2066,6 +2111,9 @@ class GraphTransformerEncoder(nn.Module):
                 # the constructor created the projection.
                 token_projection = cast(nn.Module, self._token_input_projection)
                 x = x + token_projection(token_hop.unsqueeze(-1).to(x.dtype))
+        # Only the anchor token is read out with ``anchor_only``, so the last layer
+        # can skip the other tokens. The neighbor readout needs all of them.
+        anchor_only = self._readout_mode == "anchor_only"
         for layer_index, encoder_layer in enumerate(self._encoder_layers):
             if isinstance(encoder_layer, torch._dynamo.eval_frame.OptimizedModule):
                 raise ValueError(
@@ -2081,11 +2129,55 @@ class GraphTransformerEncoder(nn.Module):
             x = cast(GraphTransformerEncoderLayer, encoder_layer).forward_packed(
                 x,
                 packed,
-                first_token_output=layer_index == len(self._encoder_layers) - 1,
+                first_token_output=anchor_only
+                and layer_index == len(self._encoder_layers) - 1,
             )
-        if len(self._encoder_layers) == 0:
-            x = x[packed.cu_seqlens[:-1].long()]
-        return self._project_output(self._final_norm(x))
+        if anchor_only:
+            if len(self._encoder_layers) == 0:
+                x = x[packed.cu_seqlens[:-1].long()]
+            embeddings = self._final_norm(x)
+        else:
+            embeddings = self._packed_neighbor_readout(
+                self._final_norm(x), flat_index, packed
+            )
+        return self._project_output(embeddings)
+
+    def _packed_neighbor_readout(
+        self,
+        x: Float[Tensor, "tokens hid_dim"],
+        flat_index: Int64[Tensor, "tokens"],
+        packed: PackedLayout,
+    ) -> Float[Tensor, "sequences hid_dim"]:
+        """Packed version of the ``anchor_neighbor_attention`` readout.
+
+        Each anchor gets itself plus the sum of its neighbors weighted by a softmax
+        over its own sequence. Boolean indexing and the softmax's default node count
+        would read sizes back from the GPU, so the anchor tokens are masked out of
+        the softmax instead of dropped, and the softmax is given ``num_nodes``.
+
+        Args:
+            x: Final-normed token states, the anchor first in each sequence.
+            flat_index: Position of each token in the padded
+                ``[sequences, max_seq_len]`` grid, from ``pack_sequences``.
+            packed: Layout of the sequences in ``x``.
+
+        Returns:
+            One embedding per sequence. A sequence with no neighbors gives its anchor.
+        """
+        if self._readout_attention is None:
+            raise ValueError("Readout attention layer is not initialized.")
+        num_sequences = packed.cu_seqlens.numel() - 1
+        sequence_id = flat_index // self._max_seq_len
+        is_neighbor = flat_index % self._max_seq_len != 0
+        anchor = x[packed.cu_seqlens[:-1].long()]
+        scores = self._readout_attention(
+            torch.cat([anchor[sequence_id], x], dim=-1)
+        ).squeeze(-1)
+        # A finite fill keeps a sequence with only its anchor free of NaN.
+        scores = scores.masked_fill(~is_neighbor, torch.finfo(scores.dtype).min)
+        weights = softmax(scores, index=sequence_id, num_nodes=num_sequences)
+        weights = weights * is_neighbor.to(weights.dtype)
+        return anchor.index_add(0, sequence_id, x * weights.unsqueeze(-1))
 
     def _get_sequence_positional_encoding(
         self,
