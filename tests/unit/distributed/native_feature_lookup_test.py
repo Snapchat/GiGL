@@ -7,6 +7,7 @@ combination of stores, dtypes and id mappings.
 """
 
 import os
+import re
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Optional, Union, cast
 from unittest import mock
@@ -30,7 +31,6 @@ from graphlearn_torch.typing import as_str, reverse_edge_type
 from graphlearn_torch.utils import id2idx
 from parameterized import param, parameterized
 
-import gigl.distributed.base_sampler as base_sampler_module
 import gigl.distributed.utils.fused_feature as fused_feature_module
 from gigl.distributed.constants import NATIVE_NEIGHBOR_LOOKUP_ENV
 from gigl.distributed.dist_dataset import DistDataset
@@ -367,7 +367,6 @@ def _sample_on_partition(
 ) -> None:
     """Samples every node type from this rank and records the collated messages and which path served the features."""
     os.environ[NATIVE_NEIGHBOR_LOOKUP_ENV] = config.flag_value
-    base_sampler_module._logged_native_feature_fallbacks.clear()
     torch.distributed.init_process_group(
         "gloo",
         init_method=f"tcp://127.0.0.1:{process_group_port}",
@@ -396,13 +395,6 @@ def _sample_on_partition(
             raise ValueError("registration failed")
         original_register(*args, **kwargs)
 
-    warnings: list[str] = []
-    original_warning = base_sampler_module.logger.warning
-
-    def spy_warning(message: str, *args: Any, **kwargs: Any) -> None:
-        warnings.append(message)
-        original_warning(message, *args, **kwargs)
-
     python_requests: list[int] = []
     native_requests: list[int] = []
     original_python_request = fused_feature_module.rpc_request_async
@@ -417,7 +409,6 @@ def _sample_on_partition(
         return original_native_request(worker_name, lookup_id, input_type, ids)
 
     patches = [
-        mock.patch.object(base_sampler_module.logger, "warning", spy_warning),
         mock.patch.object(
             fused_feature_module, "rpc_request_async", spy_python_request
         ),
@@ -456,11 +447,24 @@ def _sample_on_partition(
         )
         return k_hop_sampler, ppr_sampler
 
+    if config.rank_one_fault is not None:
+        # Every rank must raise from the first sampler, and none may hang.
+        try:
+            build_samplers()
+        except RuntimeError as error:
+            output[rank] = {
+                "error": str(error),
+                "worker_name": get_context().worker_name,
+            }
+        else:
+            output[rank] = {"error": None, "worker_name": get_context().worker_name}
+        for patch in patches:
+            patch.stop()
+        shutdown_rpc()
+        torch.distributed.destroy_process_group()
+        return
     k_hop_sampler, ppr_sampler = build_samplers()
     samplers = [k_hop_sampler, ppr_sampler]
-    # A second pair in the same process, for the once-per-process warning.
-    second_k_hop_sampler, second_ppr_sampler = build_samplers()
-    samplers.extend([second_k_hop_sampler, second_ppr_sampler])
     for sampler in samplers:
         sampler.start_loop()
     barrier()
@@ -509,26 +513,6 @@ def _sample_on_partition(
     result["native_feature_requests"] = native_feature_requests
     for kind, lookups in feature_lookups.items():
         result[f"{kind}_native_lookup"] = [lookup.native_lookup for lookup in lookups]
-    # Whether the process-global registry still holds each lookup's rows, for every type the lookup serves.
-    for kind, lookups in feature_lookups.items():
-        registered: list[bool] = []
-        for lookup in lookups:
-            served_types: list[Any] = [None]
-            if isinstance(lookup.local_feature, dict):
-                served_types = list(lookup.local_feature)
-            for input_type in served_types:
-                registered.append(_is_registered(lookup.rpc_callee_id, input_type))
-        result[f"{kind}_registered"] = registered
-    edge_fallback_warnings: list[str] = []
-    node_fallback_warnings: list[str] = []
-    for warning in warnings:
-        if "edge features" in warning:
-            edge_fallback_warnings.append(warning)
-        if "node features" in warning:
-            node_fallback_warnings.append(warning)
-    result["edge_fallback_warnings"] = edge_fallback_warnings
-    result["node_fallback_warnings"] = node_fallback_warnings
-    result["worker_name"] = get_context().worker_name
     output[rank] = result
     barrier()
     for sampler in samplers:
@@ -740,17 +724,15 @@ class NativeFeatureLookupParityTest(TestCase):
         for rank in range(_NUM_PARTITIONS):
             python_result = python_path[rank]
             native_result = native_path[rank]
-            self.assertEqual(python_result["node_native_lookup"], [False] * 4)
-            self.assertEqual(python_result["edge_native_lookup"], [False] * 4)
-            self.assertEqual(native_result["node_native_lookup"], [True] * 4)
-            self.assertEqual(native_result["edge_native_lookup"], [True] * 4)
+            self.assertEqual(python_result["node_native_lookup"], [False] * 2)
+            self.assertEqual(python_result["edge_native_lookup"], [False] * 2)
+            self.assertEqual(native_result["node_native_lookup"], [True] * 2)
+            self.assertEqual(native_result["edge_native_lookup"], [True] * 2)
             # Some ids were remote, and each path served them with its own requests only.
             self.assertGreater(python_result["python_feature_requests"], 0)
             self.assertEqual(python_result["native_feature_requests"], 0)
             self.assertEqual(native_result["python_feature_requests"], 0)
             self.assertGreater(native_result["native_feature_requests"], 0)
-            self.assertEqual(native_result["node_fallback_warnings"], [])
-            self.assertEqual(native_result["edge_fallback_warnings"], [])
             self._assert_same_messages(python_result, native_result, rank)
             for name, message in native_result["messages"].items():
                 if not name.startswith("khop/"):
@@ -778,69 +760,35 @@ class NativeFeatureLookupParityTest(TestCase):
                     has_metadata = True
             self.assertTrue(has_metadata, metadata_key)
 
-    def test_one_rank_that_cannot_serve_edge_features_makes_every_rank_fall_back(
-        self,
-    ) -> None:
-        python_path = _run(_Config("out", True, True, True, "off"))
-        native_path = _run(
-            _Config(
-                "out",
-                True,
-                True,
-                True,
-                "",
+    @parameterized.expand(
+        [
+            param(
+                "noncontiguous_edge_store",
                 rank_one_fault="noncontiguous_edge_store",
-            )
-        )
-        for rank in range(_NUM_PARTITIONS):
-            result = native_path[rank]
-            # Node features stay native everywhere, edge features use the Python callee everywhere.
-            self.assertEqual(result["node_native_lookup"], [True] * 4)
-            self.assertEqual(result["edge_native_lookup"], [False] * 4)
-            self.assertEqual(result["node_fallback_warnings"], [])
-            self.assertTrue(all(result["node_registered"]))
-            self.assertFalse(any(result["edge_registered"]))
-            self.assertGreater(result["native_feature_requests"], 0)
-            self.assertGreater(result["python_feature_requests"], 0)
-            # One warning per process, though the process built two sampler pairs.
-            self.assertEqual(len(result["edge_fallback_warnings"]), 1)
-            warning = result["edge_fallback_warnings"][0]
-            self.assertIn(native_path[1]["worker_name"], warning)
-            self.assertIn("not contiguous", warning)
-            self.assertNotIn(native_path[0]["worker_name"], warning)
-            NativeFeatureLookupParityTest._assert_same_messages(
-                self, python_path[rank], result, rank
-            )
-
-    def test_one_rank_whose_node_registration_raises_makes_every_rank_fall_back(
-        self,
-    ) -> None:
-        python_path = _run(_Config("out", True, True, True, "off"))
-        native_path = _run(
-            _Config(
-                "out",
-                True,
-                True,
-                True,
-                "",
+                expected_reason="edge features: .*the feature tensor is not contiguous",
+            ),
+            param(
+                "raising_node_registration",
                 rank_one_fault="raising_node_registration",
-            )
+                expected_reason="node features: registration raised ValueError",
+            ),
+        ]
+    )
+    def test_one_rank_that_cannot_register_makes_every_rank_raise(
+        self, _name: str, rank_one_fault: str, expected_reason: str
+    ) -> None:
+        results = _run(
+            _Config("out", True, True, True, "", rank_one_fault=rank_one_fault)
         )
+        failed_worker = results[1]["worker_name"]
         for rank in range(_NUM_PARTITIONS):
-            result = native_path[rank]
-            self.assertEqual(result["node_native_lookup"], [False] * 4)
-            self.assertEqual(result["edge_native_lookup"], [True] * 4)
-            # Nothing of the failed lookup stays registered on any rank, including the one whose registration raised.
-            self.assertFalse(any(result["node_registered"]))
-            self.assertTrue(all(result["edge_registered"]))
-            self.assertEqual(result["edge_fallback_warnings"], [])
-            self.assertEqual(len(result["node_fallback_warnings"]), 1)
-            self.assertIn(
-                native_path[1]["worker_name"], result["node_fallback_warnings"][0]
-            )
-            self.assertGreater(result["python_feature_requests"], 0)
-            self.assertGreater(result["native_feature_requests"], 0)
-            self._assert_same_messages(python_path[rank], result, rank)
+            error = results[rank]["error"]
+            self.assertIsNotNone(error, f"rank {rank}")
+            # The error names the failed rank, its reason and how to run without the native lookups.
+            self.assertRegex(error, f"{re.escape(failed_worker)}: {expected_reason}")
+            self.assertIn(f"{NATIVE_NEIGHBOR_LOOKUP_ENV}=off", error)
+            for other_rank in (0, 2):
+                self.assertNotIn(f"{results[other_rank]['worker_name']}:", error)
 
 
 _STORE_ROWS = 40
@@ -869,19 +817,16 @@ def _build_store(
 ) -> tuple[FusedFeatureStore, torch.Tensor]:
     """A fused store over ``_STORE_ROWS`` ids, and the global ids it serves.
 
-    ``tensor`` maps shuffled ids, ``offset`` maps ids from 7 with ``OffsetId2Index`` and ``none`` has no mapping.
+    ``tensor`` maps shuffled ids and ``offset`` maps ids from 7 with ``OffsetId2Index``.
     """
-    ids = torch.arange(_STORE_ROWS)
-    id2index: Any = None
+    ids = torch.arange(_STORE_ROWS) + 7
+    id2index: Any = OffsetId2Index(7)
     if mapping_kind == "tensor":
         ids = (
             torch.randperm(_STORE_ROWS, generator=torch.Generator().manual_seed(3))
             + 100
         )
         id2index = id2idx(ids)
-    elif mapping_kind == "offset":
-        ids = ids + 7
-        id2index = OffsetId2Index(7)
     raw_store: Optional[Feature] = None
     if raw_dtype is not None:
         raw_store = Feature(
@@ -968,7 +913,7 @@ class NativeLookupKernelTest(TestCase):
                     for label_columns in (0, 1, 3):
                         if raw_dtype is None and not packed and label_columns == 0:
                             continue
-                        for mapping_kind in ("tensor", "offset", "none"):
+                        for mapping_kind in ("tensor", "offset"):
                             with self.subTest(
                                 raw_dtype=raw_dtype,
                                 raw_columns=raw_columns,
@@ -1058,7 +1003,6 @@ class UnsupportedStoreReasonTest(TestCase):
 
     def test_supported_stores_have_no_reason(self) -> None:
         raw = torch.randn(10, 3)
-        self.assertIsNone(unsupported_store_reason(self._store(raw), torch.float32))
         self.assertIsNone(
             unsupported_store_reason(self._store(raw, OffsetId2Index(5)), torch.float32)
         )
@@ -1073,6 +1017,12 @@ class UnsupportedStoreReasonTest(TestCase):
                 self._store(raw, OffsetId2Index(torch.tensor(5))), torch.float32
             )
         )
+
+    def test_a_store_without_an_id_to_index_mapping_is_unsupported(self) -> None:
+        reason = unsupported_store_reason(
+            self._store(torch.randn(10, 3)), torch.float32
+        )
+        self.assertIn("no id-to-index mapping", reason or "")
 
     def test_a_non_contiguous_tensor_is_unsupported(self) -> None:
         raw = torch.randn(10, 3).t().contiguous().t()

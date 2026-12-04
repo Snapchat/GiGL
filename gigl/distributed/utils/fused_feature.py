@@ -366,15 +366,10 @@ class FusedDistFeature(DistFeature):
                     self.rpc_callee_id, input_type, offsets, served_row_bytes
                 )
         except Exception as e:
-            # The reason reaches the sampler's fallback warning, which every process logs once.
+            # The reason reaches the sampler's all-ranks check, which raises it on every rank.
             unregister_lookup(self.rpc_callee_id)
             return f"registration raised {type(e).__name__}: {e}"
         return None
-
-    def unregister_native_lookup(self) -> None:
-        """Removes this lookup's native registration; remote requests go to GLT's Python callee."""
-        self.native_lookup = False
-        unregister_lookup(self.rpc_callee_id)
 
     def _group_remote_ids_by_partition(
         self,

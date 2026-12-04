@@ -252,9 +252,6 @@ class _GlobalIdNeighborSampler(NeighborSampler):
 _NATIVE_NEIGHBOR_LOOKUP_GATHER_TAG: Final[str] = "gigl_native_neighbor_lookup"
 _NATIVE_FEATURE_LOOKUP_GATHER_TAG: Final[str] = "gigl_native_feature_lookup"
 
-# Fallback warnings this process already logged, so that each one is logged once, not once per sampler.
-_logged_native_feature_fallbacks: set[str] = set()
-
 
 class BaseDistNeighborSampler(GLTDistNeighborSampler):
     """Base class for GiGL distributed samplers.
@@ -327,8 +324,8 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                     self.rpc_router,
                     self.device,
                 )
-        # GiGL: the native neighbor lookup's switch also serves remote feature requests natively, where every rank
-        # can. How registration and remote reads fit together: gigl/distributed/utils/native_feature_lookup.py.
+        # GiGL: the native neighbor lookup's switch also serves remote feature requests natively. How registration and
+        # remote reads fit together: gigl/distributed/utils/native_feature_lookup.py.
         if self._native_neighbor_lookup:
             self._enable_native_feature_lookup_on_all_ranks()
 
@@ -974,13 +971,12 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             )
 
     def _enable_native_feature_lookup_on_all_ranks(self) -> None:
-        """Registers this partition's feature stores for native feature requests, for each lookup every rank can serve.
+        """Registers this partition's feature stores for native requests, and raises on every rank if any rank cannot.
 
         Each rank registers its fused node and edge feature lookups, then sends why it could not register each one
-        (``None`` if it could) with one ``all_gather`` over the sampling RPC group. A lookup sends native requests only
-        if every rank registered it. Otherwise every rank removes its registration of that lookup, keeps GLT's Python
-        callee for it and logs one warning per process that names each failed rank and its reason. The node and edge
-        lookups are decided separately.
+        (``None`` if it could) with one ``all_gather`` over the sampling RPC group. If any rank sent a reason, every
+        rank raises one ``RuntimeError`` that names each failed rank and its reason. There is no fallback to GLT's
+        Python callee; to run without the native lookups, set ``GIGL_NATIVE_NEIGHBOR_LOOKUP=off``.
 
         A rank never raises before the ``all_gather``, because GLT's ``all_gather`` waits with no timeout and the other
         ranks would hang.
@@ -991,22 +987,21 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         that every process in the sampling RPC group must call in the same order, and it is never on the per-batch path.
 
         Example:
-            With 3 ranks, if rank 1's edge feature tensor is not contiguous, every rank serves node features natively
-            and edge features with GLT's Python callee, and logs a warning that names rank 1 and the reason.
+            With 3 ranks, if rank 1's edge feature tensor is not contiguous, all 3 ranks raise a ``RuntimeError`` that
+            names rank 1 and "the feature tensor is not contiguous".
 
         Raises:
-            RuntimeError: If another rank's collective is not this all-ranks check, as when ranks build samplers in
-                different orders.
+            RuntimeError: If any rank cannot register a feature lookup that some rank has, or if another rank's
+                collective is not this all-ranks check, as when ranks build samplers in different orders.
         """
         features: dict[str, Optional[FusedDistFeature]] = {
             "node": self.dist_node_feature,
             "edge": self.dist_edge_feature,
         }
+        # A kind of lookup this rank does not have is left out.
         failure_reasons: dict[str, Optional[str]] = {}
         for kind, feature in features.items():
-            if feature is None:
-                failure_reasons[kind] = f"the rank has no {kind} feature lookup"
-            else:
+            if feature is not None:
                 failure_reasons[kind] = feature.register_native_lookup()
         # Tagged, so a rank whose collectives are out of order with this one's fails loudly here. A process with the
         # switch set differently already fails at the native neighbor lookup's check.
@@ -1021,25 +1016,27 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                     f"feature lookup all-ranks check. Check that {NATIVE_NEIGHBOR_LOOKUP_ENV} is set identically on "
                     "every process and that every rank builds the same samplers in the same order."
                 )
-        for kind, feature in features.items():
-            if feature is None:
+        failures: list[str] = []
+        for kind in features:
+            # A kind of lookup that no rank has is not checked.
+            if not any(kind in value[1] for value in gathered.values()):
                 continue
-            failures: list[str] = []
             for worker_name, value in gathered.items():
-                if value[1][kind] is not None:
-                    failures.append(f"{worker_name}: {value[1][kind]}")
-            if not failures:
-                feature.native_lookup = True
-                continue
-            feature.unregister_native_lookup()
-            message = (
-                f"{NATIVE_NEIGHBOR_LOOKUP_ENV} is on, but {kind} features are fetched with GLT's Python callee, "
-                f"because not every rank can serve native feature requests; failed ranks and reasons: "
-                f"{'; '.join(failures)}."
+                if kind not in value[1]:
+                    failures.append(
+                        f"{worker_name}: the rank has no {kind} feature lookup"
+                    )
+                elif value[1][kind] is not None:
+                    failures.append(f"{worker_name}: {kind} features: {value[1][kind]}")
+        if failures:
+            raise RuntimeError(
+                f"The native feature lookup cannot be used for sampler {self.rpc_sample_callee_id}; "
+                f"failed ranks and reasons: {'; '.join(failures)}. "
+                f"Set {NATIVE_NEIGHBOR_LOOKUP_ENV}=off to run without it."
             )
-            if message not in _logged_native_feature_fallbacks:
-                _logged_native_feature_fallbacks.add(message)
-                logger.warning(message)
+        for feature in features.values():
+            if feature is not None:
+                feature.native_lookup = True
 
     async def _sample_one_hop(
         self,

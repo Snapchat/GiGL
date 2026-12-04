@@ -33,7 +33,7 @@ type key::
                        -> registerFeatureRows (C++)
                                                   feature_lookup.{h,cpp}: process-global registry keyed by
                                                   (callee id, type key)
-             -> all_gather                        a lookup is native only if every rank registered it
+             -> all_gather                        every rank raises unless every rank registered
 
     Remote read (ids a peer owns)
       FusedDistFeature._remote_selecting_get -> lookup_remote -> torch RPC ----> peer's RPC thread
@@ -47,8 +47,8 @@ The files are ``gigl/distributed/base_sampler.py`` (the all-ranks agreement), ``
 ``gigl-core/core/sampling/python_feature_lookup.cpp`` (the torch operator and the pybind functions) and
 ``gigl-core/core/sampling/feature_lookup.{h,cpp}`` (the registry and the gather).
 
-Registration keeps references to the dataset's tensors; nothing is copied. Entries are removed only if registration
-fails on any rank, so they live as long as the process.
+Registration keeps references to the dataset's tensors; nothing is copied. Entries live as long as the process, except
+that a registration that raises removes what it registered.
 
 Served rows are byte-identical to ``FusedFeatureStore.cpu_get`` for every request a sampler sends: ids its partition
 book routes to the server. For an id the server's store does not hold, the native gather raises where Python indexing
@@ -178,7 +178,7 @@ def unsupported_store_reason(
         return f"the feature tensor is {values.dtype}, not {layout_dtype}"
     id_to_index = store.id2index
     if id_to_index is None:
-        return None
+        return "the store has no id-to-index mapping"
     if isinstance(id_to_index, OffsetId2Index):
         if _id_offset(id_to_index) is None:
             return f"the range id-to-index offset is {id_to_index.offset!r}, not an integer"
