@@ -1557,7 +1557,7 @@ class PackedRelationMessageTest(TestCase):
         ]
     )
     def test_many_edges_into_one_target_aggregate_in_float32(
-        self, _: str, mode: str
+        self, _: str, mode: Literal["edge_type_linear", "edge_type_attention"]
     ) -> None:
         num_edges = 500
         model_dim = 8
@@ -1832,7 +1832,7 @@ class PackedRelationMessageTest(TestCase):
             data,
             _relation_encoder_kwargs("none", relation_attention_mode=attention),
         ).train()
-        _, gradients = _gradients(lambda: _run_packed(encoder, data), encoder)
+        _loss, gradients = _gradients(lambda: _run_packed(encoder, data), encoder)
         relation_parameter_names = [
             name for name, _ in encoder.named_parameters() if "._relation_" in name
         ]
