@@ -3159,7 +3159,7 @@ class ReferencePprSequenceTest(TestCase):
         )
         anchor_node_ids = torch.tensor([2, 1, 0])
         with torch.no_grad():
-            _, layouts = _run_packed_capturing_layouts(
+            _output, layouts = _run_packed_capturing_layouts(
                 encoder, data, anchor_node_ids=anchor_node_ids
             )
         layout = layouts[0]
