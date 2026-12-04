@@ -64,8 +64,11 @@ from graphlearn_torch.partition.partition_book import OffsetId2Index
 from graphlearn_torch.typing import EdgeType, NodeType
 from torch.distributed import rpc
 
-# The registry key of homogeneous data. Every heterogeneous key is non-empty (see ``_type_key``), so none equals it.
-_HOMOGENEOUS_TYPE_KEY: Final[str] = ""
+from gigl.types.graph import entity_type_key
+
+# The registry key of homogeneous data, of node and edge feature lookups alike. Every heterogeneous key contains ``:``
+# (see ``entity_type_key``), so none equals it.
+_HOMOGENEOUS_TYPE_KEY: Final[str] = "homogeneous"
 
 # Registered by importing ``gigl_core.feature_lookup``. The cast gives the operator its schema's types; TorchScript
 # resolves this global to the operator itself.
@@ -78,20 +81,15 @@ _compiled_lookup_function: Optional[torch.jit.ScriptFunction] = None
 
 
 def _type_key(input_type: Optional[Union[NodeType, EdgeType]]) -> str:
-    """The registry key of an entity type: ``""`` for homogeneous data, else each name prefixed by its length.
+    """The registry key of an entity type: ``"homogeneous"`` for homogeneous data, else ``entity_type_key``'s key.
 
-    A length prefix makes the key unambiguous whatever characters the names contain: two different types never share
-    a key. Node and edge types are registered by separate lookups, under separate callee ids.
+    Node and edge types are registered by separate lookups, under separate callee ids.
 
     Example:
         >>> _type_key(None)
-        ''
+        'homogeneous'
         >>> _type_key("user")
         '4:user'
-        >>> _type_key(("user", "to", "story"))
-        '4:user2:to5:story'
-        >>> _type_key(("a-b", "c", "d")) == _type_key(("a", "b-c", "d"))
-        False
 
     Args:
         input_type (Optional[Union[NodeType, EdgeType]]): The node or edge type, or ``None`` for homogeneous data.
@@ -101,12 +99,7 @@ def _type_key(input_type: Optional[Union[NodeType, EdgeType]]) -> str:
     """
     if input_type is None:
         return _HOMOGENEOUS_TYPE_KEY
-    names: list[str] = []
-    if isinstance(input_type, str):
-        names.append(input_type)
-    else:
-        names.extend(input_type)
-    return "".join(f"{len(name)}:{name}" for name in names)
+    return entity_type_key(input_type)
 
 
 def _serve_remote_lookup(

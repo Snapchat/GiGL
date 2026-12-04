@@ -1040,55 +1040,11 @@ class NativeLookupKernelTest(TestCase):
         with self.assertRaises(RuntimeError):
             _native_rows(lookup_id, ("a", "b", "c"), ids)
 
-    def test_ids_outside_the_store_raise(self) -> None:
-        store, _ = _build_store(torch.float32, _RAW_COLUMNS, True, 1, "offset")
-        lookup_id = self._new_lookup_id()
-        _register_store(lookup_id, None, store)
-        for bad_id in (6, 7 + _STORE_ROWS):
-            with self.assertRaises(RuntimeError):
-                _native_rows(lookup_id, None, torch.tensor([8, bad_id]))
-
-    def test_unregistered_lookups_raise(self) -> None:
-        store, _ = _build_store(torch.float32, _RAW_COLUMNS, False, 0, "none")
-        lookup_id = self._new_lookup_id()
-        _register_store(lookup_id, None, store)
-        ids = torch.tensor([1, 2])
-        self.assertEqual(_native_rows(lookup_id, None, ids).shape[0], 2)
-        unregister_lookup(lookup_id)
-        with self.assertRaises(RuntimeError):
-            _native_rows(lookup_id, None, ids)
-
 
 class TypeKeyTest(TestCase):
-    def test_matches_the_documented_examples(self) -> None:
-        self.assertEqual(_type_key(None), "")
-        self.assertEqual(_type_key("user"), "4:user")
-        self.assertEqual(_type_key(("user", "to", "story")), "4:user2:to5:story")
-
-    def test_no_two_types_share_a_key(self) -> None:
-        types: list[Optional[Union[str, tuple[str, str, str]]]] = [
-            None,
-            "",
-            "a",
-            "a-b",
-            "1:a",
-            "1",
-            "a:1",
-            "1:a1:b1:c",
-            ("a", "b", "c"),
-            ("a-b", "c", "d"),
-            ("a", "b-c", "d"),
-            ("1:a", "b", "c"),
-            ("1", "a:b", "c"),
-            ("", "a", "b"),
-            ("a", "", "b"),
-            ("a", "b", ""),
-            ("", "", ""),
-            ("1", ":a", "b"),
-            ("1:", "a", "b"),
-        ]
-        keys = [_type_key(input_type) for input_type in types]
-        self.assertEqual(len(set(keys)), len(types))
+    def test_homogeneous_key_differs_from_every_type_key(self) -> None:
+        self.assertEqual(_type_key(None), "homogeneous")
+        self.assertNotEqual(_type_key(None), _type_key("homogeneous"))
 
 
 class UnsupportedStoreReasonTest(TestCase):

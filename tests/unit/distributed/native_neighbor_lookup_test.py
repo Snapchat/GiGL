@@ -709,7 +709,7 @@ class FlagTest(TestCase):
 
     def test_edge_type_keys(self) -> None:
         self.assertEqual(_edge_type_key(None), "homogeneous_edge")
-        self.assertEqual(_edge_type_key(_FOLLOWS), "user-follows-user")
+        self.assertEqual(_edge_type_key(_FOLLOWS), "4:user7:follows4:user")
 
 
 if __name__ == "__main__":
