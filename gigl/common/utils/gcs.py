@@ -540,17 +540,16 @@ class GcsUtils:
         An empty blob name (the bucket root) matches every blob in the bucket.
         """
         bucket_name, blob_name = self.get_bucket_and_blob_path_from_gcs_path(gcs_path)
-        directory_prefix = blob_name
-        if blob_name and not blob_name.endswith("/"):
-            directory_prefix = f"{blob_name}/"
-        candidate_blobs = self.__storage_client.bucket(bucket_name).list_blobs(
-            prefix=blob_name
-        )
-        return [
-            blob
-            for blob in candidate_blobs
-            if blob.name == blob_name or blob.name.startswith(directory_prefix)
-        ]
+        bucket = self.__storage_client.bucket(bucket_name)
+        if not blob_name or blob_name.endswith("/"):
+            return list(bucket.list_blobs(prefix=blob_name))
+        # List only `blob_name/` so sibling prefixes such as `job_other/` are never fetched,
+        # then look up the exact blob by name.
+        matching_blobs = list(bucket.list_blobs(prefix=f"{blob_name}/"))
+        exact_blob = bucket.get_blob(blob_name)
+        if exact_blob is not None:
+            matching_blobs.append(exact_blob)
+        return matching_blobs
 
     def _delete_files_in_bucket_dir(self, gcs_path: GcsUri) -> None:
         matching_blobs = self._list_blobs_at_path(gcs_path)
