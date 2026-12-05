@@ -13,8 +13,8 @@ from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
 from gigl.transforms.graph_transformer import (
     _build_sequence_layout_from_ppr_edges,
     _get_k_hop_neighbors_sparse,
-    _lookup_csr_values,
     heterodata_to_graph_transformer_input,
+    lookup_csr_values,
     lookup_csr_values_without_host_sync,
     tensors_to_graph_transformer_input,
 )
@@ -300,7 +300,7 @@ class TestLookupCsrValuesWithoutHostSync(TestCase):
         rows = torch.randint(0, 30, (500,), generator=generator)
         cols = torch.randint(0, 40, (500,), generator=generator)
         actual = lookup_csr_values_without_host_sync(matrix, rows, cols)
-        torch.testing.assert_close(actual, _lookup_csr_values(matrix, rows, cols))
+        torch.testing.assert_close(actual, lookup_csr_values(matrix, rows, cols))
         torch.testing.assert_close(actual, dense[rows, cols])
 
     def test_unsorted_columns_within_a_row(self) -> None:
