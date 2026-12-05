@@ -218,6 +218,7 @@ def register_partition_csr(
                 indptr=topo.indptr,
                 indices=topo.indices,
                 edge_ids=topo.edge_ids,
+                edge_weights=None,
                 compressed_id_offset=get_compressed_id_offset(topo),
                 with_edge=with_edge,
             )
