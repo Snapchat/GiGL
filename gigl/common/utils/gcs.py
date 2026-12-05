@@ -347,11 +347,12 @@ class GcsUtils:
 
     @retry(backoff=4)
     def delete_files_in_bucket_dir(self, gcs_path: GcsUri) -> None:
-        """Deletes all files in the specified GCS path.
-        If this method is unable to verify deletion of the dir, it will raise an AssertionError.
+        """Deletes the blob named exactly `gcs_path` and every blob under `gcs_path/`.
+        Blobs that only share a name prefix are kept, e.g. deleting `gs://bucket-name/job` leaves `gs://bucket-name/job_2/` untouched.
+        If this method is unable to verify deletion, it will raise an AssertionError.
 
         Args:
-            gcs_path (GcsUri): The GCS path to delete files from. This should be a directory path, e.g. gs://bucket-name/dir/
+            gcs_path (GcsUri): The directory or single file to delete, e.g. gs://bucket-name/dir/ or gs://bucket-name/dir/file.txt
         """
         self._delete_files_in_bucket_dir(gcs_path=gcs_path)
 
@@ -532,17 +533,31 @@ class GcsUtils:
         remove_file_if_exist(local_file_path)
         logger.info(f"Moved {local_file_path} to {gcs_file_path}")
 
-    def _delete_files_in_bucket_dir(self, gcs_path: GcsUri) -> None:
+    def _list_blobs_at_path(self, gcs_path: GcsUri) -> list[storage.Blob]:
+        """Lists the blob named exactly `gcs_path` plus every blob under `gcs_path/`.
+
+        Blobs that merely share a name prefix (e.g. `job_other/` for `job`) are excluded.
+        An empty blob name (the bucket root) matches every blob in the bucket.
+        """
         bucket_name, blob_name = self.get_bucket_and_blob_path_from_gcs_path(gcs_path)
-        matching_blobs = list(
-            self.__storage_client.bucket(bucket_name).list_blobs(prefix=blob_name)
+        directory_prefix = blob_name
+        if blob_name and not blob_name.endswith("/"):
+            directory_prefix = f"{blob_name}/"
+        candidate_blobs = self.__storage_client.bucket(bucket_name).list_blobs(
+            prefix=blob_name
         )
-        logger.info(f"bucket {bucket_name}, prefix {blob_name}")
+        return [
+            blob
+            for blob in candidate_blobs
+            if blob.name == blob_name or blob.name.startswith(directory_prefix)
+        ]
+
+    def _delete_files_in_bucket_dir(self, gcs_path: GcsUri) -> None:
+        matching_blobs = self._list_blobs_at_path(gcs_path)
+        logger.info(f"Deleting {len(matching_blobs)} blobs at {gcs_path}")
         self.delete_files(gcs_files=matching_blobs)
         logger.info(f"Files deleted in '{gcs_path}'")
-        post_deletion_matching_blobs = list(
-            self.__storage_client.bucket(bucket_name).list_blobs(prefix=blob_name)
-        )
+        post_deletion_matching_blobs = self._list_blobs_at_path(gcs_path)
         assert len(post_deletion_matching_blobs) == 0, (
             f"The GCS dir {gcs_path} could not be deleted completely. Remaining files: {post_deletion_matching_blobs}"
         )
