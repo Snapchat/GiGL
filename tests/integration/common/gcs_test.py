@@ -101,6 +101,22 @@ class GcsUtilsTest(TestCase):
         gcs_utils.delete_files_in_bucket_dir(gcs_path=nested_dir)
         self.assertFalse(gcs_utils.does_gcs_file_exist(gcs_path=nested_gcs_path))
 
+    def test_delete_files_in_bucket_dir_leaves_sibling_prefixes(self):
+        gcs_utils = GcsUtils()
+        job_dir = GcsUri.join(self._scratch_gcs_path, "job")
+        job_file = GcsUri.join(job_dir, "config.yaml")
+        sibling_file = GcsUri.join(self._scratch_gcs_path, "job_other", "config.yaml")
+        gcs_utils.upload_from_string(job_file, "job")
+        gcs_utils.upload_from_string(sibling_file, "job_other")
+
+        gcs_utils.delete_files_in_bucket_dir(gcs_path=job_dir)
+
+        self.assertFalse(gcs_utils.does_gcs_file_exist(gcs_path=job_file))
+        self.assertTrue(gcs_utils.does_gcs_file_exist(gcs_path=sibling_file))
+
+        gcs_utils.delete_files_in_bucket_dir(gcs_path=sibling_file)
+        self.assertFalse(gcs_utils.does_gcs_file_exist(gcs_path=sibling_file))
+
     def test_copy_from_gcs_to_gcs(self):
         gcs_utils = GcsUtils()
         source_gcs_path = GcsUri.join(
