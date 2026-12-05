@@ -13,8 +13,6 @@ from gigl.common.data.load_torch_tensors import (
     SerializedTFRecordInfo,
 )
 from gigl.distributed import (
-    DistPartitioner,
-    DistRangePartitioner,
     DistributedContext,
     build_dataset,
 )
@@ -99,42 +97,14 @@ class DistributedDatasetTestCase(TestCase):
     @parameterized.expand(
         [
             param(
-                "Test building homogeneous Dataset for tensor-based partitioning",
-                partitioner_class=DistPartitioner,
+                "Test building homogeneous Dataset",
                 mocked_dataset_info=TOY_GRAPH_NODE_ANCHOR_MOCKED_DATASET_INFO,
                 expected_node_id_type=torch.Tensor,
                 expected_node_feature_info=FeatureInfo(dim=2, dtype=torch.float32),
                 expected_edge_feature_info=FeatureInfo(dim=2, dtype=torch.float32),
             ),
             param(
-                "Test building homogeneous Dataset for range-based partitioning",
-                partitioner_class=DistRangePartitioner,
-                mocked_dataset_info=TOY_GRAPH_NODE_ANCHOR_MOCKED_DATASET_INFO,
-                expected_node_id_type=torch.Tensor,
-                expected_node_feature_info=FeatureInfo(dim=2, dtype=torch.float32),
-                expected_edge_feature_info=FeatureInfo(dim=2, dtype=torch.float32),
-            ),
-            param(
-                "Test building heterogeneous dataset for tensor-based partitioning",
-                partitioner_class=DistPartitioner,
-                mocked_dataset_info=HETEROGENEOUS_TOY_GRAPH_NODE_ANCHOR_MOCKED_DATASET_INFO,
-                expected_node_id_type=dict,
-                expected_node_feature_info={
-                    NodeType("user"): FeatureInfo(dim=2, dtype=torch.float32),
-                    NodeType("story"): FeatureInfo(dim=2, dtype=torch.float32),
-                },
-                expected_edge_feature_info={
-                    EdgeType(
-                        NodeType("user"), Relation("to"), NodeType("story")
-                    ): FeatureInfo(dim=2, dtype=torch.float32),
-                    EdgeType(
-                        NodeType("story"), Relation("to"), NodeType("user")
-                    ): FeatureInfo(dim=2, dtype=torch.float32),
-                },
-            ),
-            param(
-                "Test building heterogeneous dataset for range-based partitioning",
-                partitioner_class=DistRangePartitioner,
+                "Test building heterogeneous dataset",
                 mocked_dataset_info=HETEROGENEOUS_TOY_GRAPH_NODE_ANCHOR_MOCKED_DATASET_INFO,
                 expected_node_id_type=dict,
                 expected_node_feature_info={
@@ -155,7 +125,6 @@ class DistributedDatasetTestCase(TestCase):
     def test_build_dataset(
         self,
         _,
-        partitioner_class: Type[DistPartitioner],
         mocked_dataset_info: MockedDatasetInfo,
         expected_node_id_type: Type,
         expected_node_feature_info: Union[FeatureInfo, dict[NodeType, FeatureInfo]],
@@ -167,7 +136,6 @@ class DistributedDatasetTestCase(TestCase):
             world_size=self._world_size,
             mocked_dataset_info=mocked_dataset_info,
             should_load_tensors_in_parallel=True,
-            partitioner_class=partitioner_class,
             _port=port,
         )
 
@@ -537,8 +505,8 @@ class DistributedDatasetTestCase(TestCase):
 
     def test_building_homogeneous_dataset_preserves_node_features_and_labels(self):
         partition_output = PartitionOutput(
-            node_partition_book=torch.zeros(10),
-            edge_partition_book=torch.zeros(20),
+            node_partition_book=torch.zeros(10, dtype=torch.int64),
+            edge_partition_book=torch.zeros(20, dtype=torch.int64),
             partitioned_edge_index=GraphPartitionData(
                 edge_index=torch.ones(20, 2), edge_ids=None
             ),
@@ -579,8 +547,8 @@ class DistributedDatasetTestCase(TestCase):
             clip_max=3.0,
         )
         partition_output = PartitionOutput(
-            node_partition_book=torch.zeros(2),
-            edge_partition_book=torch.zeros(1),
+            node_partition_book=torch.zeros(2, dtype=torch.int64),
+            edge_partition_book=torch.zeros(1, dtype=torch.int64),
             partitioned_edge_index=GraphPartitionData(
                 edge_index=torch.tensor([[0], [1]]), edge_ids=None
             ),
@@ -589,7 +557,7 @@ class DistributedDatasetTestCase(TestCase):
             partitioned_positive_labels=None,
             partitioned_negative_labels=None,
             partitioned_node_labels=None,
-            partitioned_node_quantized_features=FeaturePartitionData(
+            partitioned_node_packed_features=FeaturePartitionData(
                 feats=packed_features, ids=torch.tensor([3, 7])
             ),
         )
@@ -602,12 +570,12 @@ class DistributedDatasetTestCase(TestCase):
         )
         dataset.build(partition_output=partition_output)
 
-        assert isinstance(dataset.node_quantized_features, Feature)
+        assert isinstance(dataset.node_packed_features, Feature)
         self.assert_tensor_equality(
-            dataset.node_quantized_features.feature_tensor, packed_features
+            dataset.node_packed_features.feature_tensor, packed_features
         )
         self.assert_tensor_equality(
-            dataset.node_quantized_features[torch.tensor([7, 3])],
+            dataset.node_packed_features[torch.tensor([7, 3])],
             packed_features.flip(0),
         )
         self.assertEqual(dataset.node_quantization_metadata, quantization_metadata)
@@ -615,11 +583,11 @@ class DistributedDatasetTestCase(TestCase):
     def test_building_heterogeneous_dataset_preserves_node_features_and_labels(self):
         partition_output = PartitionOutput(
             node_partition_book={
-                _USER: torch.zeros(10),
-                _STORY: torch.zeros(5),
+                _USER: torch.zeros(10, dtype=torch.int64),
+                _STORY: torch.zeros(5, dtype=torch.int64),
             },
             edge_partition_book={
-                _USER_TO_STORY: torch.zeros(5),
+                _USER_TO_STORY: torch.zeros(5, dtype=torch.int64),
             },
             partitioned_edge_index={
                 _USER_TO_STORY: GraphPartitionData(
@@ -697,7 +665,6 @@ class DistributedDatasetTestCase(TestCase):
             world_size=self._world_size,
             mocked_dataset_info=CORA_NODE_CLASSIFICATION_MOCKED_DATASET_INFO,
             should_load_tensors_in_parallel=True,
-            partitioner_class=DistRangePartitioner,
             splitter=splitter,
             _port=port,
         )
