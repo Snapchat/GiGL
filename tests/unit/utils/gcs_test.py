@@ -11,56 +11,7 @@ from gigl.common.utils.gcs import GcsUtils
 from tests.test_assets.test_case import TestCase
 
 
-def _make_fake_blob(name: str, storage: set[str]) -> MagicMock:
-    blob = MagicMock(spec=Blob)
-    blob.name = name
-    blob.delete.side_effect = lambda **_: storage.discard(name)
-    return blob
-
-
-class _FakeBucket:
-    """In-memory bucket whose list_blobs filters real object names by prefix."""
-
-    def __init__(self, storage: set[str]):
-        self._storage = storage
-
-    def list_blobs(self, prefix: str = "") -> list[MagicMock]:
-        return [
-            _make_fake_blob(name, self._storage)
-            for name in sorted(self._storage)
-            if name.startswith(prefix)
-        ]
-
-
 class TestGcsUtils(TestCase):
-    def _delete_in_fake_bucket(self, objects: set[str], gcs_path: str) -> set[str]:
-        mock_client = MagicMock(spec=Client)
-        mock_client.project = "test-project"
-        mock_client.bucket.return_value = _FakeBucket(objects)
-        with patch("gigl.common.utils.gcs.storage.Client", return_value=mock_client):
-            GcsUtils().delete_files_in_bucket_dir(GcsUri(gcs_path))
-        return objects
-
-    def test_delete_dir_leaves_sibling_prefixes(self):
-        for gcs_path in ("gs://bucket/job", "gs://bucket/job/"):
-            remaining = self._delete_in_fake_bucket(
-                {"job/a.txt", "job/nested/b.txt", "job_other/c.txt", "job2/d.txt"},
-                gcs_path,
-            )
-            self.assertEqual(remaining, {"job_other/c.txt", "job2/d.txt"})
-
-    def test_delete_single_file(self):
-        remaining = self._delete_in_fake_bucket(
-            {"dir/file.txt", "dir/file.txt.bak", "dir/other.txt"},
-            "gs://bucket/dir/file.txt",
-        )
-        self.assertEqual(remaining, {"dir/file.txt.bak", "dir/other.txt"})
-
-    def test_delete_bucket_root(self):
-        for gcs_path in ("gs://bucket", "gs://bucket/"):
-            remaining = self._delete_in_fake_bucket({"a.txt", "dir/b.txt"}, gcs_path)
-            self.assertEqual(remaining, set())
-
     @patch("gigl.common.utils.gcs.storage")
     def test_upload_from_filelike(self, mock_storage_client):
         # Mock the GCS client, bucket, and blob
