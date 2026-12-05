@@ -34,6 +34,46 @@ SAMPLING_RPC_INIT_TIMEOUT_ENV: Final[str] = "GIGL_SAMPLING_RPC_INIT_TIMEOUT_SECO
 # GLT's own default
 DEFAULT_SAMPLING_RPC_INIT_TIMEOUT_SECONDS: Final[int] = 600
 
+# Comma-separated TensorPipe channels for the RPC agent of sampling workers, the dataset-building
+# process and colocated loader workers, highest priority first. Unset means "basic", which differs
+# from GLT's default of "mpt_uv,basic"; set "mpt_uv,basic" to use GLT's channels. Use the same value
+# on every node of a job.
+#
+# A channel moves tensor payloads; control messages always use the "uv" (libuv TCP) transport.
+# TensorPipe uses the first channel both peers list and can use, so "basic" is required: every
+# process can use it, which guarantees a shared channel. The values are TensorPipe's channel
+# names and are passed to it unchanged.
+#
+# References:
+#   PyTorch registers these channel names. basic is at line 243, cma at line 258, and mpt_uv at
+#   lines 285-288. The comment above mpt_uv explains it: 16 UV (libuv TCP) connections, each with
+#   its own thread, and each tensor split into equal chunks across them.
+#     https://github.com/pytorch/pytorch/blob/v2.8.0/torch/csrc/distributed/rpc/tensorpipe_agent.cpp#L243-L288
+#   TensorPipe overview of transports and channels:
+#     https://github.com/pytorch/tensorpipe#transports-and-channels
+#   TensorPipe channel sources (basic/, cma/, mpt/):
+#     https://github.com/pytorch/tensorpipe/tree/main/tensorpipe/channel
+#
+# Allowed values:
+#   basic:  Sends each payload over the pair's one TCP connection, served by one libuv I/O
+#           thread. Lowest cost per message, which suits the small payloads of sampling RPCs. The
+#           default.
+#   mpt_uv: "Multiplexed transport over libuv". Splits each payload across 16 extra TCP
+#           connections, each with its own I/O thread. About 2-5x faster than basic for
+#           multi-megabyte payloads, about 25% slower per message for small ones.
+#   cma:    Linux "cross-memory attach". The receiver copies the payload out of the sender's
+#           memory with process_vm_readv, in one thread. Faster than basic only for
+#           multi-megabyte payloads. Limits:
+#             - Same host and PID namespace only; for other peers TensorPipe uses the next channel.
+#             - Needs ptrace access between the processes. TensorPipe skips cma when Yama's
+#               ptrace_scope is 3, when it is 2 and the process lacks CAP_SYS_PTRACE, or when a
+#               seccomp profile blocks process_vm_readv.
+#
+# Not allowed:
+#   xth: Copies between threads of one process; RPC peers are separate processes.
+#   cuda_basic, cuda_ipc, cuda_gdr, cuda_xth: For CUDA tensors; sampling payloads are CPU tensors.
+SAMPLING_RPC_CHANNELS_ENV: Final[str] = "GIGL_SAMPLING_RPC_CHANNELS"
+
 # GLT's ``rpc_timeout`` is not init-only: it becomes the RPC agent's default request timeout for
 # EVERY sampling and feature-collection RPC. Raising it to tolerate bring-up skew would therefore
 # also mean a genuinely stuck steady-state request takes that long to surface -- trading a fast,
@@ -65,6 +105,22 @@ def _positive_int_from_env(name: str, default: int) -> int:
     return parsed
 
 
+def _on_off_from_env(env_name: str) -> bool:
+    """Read an on/off switch from the environment.
+
+    Unset, empty or ``on`` (case-insensitive) is ``True``; ``off`` is ``False``.
+
+    Raises:
+        ValueError: If the value is anything else.
+    """
+    raw_value = os.environ.get(env_name, "").lower()
+    if raw_value in ("", "on"):
+        return True
+    if raw_value == "off":
+        return False
+    raise ValueError(f"{env_name}={raw_value!r} is not one of ['on', 'off']")
+
+
 def sampling_rpc_init_timeout_seconds() -> int:
     """Tolerance for GLT's cross-rank sampling-worker RPC gather, in seconds.
 
@@ -83,3 +139,56 @@ def sampling_worker_init_timeout_seconds() -> int:
     ``GIGL_SAMPLING_RPC_INIT_TIMEOUT_SECONDS`` moves both bounds coherently.
     """
     return SAMPLING_WORKER_INIT_TIMEOUT_MULTIPLIER * sampling_rpc_init_timeout_seconds()
+
+
+# Whether a range-partitioned dataset build stores only each rank's CSR rows.
+# Allowed values (case-insensitive): "on" or "off". Unset or empty means "on".
+#   on:  Stores each rank's rows from the start of its range, and records that start as the
+#        topology's ``compressed_id_offset``. GiGL's samplers translate global seed ids to those rows.
+#   off: Stores a row for every id below the end of the rank's range, with an offset of 0, so callers
+#        that sample with global ids, such as GLT's own samplers, find the rows they expect.
+# Read once when the dataset is built; sampling processes need not see it. Must be identical on every
+# node of a job, and must be set before ``build_dataset``.
+RANK_LOCAL_CSR_ROWS_ENV: Final[str] = "GIGL_RANK_LOCAL_CSR_ROWS"
+
+
+def resolve_rank_local_csr_rows() -> bool:
+    """Whether range-partitioned builds store only each rank's rows, from ``GIGL_RANK_LOCAL_CSR_ROWS``.
+
+    See the comment above ``RANK_LOCAL_CSR_ROWS_ENV`` for what each value does.
+
+    Raises:
+        ValueError: If the value is not ``on`` or ``off``.
+    """
+    return _on_off_from_env(RANK_LOCAL_CSR_ROWS_ENV)
+
+
+# Whether one-hop neighbor lookups, for local and remote nodes, use a native lookup: a C++ operator over the
+# partition's CSR (see ``gigl/distributed/utils/native_neighbor_lookup.py``). Remote requests are sent as a
+# TorchScript RPC function that calls the operator, so the serving process does not take the Python interpreter
+# lock per request. Local lookups call the operator from Python, which releases the lock while it runs.
+# With it on, one hop uses one kernel and one random stream for local and remote nodes.
+# Allowed values (case-insensitive): "on" or "off". Unset or empty means "on".
+#   on:  Samplers use the native lookup for local nodes and send native neighbor requests for remote
+#        ones. If any rank cannot serve them (a non-CPU sampler device or graph, weighted sampling,
+#        or a CSR layout the lookup does not support), every rank raises a RuntimeError that names
+#        the failed ranks and their reasons. There is no automatic fallback; set "off" to run
+#        without the native lookup.
+#   off: GLT's sampler serves local nodes and GLT's Python RPC callee serves remote requests.
+# Sampled neighbors are identical on both paths whenever no neighbor list is longer than the
+# requested fan-out; longer lists are sampled uniformly with replacement on both paths, from
+# different random generators.
+# Read when each sampler is constructed. Must be identical on every process of a job that
+# exchanges sampling RPCs (all ranks and all sampling workers).
+NATIVE_NEIGHBOR_LOOKUP_ENV: Final[str] = "GIGL_NATIVE_NEIGHBOR_LOOKUP"
+
+
+def resolve_native_neighbor_lookup() -> bool:
+    """Whether samplers use the native neighbor lookup for local and remote nodes, from ``GIGL_NATIVE_NEIGHBOR_LOOKUP``.
+
+    See the comment above ``NATIVE_NEIGHBOR_LOOKUP_ENV`` for what each value does.
+
+    Raises:
+        ValueError: If the value is not ``on`` or ``off``.
+    """
+    return _on_off_from_env(NATIVE_NEIGHBOR_LOOKUP_ENV)
