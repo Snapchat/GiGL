@@ -41,6 +41,7 @@ from gigl.transforms.graph_transformer import (
     TokenInputData,
     build_ppr_sequence_grids,
     concat_tensors,
+    get_node_global_ids_dict,
     get_node_type_offsets,
     get_sparse_feature_matrices,
     lookup_csr_values,
@@ -2113,6 +2114,11 @@ class GraphTransformerEncoder(nn.Module):
             sequence_construction_method=self._sequence_construction_method,
             sampling_direction=self._sampling_direction,
             prioritize_hop_order=self._prioritize_hop_order,
+            node_global_ids_dict=(
+                get_node_global_ids_dict(data)
+                if self._sequence_construction_method == "ppr"
+                else None
+            ),
             anchor_based_attention_bias_attr_names=self._anchor_based_attention_bias_attr_names,
             anchor_based_input_attr_names=self._anchor_based_input_attr_names,
             pairwise_attention_bias_attr_names=self._pairwise_attention_bias_attr_names,
@@ -2457,6 +2463,7 @@ class GraphTransformerEncoder(nn.Module):
             return_edge_weights=PPR_WEIGHT_FEATURE_NAME in token_attr_names,
             return_relation_features=PPR_RELATION_FEATURES_NAME in token_attr_names,
             return_expanded_token_mask=bool(self._relation_attention_edge_types),
+            node_global_ids_dict=get_node_global_ids_dict(data),
         )
         attr_grids: dict[str, Tensor] = {}
         if grids.ppr_weight is not None:

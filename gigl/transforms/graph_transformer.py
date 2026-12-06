@@ -261,6 +261,7 @@ def heterodata_to_graph_transformer_input(
                 "Graph Transformer input requires node features for all node types."
             )
         x_dict[nt] = data[nt].x
+    node_global_ids_dict = get_node_global_ids_dict(data)
     edge_index_dict: dict[EdgeType, Tensor] = {}
     edge_attr_dict: dict[EdgeType, Tensor] = {}
     ppr_is_expanded_dict: dict[EdgeType, Tensor] = {}
@@ -304,7 +305,30 @@ def heterodata_to_graph_transformer_input(
         relation_edge_types=relation_edge_types,
         sampling_direction=sampling_direction,
         prioritize_hop_order=prioritize_hop_order,
+        node_global_ids_dict=node_global_ids_dict,
     )
+
+
+def get_node_global_ids_dict(data: HeteroData) -> dict[NodeType, Tensor]:
+    """Returns each node type's global node ids (``data[node_type].node``).
+
+    PPR sequence building breaks exact score ties by these ids, so a seed's token
+    order does not depend on which other seeds share its batch. Node types
+    without a ``node`` attribute are left out; their ties fall back to the
+    batch-local index.
+
+    Args:
+        data: The batch.
+
+    Returns:
+        Global ids by node type.
+    """
+    node_global_ids_dict: dict[NodeType, Tensor] = {}
+    for node_type in data.node_types:
+        node_store = data[node_type]
+        if "node" in node_store:
+            node_global_ids_dict[node_type] = node_store["node"]
+    return node_global_ids_dict
 
 
 def tensors_to_graph_transformer_input(
@@ -328,6 +352,7 @@ def tensors_to_graph_transformer_input(
     relation_edge_types: Optional[list[GiGLEdgeType]] = None,
     sampling_direction: Literal["in", "out"] = "out",
     prioritize_hop_order: bool = False,
+    node_global_ids_dict: Optional[dict[NodeType, Tensor]] = None,
 ) -> tuple[
     Float[Tensor, "anchors sequence feature_dim"],
     Bool[Tensor, "anchors sequence"],
@@ -407,6 +432,11 @@ def tensors_to_graph_transformer_input(
         prioritize_hop_order: If True, k-hop sequence construction fills tokens
             by hop depth before truncating to ``max_seq_len``. The default False
             preserves existing homogeneous-node-id ordering.
+        node_global_ids_dict: Global node ids by node type, aligned with
+            ``x_dict``. PPR sequences break exact weight ties by
+            ``(destination node type, global id)`` so the layout is independent
+            of the batch; without them ties use the batch-local index.
+            (default: None)
 
     Returns:
         (sequences, valid_mask, attention_bias_data); see
@@ -578,6 +608,7 @@ def tensors_to_graph_transformer_input(
             max_seq_len=max_seq_len,
             include_anchor_first=include_anchor_first,
             device=device,
+            node_global_ids_dict=node_global_ids_dict,
             return_edge_weights=(
                 PPR_WEIGHT_FEATURE_NAME
                 in anchor_bias_attr_names + anchor_input_attr_names
@@ -1273,11 +1304,19 @@ def build_ppr_sequence_grids(
     return_edge_weights: bool,
     return_relation_features: bool,
     return_expanded_token_mask: bool,
+    node_global_ids_dict: Optional[dict[NodeType, Tensor]] = None,
 ) -> PprSequenceGrids:
     """Builds each anchor's PPR sequence from the batch's ``"ppr"`` edges.
 
     The padded and packed encoder paths both use these grids, so both see the
     same tokens, PPR features and relation-filter mask.
+
+    Tokens are ranked by descending PPR weight. Exact ties (common: forward push
+    splits residual equally, so hop-1 neighbours of different node types often
+    share a score) are broken by ``(destination node type name, global node
+    id)``. That key does not depend on the batch, so a seed gets the same tokens
+    in the same slots whether it is sampled in an ABLP batch or a node-only
+    batch. Without ties the order is the descending-weight order, unchanged.
 
     Args:
         edge_index_dict: Batch edges by edge type; only ``"ppr"`` relations are read.
@@ -1296,6 +1335,9 @@ def build_ppr_sequence_grids(
         return_expanded_token_mask: Whether to build ``expanded_token_mask``.
             Only the relation edge lookup uses it, so callers without relation
             edge types can skip its construction.
+        node_global_ids_dict: Global node ids by node type, for the canonical
+            tie-break. Node types without them use the batch-local index.
+            (default: None)
 
     Returns:
         The grids, see ``PprSequenceGrids``.
@@ -1310,15 +1352,38 @@ def build_ppr_sequence_grids(
     # node_type_offsets the caller used for the node features, so the indices
     # line up with anchor_indices and num_nodes (both computed over every node
     # type).
-    ppr_edge_types = [et for et in edge_index_dict if et[1] == "ppr"]
+    #
+    # Canonical order: edge types sorted (an anchor's edges share its source
+    # type, so this orders them by destination type name), and each type's
+    # edges stably sorted by destination global id. The sequence builder breaks
+    # equal weights by this edge order, so ties no longer depend on the batch's
+    # edge type insertion order or local node numbering.
+    ppr_edge_types = sorted(et for et in edge_index_dict if et[1] == "ppr")
+    ppr_edge_perms: dict[EdgeType, Optional[Tensor]] = {}
     ppr_source_indices: list[Tensor] = []
     ppr_target_indices: list[Tensor] = []
     ppr_edge_features: list[Tensor] = []
     for ppr_edge_type in ppr_edge_types:
         edge_index = edge_index_dict[ppr_edge_type].to(device=device, dtype=torch.long)
+        edge_features = edge_attr_dict[ppr_edge_type].to(device)
+        dst_global_ids = (
+            node_global_ids_dict.get(ppr_edge_type[2])
+            if node_global_ids_dict is not None
+            else None
+        )
+        if dst_global_ids is not None:
+            tie_keys = dst_global_ids.to(device=device, dtype=torch.long)[edge_index[1]]
+        else:
+            tie_keys = edge_index[1]
+        perm: Optional[Tensor] = None
+        if tie_keys.numel() > 1:
+            perm = torch.argsort(tie_keys, stable=True)
+            edge_index = edge_index[:, perm]
+            edge_features = edge_features[perm]
+        ppr_edge_perms[ppr_edge_type] = perm
         ppr_source_indices.append(edge_index[0] + node_type_offsets[ppr_edge_type[0]])
         ppr_target_indices.append(edge_index[1] + node_type_offsets[ppr_edge_type[2]])
-        ppr_edge_features.append(edge_attr_dict[ppr_edge_type].to(device))
+        ppr_edge_features.append(edge_features)
     ppr_edge_index = torch.stack(
         [torch.cat(ppr_source_indices), torch.cat(ppr_target_indices)]
     )
@@ -1349,8 +1414,8 @@ def build_ppr_sequence_grids(
     ):
         ppr_edge_is_expanded = torch.cat(
             [
-                part.to(device=device)
-                for part in ppr_edge_is_expanded_parts
+                _permute_edges(part.to(device=device), ppr_edge_perms[et])
+                for et, part in zip(ppr_edge_types, ppr_edge_is_expanded_parts)
                 if part is not None
             ],
             dim=0,
@@ -1394,6 +1459,11 @@ def build_ppr_sequence_grids(
         ppr_relation_features=ppr_relation_feature_sequences,
         expanded_token_mask=ppr_expanded_token_mask,
     )
+
+
+def _permute_edges(values: Tensor, perm: Optional[Tensor]) -> Tensor:
+    """Applies ``build_ppr_sequence_grids``' canonical edge permutation."""
+    return values if perm is None else values[perm]
 
 
 def _build_sequence_layout_from_ppr_edges(

@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- PPR graph transformer sequences break exact PPR-weight ties by `(destination node type, global node id)` instead of
+  the batch's edge type insertion order and batch-local node numbering. Forward push splits residual equally, so a
+  seed's hop-1 neighbors of different node types often tie; a seed sampled in an ABLP batch (with its co-seeded
+  positive) and in a node-only batch (as a random negative, or at inference) could get its tied tokens in different
+  slots, which positional encoding then exposes. Sequences without ties are unchanged by @mkolodner-sc
+
 ### Changed
 
 - The CPU and CUDA images use jemalloc (`LD_PRELOAD` of the distro `libjemalloc2`, `MALLOC_CONF=background_thread:true`)
