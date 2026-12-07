@@ -27,7 +27,12 @@ from gigl.nn.packed_attention import (
     per_pair_bias_num_cells,
     per_pair_bias_views,
 )
-from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
+from gigl.src.common.types.graph_data import (
+    PPR_RELATION,
+    EdgeType,
+    NodeType,
+    Relation,
+)
 from gigl.transforms.add_positional_encodings import AddHeteroHopDistanceEncoding
 from gigl.transforms.sequence_layout import (
     PackedLayout,
@@ -405,7 +410,7 @@ def _assert_training_gradients_match(
         )
 
 
-_PPR = EdgeType(_USER, Relation("ppr"), _USER)
+_PPR = EdgeType(_USER, PPR_RELATION, _USER)
 _PPR_RELATION_FEATURE_DIM = 3
 
 
@@ -2332,7 +2337,7 @@ class PackedPprTest(TestCase):
         generator = torch.Generator().manual_seed(1)
         num_items = 30
         data[_ITEM].x = torch.randn(num_items, 8, generator=generator)
-        item_ppr = EdgeType(_USER, Relation("ppr"), _ITEM)
+        item_ppr = EdgeType(_USER, PPR_RELATION, _ITEM)
         sources = torch.randint(1, 12, (200,), generator=generator)
         targets = torch.randint(0, num_items, (200,), generator=generator)
         weights = (torch.rand(200, generator=generator) * 0.9 + 0.1).round(decimals=1)

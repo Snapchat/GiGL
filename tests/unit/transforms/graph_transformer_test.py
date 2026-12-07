@@ -10,7 +10,12 @@ from absl.testing import absltest
 from parameterized import param, parameterized
 from torch_geometric.data import HeteroData
 
-from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
+from gigl.src.common.types.graph_data import (
+    PPR_RELATION,
+    EdgeType,
+    NodeType,
+    Relation,
+)
 from gigl.transforms.graph_transformer import (
     _build_sequence_layout_from_ppr_edges,
     _get_k_hop_neighbors_sparse,
@@ -84,21 +89,21 @@ def create_ppr_sequence_hetero_data() -> HeteroData:
     data["user"].x = torch.tensor([[10.0, 0.0], [11.0, 0.0]])
     data["item"].x = torch.tensor([[0.0, 20.0], [0.0, 21.0]])
 
-    data["user", "ppr", "item"].edge_index = torch.tensor(
+    data["user", PPR_RELATION, "item"].edge_index = torch.tensor(
         [
             [0, 0, 1],
             [1, 0, 0],
         ]
     )
-    data["user", "ppr", "item"].edge_attr = torch.tensor([0.9, 0.6, 0.8])
+    data["user", PPR_RELATION, "item"].edge_attr = torch.tensor([0.9, 0.6, 0.8])
 
-    data["user", "ppr", "user"].edge_index = torch.tensor(
+    data["user", PPR_RELATION, "user"].edge_index = torch.tensor(
         [
             [0, 1],
             [1, 0],
         ]
     )
-    data["user", "ppr", "user"].edge_attr = torch.tensor([0.4, 0.3])
+    data["user", PPR_RELATION, "user"].edge_attr = torch.tensor([0.4, 0.3])
 
     homo_data = data.to_homogeneous()
     node_type_order = list(getattr(homo_data, "_node_type_names", data.node_types))
@@ -893,8 +898,8 @@ class TestHeteroToGraphTransformerInput(TestCase):
         data["extra"].x = torch.zeros((3, 2))
         data["user"].x = torch.tensor([[1.0, 0.0], [2.0, 0.0]])
         data["item"].x = torch.tensor([[0.0, 3.0], [0.0, 4.0]])
-        data["user", "ppr", "item"].edge_index = torch.tensor([[0], [1]])
-        data["user", "ppr", "item"].edge_attr = torch.tensor([0.9])
+        data["user", PPR_RELATION, "item"].edge_index = torch.tensor([[0], [1]])
+        data["user", PPR_RELATION, "item"].edge_attr = torch.tensor([0.9])
 
         sequences, valid_mask, _ = heterodata_to_graph_transformer_input(
             data=data,
@@ -916,10 +921,12 @@ class TestHeteroToGraphTransformerInput(TestCase):
         # the ppr_relation_features token input, aligned to descending-weight
         # order.
         data = create_ppr_sequence_hetero_data()
-        data["user", "ppr", "item"].edge_attr = torch.tensor(
+        data["user", PPR_RELATION, "item"].edge_attr = torch.tensor(
             [[0.9, 0.91], [0.6, 0.61], [0.8, 0.81]]
         )
-        data["user", "ppr", "user"].edge_attr = torch.tensor([[0.4, 0.41], [0.3, 0.31]])
+        data["user", PPR_RELATION, "user"].edge_attr = torch.tensor(
+            [[0.4, 0.41], [0.3, 0.31]]
+        )
 
         _, _, sequence_auxiliary_data = heterodata_to_graph_transformer_input(
             data=data,
@@ -1544,11 +1551,13 @@ class TestPprRelationExpandedSourceFilter(TestCase):
         # 0 = anchor A, 1 = shared neighbour n (A expanded), 2 = positive P (top-up).
         data["user"].x = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
         # A's PPR neighbourhood: A->n (0.9), A->P (0.6) -> sequence [A@0, n@1, P@2].
-        data["user", "ppr", "user"].edge_index = torch.tensor([[0, 0], [1, 2]])
-        data["user", "ppr", "user"].edge_attr = torch.tensor([0.9, 0.6])
+        data["user", PPR_RELATION, "user"].edge_index = torch.tensor([[0, 0], [1, 2]])
+        data["user", PPR_RELATION, "user"].edge_attr = torch.tensor([0.9, 0.6])
         if with_expanded_flag:
             # n is finalized/expanded by A's push; P entered via residual top-up.
-            data["user", "ppr", "user"].ppr_is_expanded = torch.tensor([True, False])
+            data["user", PPR_RELATION, "user"].ppr_is_expanded = torch.tensor(
+                [True, False]
+            )
         # Sampled relation edges in collated [neighbour, owner] orientation
         # (edge_index[0]=neighbour/source, edge_index[1]=owner/target):
         #   column 0 (n -> P): owner P, from P's row -- A never expanded P (leak).
@@ -1585,7 +1594,7 @@ class TestPprRelationExpandedSourceFilter(TestCase):
 
     def test_expanded_token_mask_built_only_when_requested(self) -> None:
         data, _ = self._build(with_expanded_flag=True)
-        ppr_edge_type = ("user", "ppr", "user")
+        ppr_edge_type = ("user", PPR_RELATION, "user")
 
         def build(return_expanded_token_mask: bool) -> Optional[torch.Tensor]:
             return build_ppr_sequence_grids(
@@ -1619,10 +1628,10 @@ class TestPprRelationExpandedSourceFilter(TestCase):
         r1 = EdgeType(user, Relation("r1"), user)  # covered by channel 1 only
         data = HeteroData()
         data["user"].x = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
-        data["user", "ppr", "user"].edge_index = torch.tensor([[0, 0], [1, 2]])
-        data["user", "ppr", "user"].edge_attr = torch.tensor([0.9, 0.6])
+        data["user", PPR_RELATION, "user"].edge_index = torch.tensor([[0, 0], [1, 2]])
+        data["user", PPR_RELATION, "user"].edge_attr = torch.tensor([0.9, 0.6])
         # Channel bitmask: n pushed in channel 0 (0b01); P not pushed by A (0b00).
-        data["user", "ppr", "user"].ppr_is_expanded = torch.tensor([1, 0])
+        data["user", PPR_RELATION, "user"].ppr_is_expanded = torch.tensor([1, 0])
         # Both relation edges have owner n (edge_index[1] = 1), neighbour A.
         data[r0.tuple_repr()].edge_index = torch.tensor([[0], [1]])
         data[r1.tuple_repr()].edge_index = torch.tensor([[0], [1]])
@@ -1648,12 +1657,8 @@ class TestPprRelationExpandedSourceFilter(TestCase):
 
 _PPR_PRODUCT: NodeType = NodeType("p")
 _PPR_INTEREST: NodeType = NodeType("i")
-_PRODUCT_TO_PRODUCT_PPR: EdgeType = EdgeType(
-    _PPR_PRODUCT, Relation("ppr"), _PPR_PRODUCT
-)
-_PRODUCT_TO_INTEREST_PPR: EdgeType = EdgeType(
-    _PPR_PRODUCT, Relation("ppr"), _PPR_INTEREST
-)
+_PRODUCT_TO_PRODUCT_PPR: EdgeType = EdgeType(_PPR_PRODUCT, PPR_RELATION, _PPR_PRODUCT)
+_PRODUCT_TO_INTEREST_PPR: EdgeType = EdgeType(_PPR_PRODUCT, PPR_RELATION, _PPR_INTEREST)
 
 
 class TestPprSequenceGridsCanonicalOrder(TestCase):

@@ -70,6 +70,7 @@ from torch_geometric.data import HeteroData
 from torch_geometric.typing import EdgeType, NodeType
 from torch_geometric.utils import to_torch_sparse_tensor
 
+from gigl.src.common.types.graph_data import PPR_RELATION
 from gigl.src.common.types.graph_data import EdgeType as GiGLEdgeType
 from gigl.transforms.sequence_layout import select_sequences
 
@@ -750,7 +751,7 @@ def validate_ppr_sequence_input(
     # The batch may also contain original relation edge types when
     # include_sampled_edges is on (they feed the relation-message channel via
     # lookup_pairwise_relation_indices); only the "ppr" edges drive the sequence.
-    ppr_edge_types = [et for et in edge_index_dict if et[1] == "ppr"]
+    ppr_edge_types = [et for et in edge_index_dict if et[1] == PPR_RELATION]
     if not ppr_edge_types:
         raise ValueError(
             "sequence_construction_method='ppr' requires at least one PPR edge type."
@@ -1330,7 +1331,7 @@ def build_ppr_sequence_grids(
     # decide ties. Within a type the edges keep the PPR kernel's emission order:
     # each seed's edges by (score desc, global id asc), or the typed-channel
     # ranking, both independent of the batch.
-    ppr_edge_types = sorted(et for et in edge_index_dict if et[1] == "ppr")
+    ppr_edge_types = sorted(et for et in edge_index_dict if et[1] == PPR_RELATION)
     ppr_source_indices: list[Tensor] = []
     ppr_target_indices: list[Tensor] = []
     ppr_edge_features: list[Tensor] = []
