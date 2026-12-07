@@ -12,7 +12,6 @@ from gigl.distributed.utils.degree import (
     _INT32_MAX,
     _accumulate_degrees_in_place,
     _all_reduce_single_degree_tensor,
-    _clamp_to_int32,
     _compute_degrees_from_topology,
     _get_degree_reduce_context,
     _pad_to_size,
@@ -668,16 +667,6 @@ class TestHelperFunctions(TestCase):
             _compute_degrees_from_topology(full),
         )
 
-    def test_clamp_to_int32(self):
-        """Test that large degree values clamp before conversion."""
-        int32_max = torch.iinfo(torch.int32).max
-        tensor = torch.tensor([0, int32_max, int32_max + 1], dtype=torch.int64)
-        expected = torch.tensor([0, int32_max, int32_max], dtype=torch.int32)
-
-        result = _clamp_to_int32(tensor)
-
-        self.assert_tensor_equality(result, expected)
-
     @parameterized.expand(
         [
             param("int32_indptr", dtype=torch.int32),
@@ -695,6 +684,30 @@ class TestHelperFunctions(TestCase):
         self.assert_tensor_equality(
             degrees, torch.tensor([3, 0, 5, 1], dtype=torch.int32)
         )
+
+    @parameterized.expand(
+        [
+            param("no_offset", compressed_id_offset=0),
+            param("with_offset", compressed_id_offset=3),
+        ]
+    )
+    def test_sliced_degrees_match_a_single_slice(
+        self, _, compressed_id_offset: int
+    ) -> None:
+        coo = torch.tensor([[0, 0, 2, 4, 4, 4, 6], [0, 1, 2, 0, 1, 3, 5]])
+        topology = CompactTopology(
+            coo,
+            layout="CSR",
+            num_rows=7,
+            compressed_id_offset=compressed_id_offset,
+        )
+        expected = _compute_degrees_from_topology(topology)
+
+        # A slice size that does not divide the row count exercises the partial last slice.
+        with mock.patch("gigl.distributed.utils.degree._DEGREE_ACCUMULATE_CHUNK", 2):
+            sliced = _compute_degrees_from_topology(topology)
+
+        self.assert_tensor_equality(sliced, expected)
 
     def test_an_int32_indptr_difference_at_the_limit_is_kept(self) -> None:
         indptr = torch.tensor([0, _INT32_MAX, _INT32_MAX], dtype=torch.int32)

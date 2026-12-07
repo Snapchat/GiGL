@@ -63,9 +63,9 @@ _INT32_MAX: Final[int] = torch.iinfo(torch.int32).max
 # setup, so it adds no per-batch throughput cost.
 _DEGREE_ALLREDUCE_CHUNK: Final[int] = 64_000_000
 
-# Host-side slice size for summing degrees across edge types. Every rank on a
-# machine runs this at once, so each rank holds one int64 slice at a time
-# (16M x 8 B = 128 MB).
+# Host-side slice size for taking indptr differences and for summing degrees
+# across edge types. Every rank on a machine runs this at once, so each rank
+# holds one int64 slice at a time (16M x 8 B = 128 MB).
 _DEGREE_ACCUMULATE_CHUNK: Final[int] = 16_000_000
 
 
@@ -205,29 +205,24 @@ def _pad_to_size(tensor: torch.Tensor, target_size: int) -> torch.Tensor:
     return torch.cat([tensor, padding])
 
 
-def _clamp_to_int32(tensor: torch.Tensor) -> torch.Tensor:
-    """Clamp degree values to int32 range before converting dtype."""
-    return tensor.clamp(max=_INT32_MAX).to(torch.int32)
-
-
 def _compute_degrees_from_topology(topo: Topology) -> torch.Tensor:
-    """Compute degrees indexed by global compressed id.
+    """Compute int32 degrees indexed by global compressed id.
 
     A topology with a row offset stores no rows below it, so those ids get degree 0.
+
+    The ``indptr`` differences are taken ``_DEGREE_ACCUMULATE_CHUNK`` rows at a time and written
+    into one preallocated int32 output, so no full-size difference tensor (int64 for an int64
+    ``indptr``) is built. Each slice is clamped so a degree above int32 max saturates.
     """
     indptr = topo.indptr
-    local_degrees = indptr[1:] - indptr[:-1]
-    if local_degrees.dtype != torch.int32:
-        # int32 indptr differences already fit in int32. Wider ones are clamped in
-        # place so no second full-size int64 copy is made before the narrowing cast.
-        local_degrees = local_degrees.clamp_(max=_INT32_MAX).to(torch.int32)
+    num_rows = indptr.numel() - 1
     compressed_id_offset = get_compressed_id_offset(topo)
-    if not compressed_id_offset:
-        return local_degrees
-    degrees = torch.zeros(
-        compressed_id_offset + local_degrees.numel(), dtype=local_degrees.dtype
-    )
-    degrees[compressed_id_offset:] = local_degrees
+    degrees = torch.zeros(compressed_id_offset + num_rows, dtype=torch.int32)
+    for start in range(0, num_rows, _DEGREE_ACCUMULATE_CHUNK):
+        end = min(start + _DEGREE_ACCUMULATE_CHUNK, num_rows)
+        degrees[compressed_id_offset + start : compressed_id_offset + end] = (
+            indptr[start + 1 : end + 1] - indptr[start:end]
+        ).clamp_(max=_INT32_MAX)
     return degrees
 
 
