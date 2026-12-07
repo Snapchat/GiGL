@@ -28,10 +28,7 @@ from gigl.common.logger import Logger
 from gigl.common.utils.decorator import tf_on_cpu
 from gigl.common.utils.garbage_collection import freeze_gc
 from gigl.common.utils.parse import str_to_bool
-from gigl.distributed.constants import (
-    DEFAULT_MASTER_DATA_BUILDING_PORT,
-    resolve_dataset_build_process_group_timeout,
-)
+from gigl.distributed.constants import DEFAULT_MASTER_DATA_BUILDING_PORT
 from gigl.distributed.dist_context import DistributedContext
 from gigl.distributed.dist_dataset import DistDataset
 from gigl.distributed.dist_partitioner import DistPartitioner
@@ -313,7 +310,7 @@ def _build_dataset_process(
         _ssl_positive_label_percentage (Optional[float]): Percentage of edges to select as self-supervised labels. Must be None if supervised edge labels are provided in advance.
             Slotted for refactor once this functionality is available in the transductive `splitter` directly
         process_group_timeout (Optional[datetime.timedelta]): Timeout for the gloo process group the distributed
-            splitter uses, already resolved by ``build_dataset``. ``None`` keeps torch's default.
+            splitter uses. ``None`` keeps torch's default.
     """
 
     # Sets up the worker group and rpc connection. We need to ensure we cleanup by calling shutdown_rpc() after we no longer need the rpc connection.
@@ -442,9 +439,8 @@ def build_dataset(
             The distributed splitter's group carries its ``all_gather``, which waits for the slowest
             rank to finish loading, partitioning and building its partition.
 
-            ``None`` falls back to the ``GIGL_DATASET_BUILD_PROCESS_GROUP_TIMEOUT_SECONDS``
-            environment variable, and to torch's default (see
-            ``torch.distributed.init_process_group``) when that is unset.
+            ``None`` keeps torch's default (see ``torch.distributed.init_process_group``).
+            A non-positive timeout raises ``ValueError``.
 
             A process group the caller already initialized keeps its own timeout.
 
@@ -472,9 +468,13 @@ def build_dataset(
         f"Provided edge direction from inference args must be one of `in` or `out`, got {sample_edge_direction}"
     )
 
-    process_group_timeout = resolve_dataset_build_process_group_timeout(
-        process_group_timeout
-    )
+    if (
+        process_group_timeout is not None
+        and process_group_timeout <= datetime.timedelta(0)
+    ):
+        raise ValueError(
+            f"process_group_timeout must be positive, got {process_group_timeout}"
+        )
 
     if splitter is not None:
         logger.info(f"Received splitter {type(splitter)}.")
@@ -620,8 +620,6 @@ def build_dataset_from_task_config_uri(
         _tfrecord_uri_pattern (str): INTERNAL ONLY. Regex pattern for loading serialized tf records. Defaults to ".*-of-.*\.tfrecord(\.gz)?$".
         process_group_timeout (Optional[datetime.timedelta]): Timeout for the gloo process groups dataset
             building creates. See ``build_dataset``.
-            ``None`` falls back to the ``GIGL_DATASET_BUILD_PROCESS_GROUP_TIMEOUT_SECONDS`` environment variable,
-            so orchestrated jobs can set it without code changes.
     """
 
     if distributed_context is not None:

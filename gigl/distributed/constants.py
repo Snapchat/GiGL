@@ -1,6 +1,5 @@
-import datetime
 import os
-from typing import Final, Optional
+from typing import Final
 
 from gigl.common.logger import Logger
 
@@ -193,62 +192,3 @@ def resolve_native_neighbor_lookup() -> bool:
         ValueError: If the value is not ``on`` or ``off``.
     """
     return _on_off_from_env(NATIVE_NEIGHBOR_LOOKUP_ENV)
-
-
-# Timeout, in seconds, for the gloo process groups ``build_dataset`` creates: the ``env://`` group it
-# initializes when the caller has none, and the group the distributed splitter uses. The splitter's
-# ``all_gather`` waits for the slowest rank to finish loading, partitioning and building its partition,
-# which on a large graph across many nodes can take longer than torch's gloo default.
-# Allowed values: a positive integer number of seconds. Unset or empty keeps torch's default (see
-# ``torch.distributed.init_process_group``). Any other value raises ``ValueError``.
-# The ``process_group_timeout`` argument of ``build_dataset`` and ``build_dataset_from_task_config_uri``
-# takes precedence when it is not ``None``.
-# Read when ``build_dataset`` is called; the spawned dataset-building process receives the resolved value.
-# Must be identical on every node of a job.
-DATASET_BUILD_PROCESS_GROUP_TIMEOUT_ENV: Final[str] = (
-    "GIGL_DATASET_BUILD_PROCESS_GROUP_TIMEOUT_SECONDS"
-)
-
-
-def resolve_dataset_build_process_group_timeout(
-    process_group_timeout: Optional[datetime.timedelta],
-) -> Optional[datetime.timedelta]:
-    """Timeout for the gloo process groups ``build_dataset`` creates.
-
-    Returns ``process_group_timeout`` when it is not ``None``.
-
-    Otherwise reads ``GIGL_DATASET_BUILD_PROCESS_GROUP_TIMEOUT_SECONDS``; unset or empty returns ``None``,
-    which keeps torch's default.
-
-    See the comment above ``DATASET_BUILD_PROCESS_GROUP_TIMEOUT_ENV``.
-
-    Args:
-        process_group_timeout (Optional[datetime.timedelta]): Explicit timeout from the caller.
-
-    Returns:
-        Optional[datetime.timedelta]: The timeout to pass to ``init_process_group``.
-
-    Raises:
-        ValueError: If the explicit timeout is not positive, or the environment variable is not a
-            positive integer.
-    """
-    if process_group_timeout is not None:
-        if process_group_timeout <= datetime.timedelta(0):
-            raise ValueError(
-                f"process_group_timeout must be positive, got {process_group_timeout}"
-            )
-        return process_group_timeout
-    raw_value = os.environ.get(DATASET_BUILD_PROCESS_GROUP_TIMEOUT_ENV, "")
-    if not raw_value:
-        return None
-    try:
-        seconds = int(raw_value)
-    except ValueError as error:
-        raise ValueError(
-            f"{DATASET_BUILD_PROCESS_GROUP_TIMEOUT_ENV}={raw_value!r} is not an integer"
-        ) from error
-    if seconds <= 0:
-        raise ValueError(
-            f"{DATASET_BUILD_PROCESS_GROUP_TIMEOUT_ENV}={seconds} is not positive"
-        )
-    return datetime.timedelta(seconds=seconds)
