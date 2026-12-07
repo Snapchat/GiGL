@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Add `PPRSamplerOptions.terminal_node_types` and `PPRSamplerOptions.excluded_edge_types` (both default empty, which
+  leaves sampling unchanged). A terminal node type receives PPR mass but never propagates it: its nodes absorb their
+  residual, still appear as tokens with their features, and their adjacency rows are never fetched, so a hub node type
+  can be a one-hop token without becoming a bridge between the nodes around it. An excluded edge type is never walked,
+  so a node type reachable only through excluded edge types yields no tokens. Neither option deletes an edge type from
+  the graph by @mkolodner-sc
+
 ### Changed
 
 - The CPU and CUDA images use jemalloc (`LD_PRELOAD` of the distro `libjemalloc2`, `MALLOC_CONF=background_thread:true`)

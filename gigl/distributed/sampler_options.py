@@ -157,6 +157,40 @@ class PPRSamplerOptions:
             seed-to-PPR-neighbor ``edge_index`` rows with PPR weights rather than
             an induced message-passing subgraph:
             https://pytorch-geometric.readthedocs.io/en/2.5.3/_modules/torch_geometric/utils/ppr.html
+        terminal_node_types: Node types that RECEIVE PPR mass but never PROPAGATE it ("dead-end"
+            nodes). When the push pops a node of one of these types it absorbs its full residual
+            into its PPR score and distributes nothing to its neighbors; its adjacency rows are
+            never fetched. Terminal nodes still appear in the output (with their features), still
+            compete for ``max_ppr_nodes``, and still get original edges whose fetched row belongs
+            to a NON-terminal endpoint (e.g. ``user -> hub`` from the user's row). Each
+            terminal node is queued as soon as it receives any residual (requeue threshold 0
+            instead of ``alpha * eps * degree``) because pushing it costs no fetch, so its whole
+            received mass is a finalized PPR score rather than residual top-up. This is the
+            kernel's existing destination-only-node-type path.
+
+            Traversal edge types are selected by ``edge_dir`` ("out": edge types whose SOURCE is
+            the node type; "in": whose DESTINATION is). Marking a ``hub`` node type terminal
+            with ``edge_dir="out"`` therefore stops walks through every ``(hub, rev_*, X)`` edge
+            type while keeping ``(X, to, hub)`` traversable INTO the hub. No
+            edge type is deleted from the graph, so the reverse edge types still exist for
+            features and relations; they are only never walked. This mirrors a k-hop fanout of
+            ``[k, 0]`` on hub edges: the hub is a one-hop token, never a bridge.
+            Empty (default) = unchanged behavior. Identical under ``DistNeighborLoader``,
+            ``DistABLPLoader`` (label edge types are excluded independently) and typed
+            channels. Seed node types should not be terminal (the walk would stop at the seed).
+        excluded_edge_types: Graph edge types the PPR walk never FOLLOWS (e.g. every edge type
+            INTO a node type whose features should not enter the sequences). They are dropped
+            from the traversal maps of their anchor node type (the source for
+            ``edge_dir="out"``, the destination for ``"in"``), exactly like a terminal node
+            type's edge types, so their adjacency rows are never fetched, they carry no PPR mass
+            and they yield no original (sampled) edges. A node type whose every incoming
+            traversal edge type is excluded is unreachable: no tokens, no features. The push
+            normalizes by the neighbors it actually fetched, so the mass that would have gone
+            down an excluded edge type is redistributed over the node's remaining traversable
+            edge types (the requeue threshold still uses the stored total degree). Edge types
+            are given as stored in the graph (``(src, relation, dst)``); an edge type that is
+            not in the graph raises. No edge type is deleted from the graph. Empty (default) =
+            unchanged behavior. Composes with ``terminal_node_types`` and typed channels.
     """
 
     alpha: float = 0.5
@@ -167,6 +201,8 @@ class PPRSamplerOptions:
     max_fetch_iterations: Optional[int] = None
     typed_channel_ratios: Optional[dict[TypedPPRChannelKey, float]] = None
     include_sampled_edges: bool = False
+    terminal_node_types: tuple[str, ...] = ()
+    excluded_edge_types: tuple[EdgeType, ...] = ()
 
 
 SamplerOptions = Union[KHopNeighborSamplerOptions, PPRSamplerOptions]
