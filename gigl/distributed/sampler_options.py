@@ -192,33 +192,9 @@ class PPRSamplerOptions:
             Only supported on heterogeneous graphs; homogeneous and labeled-homogeneous graphs
             raise. Empty (the default) leaves sampling unchanged. A typed channel that names
             one of a terminal node type's traversal edge types raises.
-        excluded_edge_types: Graph edge types the PPR walk never follows, for example every
-            edge type into a node type whose features should not enter the sequences.
 
-            They are dropped from the traversal maps of their anchor node type (the source for
-            ``edge_dir="out"``, the destination for ``"in"``), like a terminal node type's edge
-            types. Their adjacency rows are never fetched, they carry no PPR mass and they
-            yield no original (sampled) edges. A node type whose every incoming traversal edge
-            type is excluded is unreachable: no tokens, no features.
-
-            The push normalizes by the neighbors it actually fetched, so the mass that would
-            have gone down an excluded edge type is redistributed over the node's remaining
-            traversable edge types, as if the excluded edge types were deleted.
-
-            The requeue threshold, ``alpha * eps * degree``, still uses the stored total
-            degree, which counts the excluded edges. A node with many excluded edges therefore
-            needs more residual before it is expanded than it would on the graph with those
-            edges deleted, and with a realistic ``eps`` it may never be expanded. The result
-            equals PPR on the graph with the excluded edge types deleted only as ``eps``
-            approaches 0.
-
-            Edge types are given as stored in the graph (``(src, relation, dst)``); an edge
-            type that is not in the graph raises. A typed channel that names an excluded edge
-            type raises. No edge type is deleted from the graph.
-
-            Only supported on heterogeneous graphs; homogeneous and labeled-homogeneous graphs
-            raise. Empty (the default) leaves sampling unchanged. Composes with
-            ``terminal_node_types`` and typed channels.
+            To drop edge types from PPR altogether, leave them out of the dataset instead: pass
+            ``excluded_edge_types`` to ``build_dataset``.
     """
 
     alpha: float = 0.5
@@ -230,22 +206,14 @@ class PPRSamplerOptions:
     typed_channel_ratios: Optional[dict[TypedPPRChannelKey, float]] = None
     include_sampled_edges: bool = False
     terminal_node_types: tuple[NodeType, ...] = ()
-    excluded_edge_types: tuple[EdgeType, ...] = ()
 
     def __post_init__(self) -> None:
-        # A bare string would otherwise be read as a collection of one-letter node types, and a
-        # bare edge type as three node-type names.
+        # A bare string would otherwise be read as a collection of one-letter node types.
         if isinstance(self.terminal_node_types, str):
             raise ValueError(
                 "terminal_node_types must be a collection of node types, got the string "
                 f"{self.terminal_node_types!r}."
             )
-        for edge_type in self.excluded_edge_types:
-            if isinstance(edge_type, str):
-                raise ValueError(
-                    "excluded_edge_types must be a collection of (src, relation, dst) edge "
-                    f"types, got {self.excluded_edge_types!r}."
-                )
 
 
 SamplerOptions = Union[KHopNeighborSamplerOptions, PPRSamplerOptions]

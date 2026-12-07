@@ -8,13 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
-- Add `PPRSamplerOptions.terminal_node_types` and `PPRSamplerOptions.excluded_edge_types` for heterogeneous PPR
-  sampling. Both default to empty, which leaves sampling unchanged. A terminal node type receives PPR mass but never
-  propagates it: its nodes still appear as tokens with their features, but their adjacency rows are never fetched, so a
-  hub node type can be a one-hop token without becoming a bridge between the nodes around it. Seed node types, including
-  ABLP supervision node types, cannot be terminal. An excluded edge type is never walked, so a node type reachable only
-  through excluded edge types yields no tokens; excluded edges still count toward the requeue threshold
-  (`alpha * eps * degree`). Neither option deletes an edge type from the graph by @mkolodner-sc
+- Add `PPRSamplerOptions.terminal_node_types` for heterogeneous PPR sampling. It defaults to empty, which leaves
+  sampling unchanged. A terminal node type receives PPR mass but never propagates it: its nodes still appear as tokens
+  with their features, but their adjacency rows are never fetched, so a hub node type can be a one-hop token without
+  becoming a bridge between the nodes around it. Seed node types, including ABLP supervision node types, cannot be
+  terminal by @mkolodner-sc
+- Add `excluded_edge_types` to `build_dataset` and `build_dataset_from_task_config_uri`, which leaves heterogeneous edge
+  types out of the dataset: their TFRecords are never read, so they cost no memory, no sampler walks them, and node
+  degrees (including those PPR uses for its requeue threshold) do not count them. Their node types are still loaded.
+  Supervision and label edge types cannot be excluded by @mkolodner-sc
 
 ### Changed
 

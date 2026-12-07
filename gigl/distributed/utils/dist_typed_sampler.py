@@ -184,7 +184,7 @@ def build_edge_type_channel_group_edge_type_ids(
             compact integer ID used by the C++ forward-push kernel.
         node_type_to_edge_types: Traversable edge types keyed by anchor node
             type, after label-edge filtering, edge-direction handling and the
-            ``terminal_node_types`` / ``excluded_edge_types`` filters.
+            ``terminal_node_types`` filter.
         node_types: Ordered node types whose positions match the kernel's
             integer node-type IDs.
 
@@ -194,7 +194,7 @@ def build_edge_type_channel_group_edge_type_ids(
 
     Raises:
         ValueError: If a configured edge type is unknown or not traversable
-            (a label edge type, an excluded edge type, or a traversal edge type
+            (a label edge type, or a traversal edge type
             of a terminal node type), or if a channel cannot be traversed from
             any node type.
     """

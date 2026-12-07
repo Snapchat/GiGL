@@ -1,4 +1,4 @@
-"""Tests for ``PPRSamplerOptions.terminal_node_types`` and ``excluded_edge_types``.
+"""Tests for ``PPRSamplerOptions.terminal_node_types`` and for PPR on a dataset built without some edge types.
 
 Graph (every edge stored in both directions):
 
@@ -12,8 +12,8 @@ Graph (every edge stored in both directions):
     story2 -- hub0
 
 user2 and story2 are reachable from user0 only through hub0. Marking hub terminal keeps
-hub0 as a token but stops walks through it. Excluding the edge types the walk takes into
-hub makes hub unreachable.
+hub0 as a token but stops walks through it. Building the dataset without the edge types the
+walk takes into hub (``build_dataset(excluded_edge_types=...)``) makes hub unreachable.
 
 The reference is a power iteration of the kernel's push rather than NetworkX's
 ``pagerank``: ``pagerank`` sends a dangling node's mass back to the personalization vector,
@@ -35,7 +35,7 @@ from gigl.distributed.dist_ablp_neighborloader import DistABLPLoader
 from gigl.distributed.dist_dataset import DistDataset
 from gigl.distributed.dist_ppr_sampler import (
     validate_ppr_seed_types_are_not_terminal,
-    validate_ppr_traversal_filters,
+    validate_ppr_terminal_node_types,
 )
 from gigl.distributed.distributed_neighborloader import DistNeighborLoader
 from gigl.distributed.sampler_options import PPRSamplerOptions
@@ -57,14 +57,11 @@ from tests.test_assets.distributed.utils import create_test_process_group
 from tests.test_assets.test_case import TestCase
 
 HUB: Final[NodeType] = NodeType("hub")
-GROUP: Final[NodeType] = NodeType("group")
 USER_TO_USER: Final[EdgeType] = EdgeType(USER, Relation("to"), USER)
 USER_TO_HUB: Final[EdgeType] = EdgeType(USER, Relation("to"), HUB)
 HUB_TO_USER: Final[EdgeType] = EdgeType(HUB, Relation("to"), USER)
 STORY_TO_HUB: Final[EdgeType] = EdgeType(STORY, Relation("to"), HUB)
 HUB_TO_STORY: Final[EdgeType] = EdgeType(HUB, Relation("to"), STORY)
-USER_TO_GROUP: Final[EdgeType] = EdgeType(USER, Relation("to"), GROUP)
-GROUP_TO_USER: Final[EdgeType] = EdgeType(GROUP, Relation("to"), USER)
 
 _ALPHA: Final[float] = 0.5
 _EPS: Final[float] = 1e-7
@@ -100,6 +97,17 @@ _EDGE_INDICES: Final[dict[EdgeType, torch.Tensor]] = {
     STORY_TO_HUB: _STORY_TO_HUB_EDGES,
     HUB_TO_STORY: _HUB_TO_STORY_EDGES,
 }
+
+
+def _without(
+    edge_indices: dict[EdgeType, torch.Tensor], excluded: tuple[EdgeType, ...]
+) -> dict[EdgeType, torch.Tensor]:
+    """The edges a dataset built with ``excluded_edge_types=excluded`` loads."""
+    return {
+        edge_type: edge_index
+        for edge_type, edge_index in edge_indices.items()
+        if edge_type not in excluded
+    }
 
 
 def _anchor_node_type(edge_type: EdgeType, edge_dir: EdgeDirection) -> NodeType:
@@ -346,12 +354,12 @@ def _run_terminal_hub(_: int, edge_dir: EdgeDirection) -> None:
     shutdown_rpc()
 
 
-def _run_excluded_into_hub(_: int, edge_dir: EdgeDirection) -> None:
+def _run_dataset_without_hub_edges(_: int, edge_dir: EdgeDirection) -> None:
     create_test_process_group()
-    dataset = create_heterogeneous_dataset(
-        edge_indices=_EDGE_INDICES, edge_dir=edge_dir
-    )
     excluded = _edge_types_walked_into_hub(edge_dir)
+    dataset = create_heterogeneous_dataset(
+        edge_indices=_without(_EDGE_INDICES, excluded), edge_dir=edge_dir
+    )
     user_row_into_story = _output_edge_type(
         USER_TO_STORY if edge_dir == "out" else STORY_TO_USER, edge_dir
     )
@@ -366,7 +374,6 @@ def _run_excluded_into_hub(_: int, edge_dir: EdgeDirection) -> None:
             max_ppr_nodes=_MAX_PPR_NODES,
             include_sampled_edges=include_sampled_edges,
             terminal_node_types=terminal,
-            excluded_edge_types=excluded,
         )
         for seed in (0, 1, 2):
             tag = (
@@ -402,18 +409,18 @@ def _run_excluded_into_hub(_: int, edge_dir: EdgeDirection) -> None:
 
 def _run_ablp_loader(_: int) -> None:
     create_test_process_group()
-    dataset = create_heterogeneous_dataset_for_ablp(
-        positive_labels={0: [0], 1: [1], 2: [2]},
-        train_node_ids=[0, 1],
-        val_node_ids=[2],
-        test_node_ids=[],
-        edge_indices=_EDGE_INDICES,
-        edge_dir="out",
-    )
-    train_node_ids = dataset.train_node_ids
-    assert isinstance(train_node_ids, dict)
     excluded = _edge_types_walked_into_hub("out")
     for terminal, excluded_edge_types in (((HUB,), ()), ((), excluded)):
+        dataset = create_heterogeneous_dataset_for_ablp(
+            positive_labels={0: [0], 1: [1], 2: [2]},
+            train_node_ids=[0, 1],
+            val_node_ids=[2],
+            test_node_ids=[],
+            edge_indices=_without(_EDGE_INDICES, excluded_edge_types),
+            edge_dir="out",
+        )
+        train_node_ids = dataset.train_node_ids
+        assert isinstance(train_node_ids, dict)
         loader = DistABLPLoader(
             dataset=dataset,
             num_neighbors=[],
@@ -424,7 +431,6 @@ def _run_ablp_loader(_: int) -> None:
                 eps=_EPS,
                 max_ppr_nodes=_MAX_PPR_NODES,
                 terminal_node_types=terminal,
-                excluded_edge_types=excluded_edge_types,
             ),
             pin_memory_device=torch.device("cpu"),
             batch_size=1,
@@ -467,7 +473,6 @@ def _run_empty_options_equal_default(_: int) -> None:
             max_ppr_nodes=_MAX_PPR_NODES,
             include_sampled_edges=include_sampled_edges,
             terminal_node_types=(),
-            excluded_edge_types=(),
         )
         for seed in (0, 1, 2):
             default_batch = _flatten(_neighbor_batch(dataset, seed, default_options))
@@ -492,55 +497,6 @@ def _run_empty_options_equal_default(_: int) -> None:
     shutdown_rpc()
 
 
-def _run_excluded_edges_still_count_toward_the_requeue_threshold(_: int) -> None:
-    """Pins down that excluded edges still raise the requeue threshold.
-
-    user0 -- user1 -- story0, and user1 has ten (excluded) group edges. From user0, user1
-    receives residual 0.25. Its requeue threshold is ``alpha * eps * degree``: with eps=0.1
-    that is 0.6 with the stored degree of 12, but 0.1 with the traversable degree of 2. So
-    with the group edges excluded user1 is never expanded and story0 is never found, while
-    on the graph with the group edges deleted story0 is found.
-    """
-    create_test_process_group()
-    eps = 0.1
-    user_to_user_edges = torch.tensor([[0, 1], [1, 0]])
-    user_to_story_edges, story_to_user_edges = _edges_both_directions([(1, 0)])
-    user_to_group_edges, group_to_user_edges = _edges_both_directions(
-        [(1, group_id) for group_id in range(10)]
-    )
-    edges_without_groups: dict[EdgeType, torch.Tensor] = {
-        USER_TO_USER: user_to_user_edges,
-        USER_TO_STORY: user_to_story_edges,
-        STORY_TO_USER: story_to_user_edges,
-    }
-    edges_with_groups = dict(edges_without_groups)
-    edges_with_groups[USER_TO_GROUP] = user_to_group_edges
-    edges_with_groups[GROUP_TO_USER] = group_to_user_edges
-
-    excluded_datum = _neighbor_batch(
-        create_heterogeneous_dataset(edge_indices=edges_with_groups, edge_dir="out"),
-        0,
-        PPRSamplerOptions(
-            alpha=_ALPHA,
-            eps=eps,
-            max_ppr_nodes=_MAX_PPR_NODES,
-            excluded_edge_types=(USER_TO_GROUP,),
-        ),
-    )
-    excluded_scores = _sampler_scores(excluded_datum, str(USER))
-    assert str(STORY) not in excluded_scores, excluded_scores
-    assert 1 in excluded_scores[str(USER)], excluded_scores
-
-    deleted_datum = _neighbor_batch(
-        create_heterogeneous_dataset(edge_indices=edges_without_groups, edge_dir="out"),
-        0,
-        PPRSamplerOptions(alpha=_ALPHA, eps=eps, max_ppr_nodes=_MAX_PPR_NODES),
-    )
-    deleted_scores = _sampler_scores(deleted_datum, str(USER))
-    assert 0 in deleted_scores[str(STORY)], deleted_scores
-    shutdown_rpc()
-
-
 def _run_loaders_reject_invalid_filters(_: int) -> None:
     create_test_process_group()
     hetero_dataset = create_heterogeneous_dataset(
@@ -550,12 +506,6 @@ def _run_loaders_reject_invalid_filters(_: int) -> None:
         (
             PPRSamplerOptions(terminal_node_types=(NodeType("unknown"),)),
             "Unknown PPR terminal_node_types",
-        ),
-        (
-            PPRSamplerOptions(
-                excluded_edge_types=(EdgeType(USER, Relation("unknown"), STORY),)
-            ),
-            "Unknown PPR excluded_edge_types",
         ),
         (PPRSamplerOptions(terminal_node_types=(USER,)), "seed node types"),
     ]
@@ -572,7 +522,6 @@ def _run_loaders_reject_invalid_filters(_: int) -> None:
     )
     for options in (
         PPRSamplerOptions(terminal_node_types=(DEFAULT_HOMOGENEOUS_NODE_TYPE,)),
-        PPRSamplerOptions(excluded_edge_types=(DEFAULT_HOMOGENEOUS_EDGE_TYPE,)),
     ):
         try:
             DistNeighborLoader(
@@ -609,7 +558,7 @@ def _run_loaders_reject_invalid_filters(_: int) -> None:
             num_neighbors=[],
             input_nodes=labeled_train_node_ids[DEFAULT_HOMOGENEOUS_NODE_TYPE],  # ty: ignore[invalid-argument-type] TODO(ty-torch-keyed-access): fix ty false positives for torch-backed keyed container access.
             sampler_options=PPRSamplerOptions(
-                excluded_edge_types=(DEFAULT_HOMOGENEOUS_EDGE_TYPE,)
+                terminal_node_types=(DEFAULT_HOMOGENEOUS_NODE_TYPE,)
             ),
             pin_memory_device=torch.device("cpu"),
             batch_size=1,
@@ -660,10 +609,10 @@ class DistPPRTraversalFiltersTest(TestCase):
         mp.spawn(fn=_run_terminal_hub, args=(edge_dir,))
 
     @parameterized.expand([param("edge_dir_out", "out"), param("edge_dir_in", "in")])
-    def test_excluded_edge_types_neighbor_loader(
+    def test_dataset_without_hub_edges_neighbor_loader(
         self, _: str, edge_dir: EdgeDirection
     ) -> None:
-        mp.spawn(fn=_run_excluded_into_hub, args=(edge_dir,))
+        mp.spawn(fn=_run_dataset_without_hub_edges, args=(edge_dir,))
 
     def test_ablp_loader(self) -> None:
         mp.spawn(fn=_run_ablp_loader)
@@ -671,45 +620,23 @@ class DistPPRTraversalFiltersTest(TestCase):
     def test_empty_options_equal_default(self) -> None:
         mp.spawn(fn=_run_empty_options_equal_default)
 
-    def test_excluded_edges_still_count_toward_the_requeue_threshold(self) -> None:
-        mp.spawn(fn=_run_excluded_edges_still_count_toward_the_requeue_threshold)
-
     def test_loaders_reject_invalid_filters(self) -> None:
         mp.spawn(fn=_run_loaders_reject_invalid_filters)
 
-    def test_validate_traversal_filters(self) -> None:
+    def test_validate_terminal_node_types(self) -> None:
         graph_edge_types = list(_EDGE_INDICES.keys())
-        validate_ppr_traversal_filters(
-            terminal_node_types=(HUB,),
-            excluded_edge_types=(USER_TO_HUB, ("story", "to", "hub")),
-            graph_edge_types=graph_edge_types,
+        validate_ppr_terminal_node_types(
+            terminal_node_types=(HUB,), graph_edge_types=graph_edge_types
         )
-        validate_ppr_traversal_filters(
-            terminal_node_types=(), excluded_edge_types=(), graph_edge_types=None
-        )
+        validate_ppr_terminal_node_types(terminal_node_types=(), graph_edge_types=None)
         with self.assertRaisesRegex(ValueError, "Unknown PPR terminal_node_types"):
-            validate_ppr_traversal_filters(
+            validate_ppr_terminal_node_types(
                 terminal_node_types=(NodeType("unknown"),),
-                excluded_edge_types=(),
-                graph_edge_types=graph_edge_types,
-            )
-        with self.assertRaisesRegex(ValueError, "Unknown PPR excluded_edge_types"):
-            validate_ppr_traversal_filters(
-                terminal_node_types=(),
-                excluded_edge_types=(EdgeType(USER, Relation("unknown"), HUB),),
                 graph_edge_types=graph_edge_types,
             )
         with self.assertRaisesRegex(ValueError, "heterogeneous"):
-            validate_ppr_traversal_filters(
-                terminal_node_types=(HUB,),
-                excluded_edge_types=(),
-                graph_edge_types=None,
-            )
-        with self.assertRaisesRegex(ValueError, "heterogeneous"):
-            validate_ppr_traversal_filters(
-                terminal_node_types=(),
-                excluded_edge_types=(USER_TO_HUB,),
-                graph_edge_types=None,
+            validate_ppr_terminal_node_types(
+                terminal_node_types=(HUB,), graph_edge_types=None
             )
 
     def test_validate_seed_types_are_not_terminal(self) -> None:
@@ -717,11 +644,9 @@ class DistPPRTraversalFiltersTest(TestCase):
         with self.assertRaisesRegex(ValueError, "seed node types"):
             validate_ppr_seed_types_are_not_terminal((USER, STORY), (STORY,))
 
-    def test_options_reject_a_bare_string_or_edge_type(self) -> None:
+    def test_options_reject_a_bare_string(self) -> None:
         with self.assertRaises(ValueError):
             PPRSamplerOptions(terminal_node_types="hub")  # ty: ignore[invalid-argument-type] Intentionally wrong type.
-        with self.assertRaises(ValueError):
-            PPRSamplerOptions(excluded_edge_types=USER_TO_HUB)
 
 
 if __name__ == "__main__":

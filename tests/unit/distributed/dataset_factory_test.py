@@ -1,3 +1,4 @@
+import dataclasses
 import os
 from collections import abc
 from unittest import mock
@@ -6,15 +7,21 @@ import torch
 from absl.testing import absltest
 from parameterized import param, parameterized
 
+from gigl.common.data.load_torch_tensors import SerializedGraphMetadata
 from gigl.common.utils.feature_quantization.lossless_compression import (
     FEATURE_COMPRESSION_ENV,
 )
-from gigl.distributed.dataset_factory import build_dataset_from_task_config_uri
+from gigl.distributed.dataset_factory import (
+    _exclude_edge_types,
+    build_dataset_from_task_config_uri,
+)
+from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
 from gigl.src.mocking.lib.versioning import get_mocked_dataset_artifact_metadata
 from gigl.src.mocking.mocking_assets.mocked_datasets_for_pipeline_tests import (
     CORA_USER_DEFINED_NODE_ANCHOR_MOCKED_DATASET_INFO,
 )
 from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE, FeatureQuantizationMetadata
+from gigl.utils.data_splitters import DistNodeAnchorLinkSplitter
 from tests.test_assets.distributed.utils import create_test_process_group
 from tests.test_assets.test_case import TestCase
 
@@ -112,6 +119,99 @@ class TestDatasetFactory(TestCase):
         self.assertIsNone(compressed.edge_features)
         self.assertIsNone(uncompressed.edge_quantization_metadata)
         self.assertIsNotNone(uncompressed.edge_features)
+
+
+_USER = NodeType("user")
+_STORY = NodeType("story")
+_HUB = NodeType("hub")
+_USER_TO_STORY = EdgeType(_USER, Relation("to"), _STORY)
+_USER_TO_HUB = EdgeType(_USER, Relation("to"), _HUB)
+_HUB_TO_USER = EdgeType(_HUB, Relation("to"), _USER)
+
+
+def _heterogeneous_metadata() -> SerializedGraphMetadata:
+    # The entity infos are only passed through, so sentinels stand in for TFRecord infos.
+    return SerializedGraphMetadata(
+        node_entity_info={_USER: "user", _STORY: "story", _HUB: "hub"},  # ty: ignore[invalid-argument-type] Sentinels.
+        edge_entity_info={
+            _USER_TO_STORY: "user_to_story",
+            _USER_TO_HUB: "user_to_hub",
+            _HUB_TO_USER: "hub_to_user",
+        },  # ty: ignore[invalid-argument-type] Sentinels.
+        positive_label_entity_info={_USER_TO_STORY: "labels"},  # ty: ignore[invalid-argument-type] Sentinels.
+        edge_quantization_metadata={
+            _USER_TO_HUB: "quantized_user_to_hub",
+            _HUB_TO_USER: "quantized_hub_to_user",
+        },  # ty: ignore[invalid-argument-type] Sentinels.
+    )
+
+
+class ExcludeEdgeTypesTest(TestCase):
+    def test_excluded_edge_types_are_dropped_from_everything_loaded_per_edge_type(
+        self,
+    ) -> None:
+        metadata, weights = _exclude_edge_types(
+            serialized_graph_metadata=_heterogeneous_metadata(),
+            excluded_edge_types=[("user", "to", "hub")],
+            splitter=None,
+            weight_edge_feat_name={_USER_TO_HUB: "w", _HUB_TO_USER: "w"},
+        )
+        self.assertEqual(
+            metadata.edge_entity_info,
+            {_USER_TO_STORY: "user_to_story", _HUB_TO_USER: "hub_to_user"},
+        )
+        self.assertEqual(
+            metadata.edge_quantization_metadata,
+            {_HUB_TO_USER: "quantized_hub_to_user"},
+        )
+        self.assertEqual(weights, {_HUB_TO_USER: "w"})
+        # Node types, including one only reachable through the excluded edge type, are kept.
+        self.assertEqual(
+            metadata.node_entity_info, _heterogeneous_metadata().node_entity_info
+        )
+        self.assertEqual(
+            metadata.positive_label_entity_info, {_USER_TO_STORY: "labels"}
+        )
+
+    def test_no_exclusions_return_the_metadata_unchanged(self) -> None:
+        original = _heterogeneous_metadata()
+        for excluded in (None, []):
+            metadata, weights = _exclude_edge_types(original, excluded, None, "w")
+            self.assertIs(metadata, original)
+            self.assertEqual(weights, "w")
+
+    def test_invalid_exclusions_raise(self) -> None:
+        splitter = DistNodeAnchorLinkSplitter(
+            sampling_direction="out", supervision_edge_types=[_USER_TO_HUB]
+        )
+        homogeneous = SerializedGraphMetadata(
+            node_entity_info="nodes",  # ty: ignore[invalid-argument-type] Sentinels.
+            edge_entity_info="edges",  # ty: ignore[invalid-argument-type] Sentinels.
+        )
+        cases = [
+            ("heterogeneous", homogeneous, [_USER_TO_HUB], None),
+            (
+                "Unknown excluded_edge_types",
+                _heterogeneous_metadata(),
+                [EdgeType(_USER, Relation("unknown"), _HUB)],
+                None,
+            ),
+            ("supervision", _heterogeneous_metadata(), [_USER_TO_STORY], None),
+            ("supervision", _heterogeneous_metadata(), [_USER_TO_HUB], splitter),
+            (
+                "every edge type",
+                dataclasses.replace(
+                    _heterogeneous_metadata(), positive_label_entity_info=None
+                ),
+                [_USER_TO_HUB, _HUB_TO_USER, _USER_TO_STORY],
+                None,
+            ),
+            ("(src, relation, dst)", _heterogeneous_metadata(), ["user"], None),
+        ]
+        for message, metadata, excluded, case_splitter in cases:
+            with self.subTest(message=message, excluded=excluded):
+                with self.assertRaisesRegex(ValueError, message):
+                    _exclude_edge_types(metadata, excluded, case_splitter, None)
 
 
 if __name__ == "__main__":

@@ -48,7 +48,7 @@ from gigl.distributed.dist_ppr_sampler import (
     PPR_EXPANDED_METADATA_KEY,
     PPR_WEIGHT_METADATA_KEY,
     validate_ppr_seed_types_are_not_terminal,
-    validate_ppr_traversal_filters,
+    validate_ppr_terminal_node_types,
 )
 from gigl.distributed.dist_sampling_producer import DistSamplingProducer
 from gigl.distributed.graph_store.compute import async_request_server
@@ -131,7 +131,7 @@ def _validate_ppr_traversal_filter_options(
     sampler_input: Union[NodeSamplerInput, list[NodeSamplerInput]],
     dataset_schema: DatasetSchema,
 ) -> None:
-    """Fail fast on invalid ``terminal_node_types`` / ``excluded_edge_types``.
+    """Fail fast on invalid ``terminal_node_types``.
 
     The sampler repeats these checks, but it runs in sampling workers or storage servers,
     where an error is harder to see.
@@ -145,21 +145,17 @@ def _validate_ppr_traversal_filter_options(
         dataset_schema: The dataset's schema.
 
     Raises:
-        ValueError: If an option is set on a homogeneous or labeled-homogeneous graph, names
-            a node type or edge type that is not in the graph, or makes a seed node type
-            (including an ABLP supervision node type) terminal.
+        ValueError: If the option is set on a homogeneous or labeled-homogeneous graph, names
+            a node type that is not in the graph, or makes a seed node type (including an
+            ABLP supervision node type) terminal.
     """
-    if (
-        not sampler_options.terminal_node_types
-        and not sampler_options.excluded_edge_types
-    ):
+    if not sampler_options.terminal_node_types:
         return
     graph_edge_types: Optional[list[EdgeType]] = dataset_schema.edge_types
     if dataset_schema.is_homogeneous_with_labeled_edge_type:
         graph_edge_types = None
-    validate_ppr_traversal_filters(
+    validate_ppr_terminal_node_types(
         terminal_node_types=sampler_options.terminal_node_types,
-        excluded_edge_types=sampler_options.excluded_edge_types,
         graph_edge_types=graph_edge_types,
     )
     if isinstance(sampler_input, list):

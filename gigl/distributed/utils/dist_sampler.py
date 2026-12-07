@@ -129,7 +129,6 @@ def create_dist_sampler(
             typed_channel_ratios=sampler_options.typed_channel_ratios,
             include_sampled_edges=sampler_options.include_sampled_edges,
             terminal_node_types=sampler_options.terminal_node_types,
-            excluded_edge_types=sampler_options.excluded_edge_types,
             degree_tensors=degree_tensors,
         )
     else:
