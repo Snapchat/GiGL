@@ -416,7 +416,7 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                 self._get_traversable_edge_types(node_type, edge_types)
             )
         if self._excluded_edge_types:
-            logger.debug(
+            logger.info(
                 f"PPR excluded_edge_types: never walked {sorted(self._excluded_edge_types)}."
             )
         if self._terminal_node_types:
@@ -425,7 +425,7 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                 dropped_edge_types.extend(
                     self._node_type_to_edge_types.get(node_type, [])
                 )
-            logger.debug(
+            logger.info(
                 f"PPR terminal_node_types={sorted(self._terminal_node_types)}: dropped "
                 f"traversal edge types {sorted(dropped_edge_types)}."
             )
