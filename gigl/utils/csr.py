@@ -404,7 +404,8 @@ def build_csr_from_coo(
     logger.info(
         f"Built CSR for {num_edges:,} edges over {num_rows:,} rows "
         f"(indices {indices.numel() * indices.element_size() / 2**30:.1f} GiB as "
-        f"{indices.dtype}, indptr {indptr.numel() * indptr.element_size() / 2**30:.1f} GiB)"
+        f"{indices.dtype}, indptr {indptr.numel() * indptr.element_size() / 2**30:.1f} GiB as "
+        f"{indptr.dtype})"
     )
     return CsrBuildResult(indptr=indptr, indices=indices, edge_ids=edge_ids)
 

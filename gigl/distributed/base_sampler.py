@@ -187,6 +187,8 @@ class _GlobalIdNeighborSampler(NeighborSampler):
 
     Negative sampling and subgraph extraction read ``indptr`` without ``sample_one_hop``, so they
     raise when the topologies store only the owned rows.
+    They also raise when any topology stores int32 row pointers, which GLT's negative sampler and
+    subgraph operator do not read (see :func:`gigl.utils.csr.select_indptr_dtype`).
 
     Args:
         *args: Positional arguments of GLT's ``NeighborSampler``.
@@ -224,15 +226,31 @@ class _GlobalIdNeighborSampler(NeighborSampler):
         )
         return super().sample_one_hop(local_seeds, req_num, etype)
 
+    def _has_int32_row_pointers(self) -> bool:
+        """Whether any topology of the sampled graph stores int32 row pointers."""
+        if isinstance(self.graph, dict):
+            graphs = list(self.graph.values())
+        else:
+            graphs = [self.graph]
+        for graph in graphs:
+            if graph.topo.indptr.dtype == torch.int32:
+                return True
+        return False
+
     def lazy_init_neg_sampler(self) -> None:
         """Build GLT's negative sampler when negative sampling is on.
 
         Raises:
-            ValueError: If negative sampling is on and the topologies store only the owned rows.
+            ValueError: If negative sampling is on and the topologies store only the owned rows
+                or int32 row pointers.
         """
         if self.with_neg and self._is_range_partitioned_compact:
             raise ValueError(
                 "Negative sampling is not supported on a range-partitioned compact topology"
+            )
+        if self.with_neg and self._has_int32_row_pointers():
+            raise ValueError(
+                "Negative sampling is not supported on a topology with int32 row pointers"
             )
         super().lazy_init_neg_sampler()
 
@@ -240,11 +258,15 @@ class _GlobalIdNeighborSampler(NeighborSampler):
         """Build GLT's subgraph operator.
 
         Raises:
-            ValueError: If the topologies store only the owned rows.
+            ValueError: If the topologies store only the owned rows or int32 row pointers.
         """
         if self._is_range_partitioned_compact:
             raise ValueError(
                 "Subgraph extraction is not supported on a range-partitioned compact topology"
+            )
+        if self._has_int32_row_pointers():
+            raise ValueError(
+                "Subgraph extraction is not supported on a topology with int32 row pointers"
             )
         super().lazy_init_subgraph_op()
 

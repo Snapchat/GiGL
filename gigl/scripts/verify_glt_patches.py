@@ -14,9 +14,11 @@ WHY THIS EXISTS
 
     The unit tests in ``tests/unit/utils/glt_int32_indices_test.py`` (column ids) and
     ``tests/unit/utils/glt_int32_indptr_test.py`` (row pointers) cover the same ground in far
-    more detail, but they SKIP on an unpatched wheel by design -- GiGL's CI runs against the
-    released graphlearn_torch, where failing would be wrong. So the test suite cannot be the gate
-    for the image, and this script cannot be the detailed test. Both exist, deliberately.
+    more detail. They run against the patched wheel ``install_glt.sh`` builds, in CI as well, and
+    every ``CompactTopology`` graph needs that wheel. They cannot gate the image, though: the
+    image build runs this script before the test dependencies are installed. So the test suite
+    cannot be the gate for the image, and this script cannot be the detailed test. Both exist,
+    deliberately.
 
     Deliberately dependency-free (torch and graphlearn_torch only): it runs inside the image build
     before the rest of the repo's test dependencies are necessarily importable.
@@ -439,7 +441,8 @@ def verify_int32_indptr() -> bool:
     try:
         pywrap.CPUWeightedSampler(graph_int32_rows.graph_handler).sample(seeds, 2)
     except RuntimeError as error:
-        rejects = "int32" in str(error)
+        # The 0003 guard's wording, so the 0001 column-id rejection cannot satisfy this check.
+        rejects = "int32 row-pointer" in str(error)
     untaught_samplers_reject = _check(
         "int32 indptr: untaught samplers reject int32 rows loudly",
         rejects,

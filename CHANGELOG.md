@@ -15,7 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Store the compact CSR row pointers (`indptr`) as int32 when the partition's edge count for an edge type fits, in both
   the rank-local and the full-range row layout, halving the one array sized by the node-id range. Add
   `0003-glt-int32-indptr.patch` so the GLT build reads it; samplers it does not cover reject int32 rows with an error.
-  Anything that reads `Topology.indptr` must not assume int64 by @mkolodner-sc
+  Anything that reads `Topology.indptr` must not assume int64. GiGL's samplers raise `ValueError` when negative sampling
+  or subgraph extraction is requested on int32 row pointers by @mkolodner-sc
 
 ## [0.4.0] - Nov 19, 2026
 

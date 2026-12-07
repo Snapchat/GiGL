@@ -6,9 +6,9 @@ mirrors ``glt_int32_indices_test.py`` (the column-id half, from 0001) structural
 file's module docstring for why this lives in the suite rather than a probe script, and for the
 determinism trick that makes element-wise comparison possible.
 
-These tests SKIP when the installed graphlearn_torch has no int32-indptr support, so they pass on
-an unpatched wheel instead of failing confusingly; ``test_which_mode_this_wheel_runs_in`` records
-which mode ran, so a silently-unpatched image shows up as a skip and not as green.
+These tests need the patched wheel that ``install_glt.sh`` builds, as every ``CompactTopology``
+graph does. On an unpatched wheel ``test_the_installed_wheel_reads_int32_row_pointers`` fails
+first and names the missing patch.
 """
 
 import unittest
@@ -56,30 +56,16 @@ def _wheel_supports_int32_indptr() -> bool:
     return True
 
 
-_HAS_INT32_INDPTR = _wheel_supports_int32_indptr()
-_SKIP_REASON = "installed graphlearn_torch has no int32 indptr support: the CSR patch is not in this wheel"
-
-
 class Int32IndptrSupportTest(TestCase):
-    def test_which_mode_this_wheel_runs_in(self) -> None:
-        """Records whether the patch is present, so an all-skip run is self-explaining.
-
-        See ``glt_int32_indices_test.py``'s identically-named test: the same "suite ran nothing"
-        trap applies here. On an unpatched wheel every test in this file skips; the signal to
-        read is the skip COUNT, and ``gigl/scripts/verify_glt_patches.py`` is what actually gates
-        the image build.
-        """
-        if not _HAS_INT32_INDPTR:
-            self.skipTest(
-                "int32-indptr patch support absent: int32 row pointers rejected by the compiled "
-                "extension, so every parity test in this file skipped. Expected on a wheel that "
-                "predates the patch; NOT expected inside an image whose wheel install_glt.sh "
-                "built with gigl/scripts/patches/0003-glt-int32-indptr.patch."
-            )
-        self.assertTrue(_HAS_INT32_INDPTR)
+    def test_the_installed_wheel_reads_int32_row_pointers(self) -> None:
+        """Fails with a clear message when the wheel lacks the row-pointer patch."""
+        self.assertTrue(
+            _wheel_supports_int32_indptr(),
+            "The installed graphlearn_torch rejects int32 row pointers. Rebuild it with "
+            "install_glt.sh, which applies gigl/scripts/patches/0003-glt-int32-indptr.patch.",
+        )
 
 
-@unittest.skipUnless(_HAS_INT32_INDPTR, _SKIP_REASON)
 class Int32IndptrSamplingParityTest(TestCase):
     """The int32-row graph must sample IDENTICALLY to the int64 graph over the same CSR."""
 
@@ -172,7 +158,6 @@ class Int32IndptrSamplingParityTest(TestCase):
                 )
 
 
-@unittest.skipUnless(_HAS_INT32_INDPTR, _SKIP_REASON)
 class Int32IndptrRejectionTest(TestCase):
     """Paths NOT taught the int32 row-pointer layout must fail loudly, never sample wrongly.
 
@@ -236,7 +221,6 @@ class Int32IndptrRejectionTest(TestCase):
             graph.lazy_init()
 
 
-@unittest.skipUnless(_HAS_INT32_INDPTR, _SKIP_REASON)
 class Int32IndptrEmptyGraphTest(TestCase):
     """An edgeless rank is normal under range partitioning, and it still narrows to int32."""
 
@@ -272,7 +256,6 @@ def _build_compact_graph(
     return graph
 
 
-@unittest.skipUnless(_HAS_INT32_INDPTR, _SKIP_REASON)
 class RowLayoutSamplingParityTest(TestCase):
     """int32 and int64 indptr sample identically in the rank-local and the full-range row layout.
 
@@ -345,7 +328,6 @@ class RowLayoutSamplingParityTest(TestCase):
         self.assertEqual(int(outside_counts.sum()), 0)
 
 
-@unittest.skipUnless(_HAS_INT32_INDPTR, _SKIP_REASON)
 class UntaughtSamplerRejectionTest(TestCase):
     """Every CPU reader of the row pointer either supports int32 or rejects it with a clear error."""
 
@@ -405,7 +387,6 @@ class VerifyInt32IndptrGateTest(TestCase):
             self.assertNotEqual(verify_glt_patches.main(), 0)
         indptr_gate.assert_called_once()
 
-    @unittest.skipUnless(_HAS_INT32_INDPTR, _SKIP_REASON)
     def test_the_gate_passes_on_a_patched_wheel(self) -> None:
         self.assertTrue(verify_glt_patches.verify_int32_indptr())
 
