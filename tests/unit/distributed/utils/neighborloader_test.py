@@ -25,9 +25,9 @@ from gigl.distributed.utils.neighborloader import (
     strip_label_edges,
     strip_non_ppr_edge_types,
 )
-from gigl.src.common.types.graph_data import PPR_RELATION
 from gigl.types.graph import (
     DEFAULT_HOMOGENEOUS_EDGE_TYPE,
+    PPR_RELATION,
     FeatureInfo,
     FeatureQuantizationMetadata,
     message_passing_to_positive_label,

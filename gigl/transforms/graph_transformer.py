@@ -70,9 +70,9 @@ from torch_geometric.data import HeteroData
 from torch_geometric.typing import EdgeType, NodeType
 from torch_geometric.utils import to_torch_sparse_tensor
 
-from gigl.src.common.types.graph_data import PPR_RELATION
 from gigl.src.common.types.graph_data import EdgeType as GiGLEdgeType
 from gigl.transforms.sequence_layout import select_sequences
+from gigl.types.graph import PPR_RELATION
 
 TokenInputData = dict[str, Tensor]
 

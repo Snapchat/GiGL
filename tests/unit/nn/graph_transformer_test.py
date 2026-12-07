@@ -16,12 +16,8 @@ from gigl.nn.graph_transformer import (
     GraphTransformerEncoder,
     GraphTransformerEncoderLayer,
 )
-from gigl.src.common.types.graph_data import (
-    PPR_RELATION,
-    EdgeType,
-    NodeType,
-    Relation,
-)
+from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
+from gigl.types.graph import PPR_RELATION
 from tests.test_assets.test_case import TestCase
 
 

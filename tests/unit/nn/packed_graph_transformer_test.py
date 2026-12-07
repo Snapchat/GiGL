@@ -27,12 +27,7 @@ from gigl.nn.packed_attention import (
     per_pair_bias_num_cells,
     per_pair_bias_views,
 )
-from gigl.src.common.types.graph_data import (
-    PPR_RELATION,
-    EdgeType,
-    NodeType,
-    Relation,
-)
+from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
 from gigl.transforms.add_positional_encodings import AddHeteroHopDistanceEncoding
 from gigl.transforms.sequence_layout import (
     PackedLayout,
@@ -40,6 +35,7 @@ from gigl.transforms.sequence_layout import (
     pack_sequences,
 )
 from gigl.transforms.static_khop import KhopLayoutTooLargeError, khop_layout
+from gigl.types.graph import PPR_RELATION
 from tests.test_assets.test_case import TestCase
 
 _USER = NodeType("user")

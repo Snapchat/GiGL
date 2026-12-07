@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Final, NamedTuple, NewType
+from typing import NamedTuple, NewType
 
 from gigl.common.utils.func_tools import lru_cache
 
@@ -10,10 +10,6 @@ from gigl.common.utils.func_tools import lru_cache
 NodeId = NewType("NodeId", int)
 NodeType = NewType("NodeType", str)
 Relation = NewType("Relation", str)
-
-# The relation of the edges a PPR sampler emits, ``(seed_type, PPR_RELATION, neighbor_type)``: one edge per seed and
-# PPR-selected neighbor, carrying the PPR weight. The graph transformer reads its PPR sequences from these edges.
-PPR_RELATION: Final[Relation] = Relation("ppr")
 
 
 class EdgeUsageType(str, Enum):

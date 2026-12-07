@@ -10,12 +10,7 @@ from absl.testing import absltest
 from parameterized import param, parameterized
 from torch_geometric.data import HeteroData
 
-from gigl.src.common.types.graph_data import (
-    PPR_RELATION,
-    EdgeType,
-    NodeType,
-    Relation,
-)
+from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
 from gigl.transforms.graph_transformer import (
     _build_sequence_layout_from_ppr_edges,
     _get_k_hop_neighbors_sparse,
@@ -25,6 +20,7 @@ from gigl.transforms.graph_transformer import (
     lookup_csr_values_without_host_sync,
     tensors_to_graph_transformer_input,
 )
+from gigl.types.graph import PPR_RELATION
 from tests.test_assets.test_case import TestCase
 
 
