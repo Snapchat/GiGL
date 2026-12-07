@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- The CPU and CUDA images use jemalloc (`LD_PRELOAD` of the distro `libjemalloc2`, `MALLOC_CONF=background_thread:true`)
+  instead of glibc malloc, so GLT sampler worker processes return freed memory to the OS rather than growing for the
+  whole job. Set `LD_PRELOAD=` (empty) in the container environment to go back to glibc malloc. The Dataflow image is
+  unchanged by @kmontemayor2-sc
 - Sum degree tensors across edge types in place, one fixed-size int64 slice at a time, and pad the degree all-reduce
   input in int32 rather than int64, so each rank no longer builds full-size int64 copies of the degrees on the host.
   Degrees above the int32 max still saturate instead of wrapping by @mkolodner-sc
@@ -52,16 +56,33 @@ Some highlights:
   drops from ~7.25x one int64 edge array to ~3x by @dsaini2 in https://github.com/Snapchat/GiGL/pull/768
 - `GraphTransformerEncoder` runs supported configs on CUDA on packed tokens: k-hop sequences come from a fixed-shape
   layout (`gigl/transforms/static_khop.py`) and the layers run on one `[tokens, dim]` buffer with varlen attention
-  (`gigl/nn/packed_attention.py`), so there are no padding FLOPs. Supported configs use `khop` sequences, `anchor_only`
-  readout, relation modes `none`, no attention biases, `hop_distance` as the only anchor-based input, a head dim
-  divisible by 8, `hop_distance <= 4`, `attention_dropout_rate == 0`, and either value of `prioritize_hop_order`.
-  Everything else, CPU, and batches whose k-hop candidate set is too large keep the padded path; those batches are
-  counted and warned about on the 1st, 2nd, 4th, ... occurrence. Both paths give the same embeddings and gradients up to
-  float error, except that train-mode `dropout_rate` draws differ (same distribution). The packed path derives
-  `hop_distance` from the layout and ignores the batch attribute (it equals the directed `AddHeteroHopDistanceEncoding`
-  with the same sampling direction), but a batch that falls back to the padded path needs the attribute and raises
-  without it. A `khop` config now raises a `ValueError` at construction if its `hop_distance` embedding has
-  `hop_distance` or fewer entries by @kmontemayor2-sc
+  (`gigl/nn/packed_attention.py`), so there are no padding FLOPs. Supported configs use `khop` sequences with
+  `hop_distance <= 4`, or `ppr` sequences with `ppr_weight`, `ppr_relation_features` and sinusoidal sequence positions;
+  `anchor_only` or `anchor_neighbor_attention` readout (the default, so default-configured encoders now run packed on
+  CUDA), any `relation_attention_mode` (`none`, `edge_type_bilinear`, `edge_type_hgt`), any `relation_message_mode`, and
+  either value of `prioritize_hop_order`. PPR sequences come from the same builder as the padded path, so both paths see
+  the same tokens and the same `ppr_is_expanded` relation filter. Attention dropout in training runs SDPA per length
+  bucket (sequences sorted by length, buckets of 32/64/128/256 tokens) instead of the varlen kernel; outputs are
+  returned in anchor order. Anchor-relative attributes work as token inputs and as a per-key attention bias. Pairwise
+  attention biases, including the learned non-missing bias, are supported: they are built per length bucket (about a
+  third of the dense grid's cells on realistic batches) and run SDPA per bucket. At inference (no gradient), per-pair
+  biases run the varlen kernel once per length bucket with that bucket's bias, and a per-key-only bias runs the kernel
+  without widening the head dim. An attribute other than `hop_distance`, and every pairwise attention bias, is looked up
+  in its sparse CSR matrix, which reads a value back from the device and has data-dependent shapes; the PPR sequence
+  builder also reads values back. Such configs, and every `ppr` config, do not whole-encoder compile and have no fixed
+  host-sync count. Everything else, CPU, CUDA runs in a dtype other than float16, bfloat16 and float32, and batches
+  whose k-hop candidate set is too large keep the padded path; those batches are counted and warned about on the 1st,
+  2nd, 4th, ... occurrence. Both paths give the same embeddings and gradients up to float error, except that train-mode
+  `dropout_rate` and `attention_dropout_rate` draws differ (same distribution). Both paths read `hop_distance` from the
+  batch attribute. Without the attribute, a `khop` batch on the packed path derives it from the layout (it equals the
+  directed `AddHeteroHopDistanceEncoding` with the same sampling direction), but a batch that falls back to the padded
+  path raises. The relation message modes `edge_type_linear` and `edge_type_attention` aggregate per-relation messages
+  over the layout's edges with a fixed number of host syncs per forward, independent of the number of relations and
+  layers. With relation attention, each layer adds the per-edge relation scores to its own copy of the length-bucketed
+  per-pair bias and runs SDPA per bucket; the last `anchor_only` layer adds them to the per-key bias and runs the
+  kernel. The padded path's relation scoring no longer reads one host value per relation. A `khop` config now raises a
+  `ValueError` at construction if its `hop_distance` embedding has `hop_distance` or fewer entries. A `ppr` batch with
+  no anchors now returns an empty embedding on both the packed and padded paths instead of raising by @kmontemayor2-sc
 - Fetch every node or edge type that has features with one request per partition (`FusedFeatureStore` /
   `FusedDistFeature`), whether it has raw float features, packed quantized features, or both. Types with both stores
   used to need two requests per partition. The samplers register one feature lookup per entity kind instead of up to six
@@ -97,15 +118,17 @@ Some highlights:
   cost per message; `mpt_uv` splits each payload across 16 extra TCP connections, which is 2-5x faster for
   multi-megabyte payloads and about 25% slower per small message; `cma` copies the payload straight out of the sender's
   memory (same host only, needs ptrace access) and is faster than `basic` only for multi-megabyte payloads. Each value
-  is described at `SAMPLING_RPC_CHANNELS_ENV` in `gigl/distributed/constants.py`. Unset, the default equals
-  GraphLearn-Torch's (`mpt_uv,basic`). Use the same value on every node of a job. A bad value fails in the parent
-  process before workers are spawned for the colocated sampling producer and the graph-store sampling backend, and in
-  the process that initializes RPC (the `mp.spawn` child, or each loader worker at startup) for the dataset-building
-  process and the colocated loader worker. The colocated loader worker, the dataset-building process, the colocated
-  sampling producer and the graph-store sampling worker subprocesses honor the variable. The graph-store `init_server`
-  and `init_client` (which accept `is_dynamic`) and GraphLearn-Torch's own `init_server`/`init_client` keep
-  GraphLearn-Torch's `init_rpc` and its default channels; they still share `basic` with every other process. A unit test
-  hashes the upstream source so a GraphLearn-Torch upgrade that changes it is noticed
+  is described at `SAMPLING_RPC_CHANNELS_ENV` in `gigl/distributed/constants.py`. Unset, the default is `basic`
+  (GraphLearn-Torch's is `mpt_uv,basic`; set `GIGL_SAMPLING_RPC_CHANNELS=mpt_uv,basic` to use it). On an 80-machine
+  colocated inference workload `basic` was about 1.8x faster per batch than `mpt_uv` and used about 4x less sampler CPU.
+  Use the same value on every node of a job. A bad value fails in the parent process before workers are spawned for the
+  colocated sampling producer and the graph-store sampling backend, and in the process that initializes RPC (the
+  `mp.spawn` child, or each loader worker at startup) for the dataset-building process and the colocated loader worker.
+  The colocated loader worker, the dataset-building process, the colocated sampling producer and the graph-store
+  sampling worker subprocesses honor the variable. The graph-store `init_server` and `init_client` (which accept
+  `is_dynamic`) and GraphLearn-Torch's own `init_server`/`init_client` keep GraphLearn-Torch's `init_rpc` and its
+  channels (`mpt_uv,basic`); they still share `basic` with every other process. A unit test hashes the upstream source
+  so a GraphLearn-Torch upgrade that changes it is noticed
 - Route ids to partitions with one stable sort instead of a mask and two `masked_select` calls per partition, in the
   neighbor samplers' one-hop sampling and in `FusedDistFeature` remote lookups. GraphLearn-Torch's per-partition loop
   releases and reacquires the GIL in every torch op, so with many partitions it dominates the sampler's event-loop
@@ -199,10 +222,10 @@ Some highlights:
   atomic bitmap instead of two serial passes, because the extension is built without OpenMP and ATen's `parallel_for`
   would run serially. The count is the same and stays eager. GLT must be rebuilt (base images) to pick it up by
   @kmontemayor2-sc
-- The partitioners write each machine's node features and labels into a tensor allocated once, on disk when
-  `GIGL_TENSOR_SPILL_DIR` is set, instead of joining the received chunks with `torch.cat`. Range partitioning fills it
-  in node id order rather than sorting a joined copy; with spilling on, its peak anonymous memory drops from ~2x the
-  features to ~1.2x and the features stay on disk by @dsaini2 in https://github.com/Snapchat/GiGL/pull/825
+- `DistPartitioner` writes each machine's node features and labels into a tensor allocated once, on disk when
+  `GIGL_TENSOR_SPILL_DIR` is set, instead of joining the received chunks with `torch.cat`. It fills the tensor in node
+  id order rather than sorting a joined copy; with spilling on, its peak anonymous memory drops from ~2x the features to
+  ~1.2x and the features stay on disk by @dsaini2 in https://github.com/Snapchat/GiGL/pull/825
 
 ### Fixed
 
@@ -229,6 +252,10 @@ Some highlights:
 
 ### Removed
 
+- Remove `DistRangePartitioner`; `DistPartitioner` is now range-based, so the `partitioner_class` default of
+  `build_dataset` changes from a tensor-partition-book partitioner to a range-based one. Remove the
+  `should_use_range_partitioning` task-config argument, which is now ignored if set by @kmontemayor2-sc in
+  https://github.com/Snapchat/GiGL/pull/912
 - Remove all-to-all feature collection from the samplers; GiGL never enabled it, and the sampler no longer receives
   `use_all2all`; the sampling producers raise `ValueError` if `use_all2all` is set by @kmontemayor2-sc
 - Remove `GraphBackend`, `GnnModel`, and `GraphBuilderFactory`; instantiate `PygGraphBuilder()` directly, remove the
