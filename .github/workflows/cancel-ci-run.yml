@@ -36,10 +36,14 @@ jobs:
       run: |
         # The failed job usually completes a few seconds after the dispatch.
         # After 10 minutes, cancel the run anyway, so that the other jobs do not keep using capacity.
+        # JOB_NAME is the job key (github.job). It matches the API job name only while the job has no
+        # `name:` field and no matrix. If it does not match, the loop waits the full 10 minutes.
         for _ in $(seq 1 60); do
+          # The step runs with `bash -e`. Without `|| status=""`, one failed API call ends the script
+          # before the cancel, and the other jobs then run to the end.
           status="$(gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs" \
             --paginate \
-            --jq ".jobs[] | select(.name == \"${JOB_NAME}\") | .status")"
+            --jq ".jobs[] | select(.name == \"${JOB_NAME}\") | .status")" || status=""
           if [[ "${status}" == "completed" ]]; then
             break
           fi
@@ -47,7 +51,7 @@ jobs:
         done
         # Two failed jobs can both request a cancel, and the merge queue can also cancel the run
         # (on-merge-group-destroyed.yml). Do nothing if the run is already complete.
-        run_status="$(gh run view "${RUN_ID}" --json status --jq .status)"
+        run_status="$(gh run view "${RUN_ID}" --json status --jq .status)" || run_status=""
         if [[ "${run_status}" == "completed" ]]; then
           echo "Run ${RUN_ID} is already complete."
           exit 0
