@@ -155,9 +155,10 @@ def _output_as_lists(output: Any) -> Optional[tuple[list[int], list[int], list[i
 
 
 # The functions a hop calls to send a request to another partition: GLT's Python callee, and the native lookup's
-# TorchScript RPCs for one edge type and for several.
+# TorchScript RPC.
 _PYTHON_REQUEST_FUNCTIONS = ("rpc_request_async",)
-_NATIVE_REQUEST_FUNCTIONS = ("lookup_remote", "lookup_remote_multi")
+_NATIVE_REQUEST_FUNCTIONS = ("lookup_remote",)
+_DEFAULT_MAX_RPC_BYTES = base_sampler._MERGED_RPC_MAX_BYTES
 
 
 class _RpcCounter:
@@ -192,6 +193,11 @@ def _counting_requests() -> Iterator[_RpcCounter]:
             )
             stack.enter_context(mock.patch.object(base_sampler, function_name, counted))
         yield counter
+
+
+def _rpc_byte_budget(max_rpc_bytes: int) -> contextlib.AbstractContextManager[Any]:
+    """Sets the byte budget of one merged request or response while the block runs."""
+    return mock.patch.object(base_sampler, "_MERGED_RPC_MAX_BYTES", max_rpc_bytes)
 
 
 def _init_rpc(rank: int, master_port: int) -> None:
@@ -266,11 +272,12 @@ def _check_merged_matches_unmerged(
                     )
                     for edge_type, ids in frontier.items()
                 }
-            with _counting_requests() as merged_counter:
+            with (
+                _counting_requests() as merged_counter,
+                _rpc_byte_budget(max_rpc_bytes),
+            ):
                 merged = sampler.run_task(
-                    sampler._sample_one_hop_multi_etype(
-                        frontier, _NUM_NEIGHBORS, max_rpc_bytes
-                    )
+                    sampler._sample_one_hop_multi_etype(frontier, _NUM_NEIGHBORS)
                 )
             assert set(merged) == set(unmerged), scenario
             for edge_type in frontier:
@@ -314,11 +321,12 @@ def _check_native_merged_matches_python_merged(
                 ("native", native_sampler),
                 ("python", python_sampler),
             ):
-                with _counting_requests() as counters[name]:
+                with (
+                    _counting_requests() as counters[name],
+                    _rpc_byte_budget(max_rpc_bytes),
+                ):
                     outputs[name] = sampler.run_task(
-                        sampler._sample_one_hop_multi_etype(
-                            frontier, _NUM_NEIGHBORS, max_rpc_bytes
-                        )
+                        sampler._sample_one_hop_multi_etype(frontier, _NUM_NEIGHBORS)
                     )
             assert set(outputs["native"]) == set(outputs["python"]), scenario
             for edge_type in frontier:
@@ -329,10 +337,7 @@ def _check_native_merged_matches_python_merged(
                 )
             # The same number of RPCs, each over its own transport.
             assert counters["native"].num_requests == counters["python"].num_requests
-            assert set(counters["native"].function_names) <= {
-                "lookup_remote_multi",
-                "lookup_remote",
-            }
+            assert set(counters["native"].function_names) <= {"lookup_remote"}
             assert set(counters["python"].function_names) <= {"rpc_request_async"}
         barrier()
         native_sampler.shutdown_loop()
@@ -454,18 +459,32 @@ def _fetch_as_lists(
     }
 
 
+def _total_degree_tensors() -> dict[str, torch.Tensor]:
+    """Each node's out-degree summed over every edge type, as the PPR sampler's degree tensors hold it."""
+    degree_tensors: dict[str, torch.Tensor] = {
+        node_type: torch.zeros(_NUM_NODES_PER_TYPE, dtype=torch.int32)
+        for node_type in ("user", "item")
+    }
+    for edge_type, edge_index in _global_edge_indices().items():
+        degree_tensors[edge_type[0]] += torch.bincount(
+            edge_index[0], minlength=_NUM_NODES_PER_TYPE
+        ).to(torch.int32)
+    return degree_tensors
+
+
 def _check_ppr_fetch_merged_matches_unmerged(
-    rank: int, master_port: int, native: bool
+    rank: int, master_port: int, native: bool, max_rpc_bytes: int
 ) -> None:
-    """The PPR fetch returns the same neighbors, counts and edge ids merged and unmerged."""
+    """The PPR fetch returns the same neighbors, counts and edge ids merged and unmerged.
+
+    With the default budget the merged fetch sends one RPC per remote partition, carrying every edge type routed there;
+    with a tiny budget it sends one RPC per edge type, as the unmerged fetch does.
+    """
 
     def check() -> None:
         _init_rpc(rank, master_port)
         dataset = _partition_dataset(rank)
-        degree_tensors = {
-            node_type: torch.ones(_NUM_NODES_PER_TYPE, dtype=torch.int32)
-            for node_type in ("user", "item")
-        }
+        degree_tensors = _total_degree_tensors()
         environment = {NATIVE_NEIGHBOR_LOOKUP_ENV: "on" if native else "off"}
         with mock.patch.dict(os.environ, environment):
             samplers = [
@@ -481,8 +500,6 @@ def _check_ppr_fetch_merged_matches_unmerged(
                     num_neighbors_per_hop=_NUM_NEIGHBORS,
                     include_sampled_edges=True,
                     merge_edge_type_rpcs=merge,
-                    # 8 bytes forces one request per edge type, so splitting is exercised too.
-                    merge_edge_type_rpc_max_bytes=8 if merge else 512 * 1024 * 1024,
                 )
                 for merge in (False, True)
             ]
@@ -491,13 +508,22 @@ def _check_ppr_fetch_merged_matches_unmerged(
             sampler.start_loop()
         barrier()
         unmerged_sampler, merged_sampler = samplers
-        # Every degree is 1, so a reply is bounded by one neighbor per id, whatever the fan-out.
-        bound_ids = torch.tensor([0, 2, 4])
-        for num_nbr in (_NUM_NEIGHBORS, -1):
+        # The bound is sum(min(total degree, fan-out)), and it holds for each edge type's real reply.
+        bound_ids = torch.tensor([0, 1, 2])
+        user_degrees = degree_tensors["user"][bound_ids].to(torch.int64)
+        for num_nbr in (_NUM_NEIGHBORS, 1, -1):
             bound = merged_sampler._reply_neighbor_bound(
                 bound_ids, num_nbr, _USER_BUYS_ITEM
             )
-            assert bound == bound_ids.numel(), (num_nbr, bound)
+            capped = user_degrees if num_nbr < 0 else user_degrees.clamp(max=num_nbr)
+            assert bound == int(capped.sum()), (num_nbr, bound)
+        for edge_type in (_USER_BUYS_ITEM, _USER_FOLLOWS_USER):
+            reply = merged_sampler.run_task(
+                merged_sampler._sample_one_hop(bound_ids, -1, edge_type)
+            )
+            assert reply.nbr.numel() <= merged_sampler._reply_neighbor_bound(
+                bound_ids, -1, edge_type
+            ), edge_type
         for scenario, frontier in _frontiers(rank).items():
             # As in a real fetch round, only edge types with a non-empty frontier are requested.
             nodes_by_edge_type_id = {
@@ -507,15 +533,33 @@ def _check_ppr_fetch_merged_matches_unmerged(
             }
             if not nodes_by_edge_type_id:
                 continue
-            results = [
-                _fetch_as_lists(
-                    sampler.run_task(
-                        sampler._batch_fetch_neighbors(nodes_by_edge_type_id)
+            with _counting_requests() as unmerged_counter:
+                unmerged = _fetch_as_lists(
+                    unmerged_sampler.run_task(
+                        unmerged_sampler._batch_fetch_neighbors(nodes_by_edge_type_id)
                     )
                 )
-                for sampler in samplers
-            ]
-            assert results[0] == results[1], scenario
+            with (
+                _counting_requests() as merged_counter,
+                _rpc_byte_budget(max_rpc_bytes),
+            ):
+                merged = _fetch_as_lists(
+                    merged_sampler.run_task(
+                        merged_sampler._batch_fetch_neighbors(nodes_by_edge_type_id)
+                    )
+                )
+            assert merged == unmerged, scenario
+            has_remote_ids = any(
+                bool((ids % 2 != rank).any()) for ids in nodes_by_edge_type_id.values()
+            )
+            if max_rpc_bytes == _DEFAULT_MAX_RPC_BYTES:
+                expected_requests = 1 if has_remote_ids else 0
+            else:
+                expected_requests = unmerged_counter.num_requests
+            assert merged_counter.num_requests == expected_requests, (
+                f"{scenario}: {merged_counter.num_requests} merged vs "
+                f"{unmerged_counter.num_requests} unmerged requests"
+            )
         barrier()
         for sampler in samplers:
             sampler.shutdown_loop()
@@ -693,13 +737,6 @@ class SplitRequestsByByteBudgetTest(TestCase):
         )
 
 
-class MergeOptionsTest(TestCase):
-    def test_a_non_positive_byte_budget_raises(self) -> None:
-        for max_bytes in (0, -1):
-            with self.assertRaises(ValueError):
-                PPRSamplerOptions(merge_edge_type_rpc_max_bytes=max_bytes)
-
-
 class MergedHopTest(TestCase):
     """``_sample_one_hop_multi_etype`` on two partitions."""
 
@@ -722,7 +759,7 @@ class MergedHopTest(TestCase):
         }
         mp.spawn(
             _check_merged_matches_unmerged,
-            args=(get_free_port(), native, 512 * 1024 * 1024, expected_requests),
+            args=(get_free_port(), native, _DEFAULT_MAX_RPC_BYTES, expected_requests),
             nprocs=2,
         )
 
@@ -745,7 +782,7 @@ class MergedHopTest(TestCase):
 
     @parameterized.expand(
         [
-            param("default_budget", max_rpc_bytes=512 * 1024 * 1024),
+            param("default_budget", max_rpc_bytes=_DEFAULT_MAX_RPC_BYTES),
             param("one_request_per_edge_type", max_rpc_bytes=1),
         ]
     )
@@ -794,16 +831,26 @@ class MergedHopTest(TestCase):
 class PprMergedFetchTest(TestCase):
     @parameterized.expand(
         [
-            param("native_lookup", native=True),
-            param("python_callee", native=False),
+            param(
+                "native_default_budget",
+                native=True,
+                max_rpc_bytes=_DEFAULT_MAX_RPC_BYTES,
+            ),
+            param("native_tiny_budget", native=True, max_rpc_bytes=1),
+            param(
+                "python_default_budget",
+                native=False,
+                max_rpc_bytes=_DEFAULT_MAX_RPC_BYTES,
+            ),
+            param("python_tiny_budget", native=False, max_rpc_bytes=1),
         ]
     )
     def test_the_ppr_fetch_returns_the_same_tensors_merged_and_unmerged(
-        self, _name: str, native: bool
+        self, _name: str, native: bool, max_rpc_bytes: int
     ) -> None:
         mp.spawn(
             _check_ppr_fetch_merged_matches_unmerged,
-            args=(get_free_port(), native),
+            args=(get_free_port(), native, max_rpc_bytes),
             nprocs=2,
         )
 

@@ -26,7 +26,6 @@ from graphlearn_torch.utils import merge_dict, reverse_edge_type
 from jaxtyping import Int32
 
 from gigl.distributed.base_sampler import BaseDistNeighborSampler
-from gigl.distributed.sampler_options import DEFAULT_MERGE_EDGE_TYPE_RPC_MAX_BYTES
 from gigl.distributed.utils.dist_typed_sampler import (
     TypedPPRChannelKey,
     TypedPPRChannelTraversalMaps,
@@ -239,9 +238,6 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             every edge type's frontier, instead of one RPC per (edge type, remote partition).
             Same sampling distribution; identical neighbors when ``num_neighbors_per_hop`` is at
             least every frontier node's degree. See ``PPRSamplerOptions.merge_edge_type_rpcs``.
-        merge_edge_type_rpc_max_bytes: Byte budget of one merged request or response; larger
-            requests are split. Must be positive. See
-            ``PPRSamplerOptions.merge_edge_type_rpc_max_bytes``.
     """
 
     def __init__(
@@ -260,7 +256,6 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         typed_channel_ratios: Optional[dict[TypedPPRChannelKey, float]] = None,
         include_sampled_edges: bool = False,
         merge_edge_type_rpcs: bool = False,
-        merge_edge_type_rpc_max_bytes: int = DEFAULT_MERGE_EDGE_TYPE_RPC_MAX_BYTES,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -275,13 +270,7 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         self._num_neighbors_per_hop = num_neighbors_per_hop
         self._max_fetch_iterations = max_fetch_iterations
         self._include_sampled_edges = include_sampled_edges
-        if merge_edge_type_rpc_max_bytes <= 0:
-            raise ValueError(
-                "merge_edge_type_rpc_max_bytes must be positive, got "
-                f"{merge_edge_type_rpc_max_bytes}."
-            )
         self._merge_edge_type_rpcs = merge_edge_type_rpcs
-        self._merge_edge_type_rpc_max_bytes = merge_edge_type_rpc_max_bytes
 
         # Build mapping from node type to edge types that can be traversed from that node type.
         self._node_type_to_edge_types: dict[NodeType, list[EdgeType]] = defaultdict(
@@ -487,7 +476,6 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         outputs = await self._sample_one_hop_multi_etype(
             srcs_by_rpc_edge_type,
             self._num_neighbors_per_hop,
-            self._merge_edge_type_rpc_max_bytes,
         )
         fetched: dict[int, NeighborFetchTensors] = {}
         for edge_type_id, nodes in nodes_by_edge_type_id.items():

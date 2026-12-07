@@ -11,10 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Add `PPRSamplerOptions.merge_edge_type_rpcs`, which sends one RPC per remote partition per PPR fetch round, carrying
   every edge type's frontier, instead of one RPC per edge type and partition. The sampling distribution is unchanged,
   and neighbors, counts and edge ids are identical when `num_neighbors_per_hop` covers every frontier node's degree. A
-  partition's request is split across several RPCs when its estimated request or response would exceed
-  `merge_edge_type_rpc_max_bytes` (512 MiB by default); the response estimate uses the PPR degree tensors. With the
-  native neighbor lookup on, a merged request is a TorchScript RPC that runs the C++ lookup once per edge type; with
-  `GIGL_NATIVE_NEIGHBOR_LOOKUP=off` it is a Python callee that delegates to GLT's by @mkolodner-sc
+  partition's request is split across several RPCs when its estimated request or response would exceed 512 MiB; the
+  response estimate uses the PPR degree tensors. With the native neighbor lookup on, a request is a TorchScript RPC
+  that runs the C++ lookup once per edge type; with `GIGL_NATIVE_NEIGHBOR_LOOKUP=off` it is a Python callee that
+  delegates to GLT's. Single-edge-type hops (k-hop sampling, and PPR with merging off) send the same request with one
+  edge type, so every remote one-hop lookup uses one code path by @mkolodner-sc
 
 ### Changed
 
