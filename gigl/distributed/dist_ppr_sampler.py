@@ -26,6 +26,7 @@ from graphlearn_torch.utils import merge_dict, reverse_edge_type
 from jaxtyping import Int32
 
 from gigl.distributed.base_sampler import BaseDistNeighborSampler
+from gigl.distributed.constants import resolve_ppr_merge_edge_type_rpcs
 from gigl.distributed.utils.dist_typed_sampler import (
     TypedPPRChannelKey,
     TypedPPRChannelTraversalMaps,
@@ -234,10 +235,6 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             original graph edges alongside virtual PPR edges. The sampler emits
             original edges from adjacency rows fetched while running PPR and whose
             source and destination are both in the final PPR-selected node set.
-        merge_edge_type_rpcs: Send one RPC per remote partition per fetch round, carrying
-            every edge type's frontier, instead of one RPC per (edge type, remote partition).
-            Same sampling distribution; identical neighbors when ``num_neighbors_per_hop`` is at
-            least every frontier node's degree. See ``PPRSamplerOptions.merge_edge_type_rpcs``.
     """
 
     def __init__(
@@ -255,7 +252,6 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         max_fetch_iterations: Optional[int] = None,
         typed_channel_ratios: Optional[dict[TypedPPRChannelKey, float]] = None,
         include_sampled_edges: bool = False,
-        merge_edge_type_rpcs: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -270,7 +266,8 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         self._num_neighbors_per_hop = num_neighbors_per_hop
         self._max_fetch_iterations = max_fetch_iterations
         self._include_sampled_edges = include_sampled_edges
-        self._merge_edge_type_rpcs = merge_edge_type_rpcs
+        # One RPC per remote partition per fetch round unless GIGL_PPR_MERGE_EDGE_TYPE_RPCS=off.
+        self._merge_edge_type_rpcs = resolve_ppr_merge_edge_type_rpcs()
 
         # Build mapping from node type to edge types that can be traversed from that node type.
         self._node_type_to_edge_types: dict[NodeType, list[EdgeType]] = defaultdict(

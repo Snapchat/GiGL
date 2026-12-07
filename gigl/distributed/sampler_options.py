@@ -157,18 +157,6 @@ class PPRSamplerOptions:
             seed-to-PPR-neighbor ``edge_index`` rows with PPR weights rather than
             an induced message-passing subgraph:
             https://pytorch-geometric.readthedocs.io/en/2.5.3/_modules/torch_geometric/utils/ppr.html
-        merge_edge_type_rpcs: Throughput option. When ``True``, each PPR fetch round sends one
-            RPC per remote partition carrying the frontier of every edge type, instead of one RPC
-            per (edge type, remote partition).
-            The server runs the same per-edge-type one-hop lookups, and the client stitches each
-            edge type's result as the unmerged path does, so the sampling distribution is unchanged.
-            Neighbors, counts and edge ids are identical when ``num_neighbors_per_hop`` is at least
-            every frontier node's degree (exhaustive sampling). Below that, both paths draw a random
-            subset, and the draws differ because the server runs the edge types of a merged request
-            one after another on one RPC thread instead of on several.
-            Ranks may use different values: every rank can serve merged requests.
-            A request whose estimated size would exceed a fixed safety bound (512 MiB, well below
-            TensorPipe's 2 GiB tensor limit) is split, in order, across several RPCs.
     """
 
     alpha: float = 0.5
@@ -179,7 +167,6 @@ class PPRSamplerOptions:
     max_fetch_iterations: Optional[int] = None
     typed_channel_ratios: Optional[dict[TypedPPRChannelKey, float]] = None
     include_sampled_edges: bool = False
-    merge_edge_type_rpcs: bool = False
 
 
 SamplerOptions = Union[KHopNeighborSamplerOptions, PPRSamplerOptions]

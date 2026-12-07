@@ -31,7 +31,11 @@ from gigl.distributed.base_sampler import (
     BaseDistNeighborSampler,
     _split_requests_by_byte_budget,
 )
-from gigl.distributed.constants import NATIVE_NEIGHBOR_LOOKUP_ENV
+from gigl.distributed.constants import (
+    NATIVE_NEIGHBOR_LOOKUP_ENV,
+    PPR_MERGE_EDGE_TYPE_RPCS_ENV,
+    resolve_ppr_merge_edge_type_rpcs,
+)
 from gigl.distributed.dist_dataset import DistDataset
 from gigl.distributed.dist_ppr_sampler import DistPPRNeighborSampler
 from gigl.distributed.distributed_neighborloader import DistNeighborLoader
@@ -485,29 +489,34 @@ def _check_ppr_fetch_merged_matches_unmerged(
         _init_rpc(rank, master_port)
         dataset = _partition_dataset(rank)
         degree_tensors = _total_degree_tensors()
-        environment = {NATIVE_NEIGHBOR_LOOKUP_ENV: "on" if native else "off"}
-        with mock.patch.dict(os.environ, environment):
-            samplers = [
-                DistPPRNeighborSampler(
-                    data=dataset,
-                    num_neighbors={
-                        edge_type: [_NUM_NEIGHBORS] for edge_type in _EDGE_TYPES
-                    },
-                    with_edge=True,
-                    concurrency=1,
-                    device=torch.device("cpu"),
-                    degree_tensors=degree_tensors,
-                    num_neighbors_per_hop=_NUM_NEIGHBORS,
-                    include_sampled_edges=True,
-                    merge_edge_type_rpcs=merge,
+        samplers: list[DistPPRNeighborSampler] = []
+        for merge in (False, True):
+            environment = {
+                NATIVE_NEIGHBOR_LOOKUP_ENV: "on" if native else "off",
+                PPR_MERGE_EDGE_TYPE_RPCS_ENV: "on" if merge else "off",
+            }
+            with mock.patch.dict(os.environ, environment):
+                samplers.append(
+                    DistPPRNeighborSampler(
+                        data=dataset,
+                        num_neighbors={
+                            edge_type: [_NUM_NEIGHBORS] for edge_type in _EDGE_TYPES
+                        },
+                        with_edge=True,
+                        concurrency=1,
+                        device=torch.device("cpu"),
+                        degree_tensors=degree_tensors,
+                        num_neighbors_per_hop=_NUM_NEIGHBORS,
+                        include_sampled_edges=True,
+                    )
                 )
-                for merge in (False, True)
-            ]
         for sampler in samplers:
             assert sampler._native_neighbor_lookup == native
             sampler.start_loop()
         barrier()
         unmerged_sampler, merged_sampler = samplers
+        assert merged_sampler._merge_edge_type_rpcs
+        assert not unmerged_sampler._merge_edge_type_rpcs
         # The bound is sum(min(total degree, fan-out)), and it holds for each edge type's real reply.
         bound_ids = torch.tensor([0, 1, 2])
         user_degrees = degree_tensors["user"][bound_ids].to(torch.int64)
@@ -585,7 +594,7 @@ def _flatten_batch(datum: Any) -> dict[str, torch.Tensor]:
 
 
 def _run_ppr_loader(_: int, hetero: bool, typed: bool) -> None:
-    """On one partition, the PPR loader's batches do not depend on ``merge_edge_type_rpcs``.
+    """On one partition, the PPR loader's batches do not depend on ``GIGL_PPR_MERGE_EDGE_TYPE_RPCS``.
 
     Batches arrive in no fixed order and forward push scores differ in the last bits between runs, so batches
     are matched by seed and scores by tolerance; every other tensor must be equal.
@@ -616,24 +625,28 @@ def _run_ppr_loader(_: int, hetero: bool, typed: bool) -> None:
         seed_key = "batch"
     batches_by_flag: dict[bool, dict[int, dict[str, torch.Tensor]]] = {}
     for merge_edge_type_rpcs in (False, True):
-        loader = DistNeighborLoader(
-            dataset=dataset,
-            input_nodes=input_nodes,
-            num_neighbors=[],
-            sampler_options=PPRSamplerOptions(
-                eps=1e-6,
-                max_ppr_nodes=3,
-                typed_channel_ratios=typed_channel_ratios,
-                include_sampled_edges=hetero,
-                merge_edge_type_rpcs=merge_edge_type_rpcs,
-            ),
-            pin_memory_device=torch.device("cpu"),
-            batch_size=1,
-        )
-        batches_by_flag[merge_edge_type_rpcs] = {
-            int(flat[seed_key][0]): flat
-            for flat in (_flatten_batch(datum) for datum in loader)
+        environment = {
+            PPR_MERGE_EDGE_TYPE_RPCS_ENV: "on" if merge_edge_type_rpcs else "off"
         }
+        # Sampling workers read the variable when they build their samplers, so it stays set while the loader runs.
+        with mock.patch.dict(os.environ, environment):
+            loader = DistNeighborLoader(
+                dataset=dataset,
+                input_nodes=input_nodes,
+                num_neighbors=[],
+                sampler_options=PPRSamplerOptions(
+                    eps=1e-6,
+                    max_ppr_nodes=3,
+                    typed_channel_ratios=typed_channel_ratios,
+                    include_sampled_edges=hetero,
+                ),
+                pin_memory_device=torch.device("cpu"),
+                batch_size=1,
+            )
+            batches_by_flag[merge_edge_type_rpcs] = {
+                int(flat[seed_key][0]): flat
+                for flat in (_flatten_batch(datum) for datum in loader)
+            }
     unmerged, merged = batches_by_flag[False], batches_by_flag[True]
     assert len(unmerged) == len(input_nodes[1] if hetero else input_nodes)
     assert set(unmerged) == set(merged)
@@ -735,6 +748,16 @@ class SplitRequestsByByteBudgetTest(TestCase):
             _split_requests_by_byte_budget(sizes, bounds, with_edge, max_bytes),
             expected,
         )
+
+
+class MergeEnvironmentVariableTest(TestCase):
+    def test_merging_is_on_unless_turned_off(self) -> None:
+        for value, expected in (("", True), ("on", True), ("OFF", False)):
+            with mock.patch.dict(os.environ, {PPR_MERGE_EDGE_TYPE_RPCS_ENV: value}):
+                self.assertEqual(resolve_ppr_merge_edge_type_rpcs(), expected, value)
+        with mock.patch.dict(os.environ, {PPR_MERGE_EDGE_TYPE_RPCS_ENV: "sometimes"}):
+            with self.assertRaises(ValueError):
+                resolve_ppr_merge_edge_type_rpcs()
 
 
 class MergedHopTest(TestCase):

@@ -582,7 +582,7 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         rpc_subgraph_callee = RpcSubGraphCallee(self.sampler, self.device)
         self.rpc_subgraph_callee_id = rpc_register(rpc_subgraph_callee)
         # Registered after the GLT callees, on every rank in the same order, whether or not it is used, so a rank
-        # serves merged requests whatever its own ``merge_edge_type_rpcs`` setting is.
+        # serves merged requests whatever its own ``GIGL_PPR_MERGE_EDGE_TYPE_RPCS`` setting is.
         self.rpc_multi_etype_callee_id = rpc_register(
             _RpcMultiEdgeTypeSamplingCallee(rpc_sample_callee)
         )
