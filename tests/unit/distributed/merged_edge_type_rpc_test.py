@@ -199,46 +199,29 @@ def _init_rpc(rank: int, master_port: int) -> None:
     init_rpc(master_addr="127.0.0.1", master_port=master_port, num_rpc_threads=4)
 
 
-def _build_sampler(
-    rank: int, native: bool, rank_cannot_serve: Optional[int] = None
-) -> BaseDistNeighborSampler:
+def _build_sampler(rank: int, native: bool) -> BaseDistNeighborSampler:
     """A started sampler on the CPU with the native neighbor lookup switched on or off for its construction.
 
-    Constructing a sampler is a collective, so every rank must build the same samplers in the same order. With
-    ``rank_cannot_serve`` set, that rank fails to register its CSR, as a rank with a GPU sampler would.
+    Constructing a sampler is a collective, so every rank must build the same samplers in the same order.
     """
     environment = {NATIVE_NEIGHBOR_LOOKUP_ENV: "on" if native else "off"}
-    cannot_serve = mock.patch.object(
-        base_sampler, "register_partition_csr", return_value=False
-    )
     with mock.patch.dict(os.environ, environment):
-        if rank == rank_cannot_serve:
-            cannot_serve.start()
-        try:
-            sampler = BaseDistNeighborSampler(
-                data=_partition_dataset(rank),
-                num_neighbors={
-                    edge_type: [_NUM_NEIGHBORS] for edge_type in _EDGE_TYPES
-                },
-                with_edge=True,
-                concurrency=1,
-                device=torch.device("cpu"),
-            )
-        finally:
-            if rank == rank_cannot_serve:
-                cannot_serve.stop()
+        sampler = BaseDistNeighborSampler(
+            data=_partition_dataset(rank),
+            num_neighbors={edge_type: [_NUM_NEIGHBORS] for edge_type in _EDGE_TYPES},
+            with_edge=True,
+            concurrency=1,
+            device=torch.device("cpu"),
+        )
     sampler.start_loop()
     return sampler
 
 
 def _start_sampler(
-    rank: int,
-    master_port: int,
-    native: bool,
-    rank_cannot_serve: Optional[int] = None,
+    rank: int, master_port: int, native: bool
 ) -> BaseDistNeighborSampler:
     _init_rpc(rank, master_port)
-    sampler = _build_sampler(rank, native, rank_cannot_serve)
+    sampler = _build_sampler(rank, native)
     barrier()
     return sampler
 
@@ -263,20 +246,17 @@ def _check_merged_matches_unmerged(
     native: bool,
     max_rpc_bytes: int,
     expected_requests: dict[str, Optional[int]],
-    rank_cannot_serve: Optional[int] = None,
 ) -> None:
     """Merged and unmerged hops agree for every scenario, and the merged hop sends the expected RPCs.
 
-    ``native`` is the setting of ``GIGL_NATIVE_NEIGHBOR_LOOKUP``. The hops must use the native lookup only when it is
-    on and every rank can serve it.
+    ``native`` is the setting of ``GIGL_NATIVE_NEIGHBOR_LOOKUP``.
     """
 
     def check() -> None:
-        sampler = _start_sampler(rank, master_port, native, rank_cannot_serve)
-        uses_native_lookup = native and rank_cannot_serve is None
-        assert sampler._native_neighbor_lookup == uses_native_lookup
+        sampler = _start_sampler(rank, master_port, native)
+        assert sampler._native_neighbor_lookup == native
         expected_functions = set(_PYTHON_REQUEST_FUNCTIONS)
-        if uses_native_lookup:
+        if native:
             expected_functions = set(_NATIVE_REQUEST_FUNCTIONS)
         for scenario, frontier in _frontiers(rank).items():
             with _counting_requests() as unmerged_counter:
@@ -414,6 +394,52 @@ def _check_failed_remote_call_raises(
     _run_with_timeout(check)
 
 
+def _true_neighbors(edge_type: EdgeType) -> dict[int, list[int]]:
+    """Every source node's out-neighbors along ``edge_type`` in the full graph."""
+    neighbors: dict[int, list[int]] = {}
+    edge_index = _global_edge_indices()[edge_type]
+    for source, destination in edge_index.t().tolist():
+        neighbors.setdefault(source, []).append(destination)
+    return neighbors
+
+
+def _check_capped_fanout_merged_hop(rank: int, master_port: int, native: bool) -> None:
+    """With a fan-out below some degrees, a merged hop returns valid samples: the right counts, true neighbors.
+
+    Draws are random, so merged and unmerged hops need not return the same neighbors; only their counts must agree.
+    """
+
+    def check() -> None:
+        sampler = _start_sampler(rank, master_port, native)
+        frontier = _frontiers(rank)["mixed_local_and_remote"]
+        num_nbr = 1
+        merged = sampler.run_task(
+            sampler._sample_one_hop_multi_etype(frontier, num_nbr)
+        )
+        for edge_type, ids in frontier.items():
+            unmerged = sampler.run_task(
+                sampler._sample_one_hop(ids, num_nbr, edge_type)
+            )
+            output = merged[edge_type]
+            assert output.nbr_num.tolist() == unmerged.nbr_num.tolist(), edge_type
+            true_neighbors = _true_neighbors(edge_type)
+            offset = 0
+            for source, count in zip(ids.tolist(), output.nbr_num.tolist()):
+                expected_count = min(len(true_neighbors.get(source, [])), num_nbr)
+                assert count == expected_count, (edge_type, source)
+                sampled = output.nbr[offset : offset + count].tolist()
+                assert set(sampled) <= set(true_neighbors.get(source, [])), (
+                    edge_type,
+                    source,
+                )
+                offset += count
+        barrier()
+        sampler.shutdown_loop()
+        shutdown_rpc()
+
+    _run_with_timeout(check)
+
+
 def _fetch_as_lists(
     fetched: dict[int, Any],
 ) -> dict[int, tuple[list[int], list[int], list[int], Optional[list[int]]]]:
@@ -465,6 +491,13 @@ def _check_ppr_fetch_merged_matches_unmerged(
             sampler.start_loop()
         barrier()
         unmerged_sampler, merged_sampler = samplers
+        # Every degree is 1, so a reply is bounded by one neighbor per id, whatever the fan-out.
+        bound_ids = torch.tensor([0, 2, 4])
+        for num_nbr in (_NUM_NEIGHBORS, -1):
+            bound = merged_sampler._reply_neighbor_bound(
+                bound_ids, num_nbr, _USER_BUYS_ITEM
+            )
+            assert bound == bound_ids.numel(), (num_nbr, bound)
         for scenario, frontier in _frontiers(rank).items():
             # As in a real fetch round, only edge types with a non-empty frontier are requested.
             nodes_by_edge_type_id = {
@@ -578,7 +611,7 @@ class SplitRequestsByByteBudgetTest(TestCase):
             param(
                 "requests_that_fit_the_budget_are_one_group",
                 sizes=[2, 3, 1],
-                num_nbr=2,
+                bounds=[4, 6, 2],
                 with_edge=False,
                 max_bytes=10_000,
                 expected=[[0, 1, 2]],
@@ -587,7 +620,7 @@ class SplitRequestsByByteBudgetTest(TestCase):
                 "a_request_that_crosses_the_budget_starts_a_new_group",
                 # 8 bytes per id; with no neighbors the response is one count per id, also 8 bytes.
                 sizes=[2, 1, 3],
-                num_nbr=0,
+                bounds=[0, 0, 0],
                 with_edge=False,
                 max_bytes=24,
                 expected=[[0, 1], [2]],
@@ -596,7 +629,7 @@ class SplitRequestsByByteBudgetTest(TestCase):
                 "the_response_estimate_splits_even_when_the_requests_fit",
                 # One id answers with 1 count + 4 neighbors = 5 int64s = 40 bytes.
                 sizes=[1, 1, 1],
-                num_nbr=4,
+                bounds=[4, 4, 4],
                 with_edge=False,
                 max_bytes=80,
                 expected=[[0, 1], [2]],
@@ -605,31 +638,40 @@ class SplitRequestsByByteBudgetTest(TestCase):
                 "edge_ids_double_the_neighbors_in_the_response_estimate",
                 # One id answers with 1 + 4 * 2 = 9 int64s = 72 bytes.
                 sizes=[1, 1],
-                num_nbr=4,
+                bounds=[4, 4],
                 with_edge=True,
                 max_bytes=100,
                 expected=[[0], [1]],
             ),
             param(
+                "a_small_neighbor_bound_keeps_large_requests_together",
+                # 10 ids with 10 neighbors in total: 20 int64s = 160 bytes each.
+                sizes=[10, 10],
+                bounds=[10, 10],
+                with_edge=False,
+                max_bytes=320,
+                expected=[[0, 1]],
+            ),
+            param(
                 "a_request_over_the_budget_is_its_own_group",
                 sizes=[1, 100, 1],
-                num_nbr=0,
+                bounds=[0, 0, 0],
                 with_edge=False,
                 max_bytes=64,
                 expected=[[0], [1], [2]],
             ),
             param(
-                "all_neighbors_has_no_bound_so_each_request_is_its_own_group",
-                sizes=[1, 1, 1],
-                num_nbr=-1,
+                "an_unbounded_request_is_its_own_group",
+                sizes=[1, 1, 1, 1],
+                bounds=[0, None, 0, 0],
                 with_edge=False,
                 max_bytes=10_000,
-                expected=[[0], [1], [2]],
+                expected=[[0], [1], [2, 3]],
             ),
             param(
                 "no_requests_give_no_groups",
                 sizes=[],
-                num_nbr=2,
+                bounds=[],
                 with_edge=False,
                 max_bytes=10,
                 expected=[],
@@ -640,16 +682,22 @@ class SplitRequestsByByteBudgetTest(TestCase):
         self,
         _name: str,
         sizes: list[int],
-        num_nbr: int,
+        bounds: list[Optional[int]],
         with_edge: bool,
         max_bytes: int,
         expected: list[list[int]],
     ) -> None:
-        request_ids = [torch.zeros(size, dtype=torch.long) for size in sizes]
         self.assertEqual(
-            _split_requests_by_byte_budget(request_ids, num_nbr, with_edge, max_bytes),
+            _split_requests_by_byte_budget(sizes, bounds, with_edge, max_bytes),
             expected,
         )
+
+
+class MergeOptionsTest(TestCase):
+    def test_a_non_positive_byte_budget_raises(self) -> None:
+        for max_bytes in (0, -1):
+            with self.assertRaises(ValueError):
+                PPRSamplerOptions(merge_edge_type_rpc_max_bytes=max_bytes)
 
 
 class MergedHopTest(TestCase):
@@ -707,6 +755,21 @@ class MergedHopTest(TestCase):
         mp.spawn(
             _check_native_merged_matches_python_merged,
             args=(get_free_port(), max_rpc_bytes),
+            nprocs=2,
+        )
+
+    @parameterized.expand(
+        [
+            param("native_lookup", native=True),
+            param("python_callee", native=False),
+        ]
+    )
+    def test_a_merged_hop_below_the_degree_returns_valid_samples(
+        self, _name: str, native: bool
+    ) -> None:
+        mp.spawn(
+            _check_capped_fanout_merged_hop,
+            args=(get_free_port(), native),
             nprocs=2,
         )
 

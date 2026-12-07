@@ -25,10 +25,8 @@ from graphlearn_torch.typing import EdgeType, NodeType
 from graphlearn_torch.utils import merge_dict, reverse_edge_type
 from jaxtyping import Int32
 
-from gigl.distributed.base_sampler import (
-    DEFAULT_MERGED_RPC_MAX_BYTES,
-    BaseDistNeighborSampler,
-)
+from gigl.distributed.base_sampler import BaseDistNeighborSampler
+from gigl.distributed.sampler_options import DEFAULT_MERGE_EDGE_TYPE_RPC_MAX_BYTES
 from gigl.distributed.utils.dist_typed_sampler import (
     TypedPPRChannelKey,
     TypedPPRChannelTraversalMaps,
@@ -239,9 +237,11 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             source and destination are both in the final PPR-selected node set.
         merge_edge_type_rpcs: Send one RPC per remote partition per fetch round, carrying
             every edge type's frontier, instead of one RPC per (edge type, remote partition).
-            Output-identical; see ``PPRSamplerOptions.merge_edge_type_rpcs``.
+            Same sampling distribution; identical neighbors when ``num_neighbors_per_hop`` is at
+            least every frontier node's degree. See ``PPRSamplerOptions.merge_edge_type_rpcs``.
         merge_edge_type_rpc_max_bytes: Byte budget of one merged request or response; larger
-            requests are split. See ``PPRSamplerOptions.merge_edge_type_rpc_max_bytes``.
+            requests are split. Must be positive. See
+            ``PPRSamplerOptions.merge_edge_type_rpc_max_bytes``.
     """
 
     def __init__(
@@ -260,7 +260,7 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         typed_channel_ratios: Optional[dict[TypedPPRChannelKey, float]] = None,
         include_sampled_edges: bool = False,
         merge_edge_type_rpcs: bool = False,
-        merge_edge_type_rpc_max_bytes: int = DEFAULT_MERGED_RPC_MAX_BYTES,
+        merge_edge_type_rpc_max_bytes: int = DEFAULT_MERGE_EDGE_TYPE_RPC_MAX_BYTES,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -275,6 +275,11 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         self._num_neighbors_per_hop = num_neighbors_per_hop
         self._max_fetch_iterations = max_fetch_iterations
         self._include_sampled_edges = include_sampled_edges
+        if merge_edge_type_rpc_max_bytes <= 0:
+            raise ValueError(
+                "merge_edge_type_rpc_max_bytes must be positive, got "
+                f"{merge_edge_type_rpc_max_bytes}."
+            )
         self._merge_edge_type_rpcs = merge_edge_type_rpcs
         self._merge_edge_type_rpc_max_bytes = merge_edge_type_rpc_max_bytes
 
@@ -436,36 +441,64 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             else edge_type
         )
 
+    def _reply_neighbor_bound(
+        self,
+        ids: torch.Tensor,
+        num_nbr: int,
+        etype: Optional[EdgeType],
+    ) -> Optional[int]:
+        """Bounds a one-hop reply by ``sum(min(degree, num_nbr))`` over ``ids``, using the PPR degree tensors.
+
+        A node's total degree bounds its neighbors along any one edge type, so the bound holds per edge type. It is
+        far tighter than ``len(ids) * num_nbr`` when ``num_neighbors_per_hop`` is large and most degrees are small,
+        which keeps merged requests from being split for no reason. Falls back to the fan-out bound when this
+        node type has no degree tensor.
+
+        Args:
+            ids: The ids of the request, global node ids of the hop's source type.
+            num_nbr: Requested neighbors per id; negative means all.
+            etype: The edge type of the request, or ``None`` on a homogeneous graph.
+
+        Returns:
+            The bound, or ``None`` when there is none.
+        """
+        src_ntype = self._hop_src_ntype(etype)
+        if src_ntype is None:
+            src_ntype = DEFAULT_HOMOGENEOUS_NODE_TYPE
+        degrees = self._node_type_to_total_degree.get(src_ntype)
+        if degrees is None or degrees.numel() == 0:
+            return super()._reply_neighbor_bound(ids, num_nbr, etype)
+        id_degrees = degrees[ids].to(torch.int64)
+        if num_nbr >= 0:
+            id_degrees = id_degrees.clamp(max=num_nbr)
+        return int(id_degrees.sum().item())
+
     async def _batch_fetch_neighbors_merged(
         self,
         nodes_by_edge_type_id: dict[int, torch.Tensor],
     ) -> dict[int, NeighborFetchTensors]:
         """``_batch_fetch_neighbors`` with one RPC per remote partition covering every edge type."""
-        rpc_edge_types = {
-            edge_type_id: self._rpc_edge_type(self._etype_id_to_etype[edge_type_id])
-            for edge_type_id in nodes_by_edge_type_id
-        }
+        rpc_edge_types: dict[int, Optional[EdgeType]] = {}
+        srcs_by_rpc_edge_type: dict[Optional[EdgeType], torch.Tensor] = {}
+        for edge_type_id, nodes in nodes_by_edge_type_id.items():
+            rpc_edge_type = self._rpc_edge_type(self._etype_id_to_etype[edge_type_id])
+            rpc_edge_types[edge_type_id] = rpc_edge_type
+            srcs_by_rpc_edge_type[rpc_edge_type] = nodes
         outputs = await self._sample_one_hop_multi_etype(
-            {
-                rpc_edge_types[edge_type_id]: nodes
-                for edge_type_id, nodes in nodes_by_edge_type_id.items()
-            },
+            srcs_by_rpc_edge_type,
             self._num_neighbors_per_hop,
             self._merge_edge_type_rpc_max_bytes,
         )
-        return {
-            edge_type_id: NeighborFetchTensors(
+        fetched: dict[int, NeighborFetchTensors] = {}
+        for edge_type_id, nodes in nodes_by_edge_type_id.items():
+            output = outputs[rpc_edge_types[edge_type_id]]
+            fetched[edge_type_id] = NeighborFetchTensors(
                 node_ids=nodes,
-                flat_neighbor_ids=outputs[rpc_edge_types[edge_type_id]].nbr,
-                counts=outputs[rpc_edge_types[edge_type_id]].nbr_num,
-                edge_ids=(
-                    outputs[rpc_edge_types[edge_type_id]].edge
-                    if self._include_sampled_edges
-                    else None
-                ),
+                flat_neighbor_ids=output.nbr,
+                counts=output.nbr_num,
+                edge_ids=output.edge if self._include_sampled_edges else None,
             )
-            for edge_type_id, nodes in nodes_by_edge_type_id.items()
-        }
+        return fetched
 
     async def _batch_fetch_neighbors(
         self,

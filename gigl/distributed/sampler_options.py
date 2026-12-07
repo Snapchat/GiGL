@@ -8,7 +8,7 @@ Frozen dataclasses so they are safe to pickle across RPC boundaries
 """
 
 from dataclasses import dataclass
-from typing import Optional, Union
+from typing import Final, Optional, Union
 
 from graphlearn_torch.typing import EdgeType
 
@@ -16,6 +16,12 @@ from gigl.common.logger import Logger
 from gigl.distributed.utils.dist_typed_sampler import TypedPPRChannelKey
 
 logger = Logger()
+
+# Bytes of tensor data one merged PPR fetch request, or its response, may carry before it is split into several RPCs.
+# GLT's RPC layer (torch RPC over TensorPipe) sets no message-size limit of its own, so this is a conservative budget,
+# not a transport limit: it keeps one request, and the response tensors the server builds and the client holds, well
+# below 2 GiB. See ``PPRSamplerOptions.merge_edge_type_rpc_max_bytes``.
+DEFAULT_MERGE_EDGE_TYPE_RPC_MAX_BYTES: Final[int] = 512 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -157,20 +163,26 @@ class PPRSamplerOptions:
             seed-to-PPR-neighbor ``edge_index`` rows with PPR weights rather than
             an induced message-passing subgraph:
             https://pytorch-geometric.readthedocs.io/en/2.5.3/_modules/torch_geometric/utils/ppr.html
-        merge_edge_type_rpcs: Throughput option, output-identical. When ``True``, each
-            PPR fetch round sends one RPC per remote partition carrying the frontier of every
-            edge type, instead of one RPC per (edge type, remote partition). The server runs the
-            same per-edge-type ``sample_one_hop`` calls, and the client stitches each edge type's
-            result exactly as the unmerged path does, so neighbors, counts and edge ids are
-            unchanged. Every rank must use the same value.
+        merge_edge_type_rpcs: Throughput option. When ``True``, each PPR fetch round sends one
+            RPC per remote partition carrying the frontier of every edge type, instead of one RPC
+            per (edge type, remote partition).
+            The server runs the same per-edge-type one-hop lookups, and the client stitches each
+            edge type's result as the unmerged path does, so the sampling distribution is unchanged.
+            Neighbors, counts and edge ids are identical when ``num_neighbors_per_hop`` is at least
+            every frontier node's degree (exhaustive sampling). Below that, both paths draw a random
+            subset, and the draws differ because the server runs the edge types of a merged request
+            one after another on one RPC thread instead of on several.
+            Ranks may use different values: every rank can serve merged requests.
         merge_edge_type_rpc_max_bytes: Only used with ``merge_edge_type_rpcs``. Byte budget for
-            the request and, separately, for the response of one merged RPC. A partition's
-            edge types whose estimated request or response would exceed it are split, in order,
-            across several RPCs; an edge type that exceeds it alone is sent by itself, as in the
-            unmerged path. The estimate is the ids sent, and for the response ``num_neighbors_per_hop``
-            neighbors (plus edge ids when the sampler returns them) per id. GLT's RPC layer
-            (torch RPC over TensorPipe) sets no message-size limit of its own, so the default of
-            512 MiB is a conservative budget that keeps one message well below 2 GiB.
+            the request and, separately, for the response of one merged RPC; must be positive.
+            A partition's edge types whose estimated request or response would exceed it are split,
+            in order, across several RPCs. An edge type that exceeds it alone is sent by itself, as
+            in the unmerged path.
+            The request estimate is the ids sent. The response estimate charges each id
+            ``min(degree, num_neighbors_per_hop)`` neighbors (plus an edge id per neighbor when the
+            sampler returns them), using the PPR degree tensors.
+            GLT's RPC layer (torch RPC over TensorPipe) sets no message-size limit of its own, so
+            the default of 512 MiB is a conservative budget that keeps one message well below 2 GiB.
     """
 
     alpha: float = 0.5
@@ -182,7 +194,14 @@ class PPRSamplerOptions:
     typed_channel_ratios: Optional[dict[TypedPPRChannelKey, float]] = None
     include_sampled_edges: bool = False
     merge_edge_type_rpcs: bool = False
-    merge_edge_type_rpc_max_bytes: int = 512 * 1024 * 1024
+    merge_edge_type_rpc_max_bytes: int = DEFAULT_MERGE_EDGE_TYPE_RPC_MAX_BYTES
+
+    def __post_init__(self) -> None:
+        if self.merge_edge_type_rpc_max_bytes <= 0:
+            raise ValueError(
+                "merge_edge_type_rpc_max_bytes must be positive, got "
+                f"{self.merge_edge_type_rpc_max_bytes}."
+            )
 
 
 SamplerOptions = Union[KHopNeighborSamplerOptions, PPRSamplerOptions]

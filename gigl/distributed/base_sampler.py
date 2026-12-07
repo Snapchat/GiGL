@@ -58,6 +58,7 @@ from gigl.distributed.sampler import (
     POSITIVE_LABEL_METADATA_KEY,
     ABLPNodeSamplerInput,
 )
+from gigl.distributed.sampler_options import DEFAULT_MERGE_EDGE_TYPE_RPC_MAX_BYTES
 from gigl.distributed.utils.fused_feature import (
     FusedDistFeature,
     build_fused_dist_feature,
@@ -177,30 +178,23 @@ def _is_range_partitioned_compact(data: DistDataset) -> bool:
     return range_partitioned and compact
 
 
-# Bytes of tensor data one merged request or its response may carry before it is split into several RPCs.
-# GLT's RPC layer (torch RPC over TensorPipe) sets no message-size limit of its own, so this is a conservative
-# budget, not a transport limit: it keeps a single request, and the response tensors the server must build and
-# the client must hold, well below 2 GiB. See ``PPRSamplerOptions.merge_edge_type_rpc_max_bytes``.
-DEFAULT_MERGED_RPC_MAX_BYTES = 512 * 1024 * 1024
-
-_BYTES_PER_ID = 8  # Node ids, neighbor ids, edge ids and counts are all int64.
+_BYTES_PER_ID: Final[int] = (
+    8  # Node ids, neighbor ids, edge ids and counts are all int64.
+)
 
 
 class _RpcMultiEdgeTypeSamplingCallee(RpcCalleeBase):
     """Serves one hop for several edge types in a single RPC.
 
-    ``call(ids_per_etype, num_nbr, etypes)`` runs, for each ``(ids, etype)`` pair and in order, exactly
-    the ``sample_one_hop`` call that GLT's :class:`RpcSamplingCallee` runs for a single edge type, and
-    returns the CPU ``NeighborOutput`` of each in the same order.
+    ``call(ids_per_etype, num_nbr, etypes)`` runs GLT's :class:`RpcSamplingCallee` once for each
+    ``(ids, etype)`` pair, in order, and returns the CPU ``NeighborOutput`` of each in the same order.
+    Delegating keeps the merged Python path identical to the unmerged one, which sends each pair to that
+    same callee.
     """
 
-    def __init__(
-        self, sampler: NeighborSampler, device: torch.device, with_edge: bool
-    ) -> None:
+    def __init__(self, single_edge_type_callee: RpcSamplingCallee) -> None:
         super().__init__()
-        self.sampler = sampler
-        self.device = device
-        self.with_edge = with_edge
+        self._single_edge_type_callee = single_edge_type_callee
 
     def call(
         self,
@@ -208,66 +202,62 @@ class _RpcMultiEdgeTypeSamplingCallee(RpcCalleeBase):
         num_nbr: int,
         etypes: list[Optional[EdgeType]],
     ) -> list[NeighborOutput]:
-        ensure_device(self.device)
         outputs: list[NeighborOutput] = []
         for ids, etype in zip(ids_per_etype, etypes, strict=True):
-            output = self.sampler.sample_one_hop(ids, num_nbr, etype)
-            if output is None:
-                # Same empty result GLT's RpcSamplingCallee returns.
-                cpu = torch.device("cpu")
-                output = NeighborOutput(
-                    torch.tensor([], dtype=torch.int64, device=cpu),
-                    torch.zeros_like(ids, dtype=torch.int64, device=cpu),
-                    torch.tensor([], dtype=torch.int64, device=cpu)
-                    if self.with_edge
-                    else None,
-                )
-            else:
-                output = output.to(torch.device("cpu"))
-            outputs.append(output)
+            outputs.append(self._single_edge_type_callee.call(ids, num_nbr, etype))
         return outputs
 
 
 def _split_requests_by_byte_budget(
-    request_ids: list[torch.Tensor],
-    num_nbr: int,
+    request_sizes: list[int],
+    reply_neighbor_bounds: list[Optional[int]],
     with_edge: bool,
     max_bytes: int,
 ) -> list[list[int]]:
     """Groups consecutive requests so each group's estimated request or response stays within ``max_bytes``.
 
-    The request is estimated as the ids sent. The response is bounded by ``num_nbr`` neighbors (and edge ids
-    when ``with_edge``) per id, plus one count per id. A request that alone exceeds the budget gets its own
-    group, which is what the unmerged path would send. A negative ``num_nbr`` means "all neighbors", which
-    has no bound, so every request becomes its own group.
+    A request is estimated as the ids sent.
+    Its response is estimated as one count per id plus the request's bound on the neighbors it returns, twice
+    when ``with_edge`` because each neighbor then also carries an edge id.
+    A request that alone exceeds the budget gets its own group, which is what the unmerged path would send.
+    A request whose neighbor bound is ``None`` has no bound, so it gets its own group.
 
     Args:
-        request_ids: The ids of each request, in send order.
-        num_nbr: Requested neighbors per id.
+        request_sizes: The number of ids of each request, in send order.
+        reply_neighbor_bounds: For each request, an upper bound on the neighbors its reply holds, or ``None``.
         with_edge: Whether the response also carries edge ids.
         max_bytes: Byte budget of one group's request and of one group's response.
 
     Returns:
-        Groups of indices into ``request_ids``; concatenated they are ``0..len(request_ids) - 1`` in order.
+        Groups of indices into ``request_sizes``; concatenated they are ``0..len(request_sizes) - 1`` in order.
     """
-    if num_nbr < 0:
-        return [[index] for index in range(len(request_ids))]
-    response_ids_per_id = 1 + num_nbr * (2 if with_edge else 1)
+    neighbor_ids_per_neighbor = 2 if with_edge else 1
     groups: list[list[int]] = []
     request_bytes = 0
     response_bytes = 0
-    for index, ids in enumerate(request_ids):
-        next_request_bytes = ids.numel() * _BYTES_PER_ID
-        next_response_bytes = next_request_bytes * response_ids_per_id
-        if groups and (
-            request_bytes + next_request_bytes > max_bytes
+    # Set when the last group holds an unbounded request, so the next request starts a new group.
+    last_group_is_closed = False
+    for index, (num_ids, neighbor_bound) in enumerate(
+        zip(request_sizes, reply_neighbor_bounds, strict=True)
+    ):
+        next_request_bytes = num_ids * _BYTES_PER_ID
+        if neighbor_bound is None:
+            groups.append([index])
+            last_group_is_closed = True
+            continue
+        next_response_bytes = (
+            num_ids + neighbor_bound * neighbor_ids_per_neighbor
+        ) * _BYTES_PER_ID
+        if (
+            not groups
+            or last_group_is_closed
+            or request_bytes + next_request_bytes > max_bytes
             or response_bytes + next_response_bytes > max_bytes
         ):
             groups.append([])
             request_bytes = 0
             response_bytes = 0
-        if not groups:
-            groups.append([])
+            last_group_is_closed = False
         groups[-1].append(index)
         request_bytes += next_request_bytes
         response_bytes += next_response_bytes
@@ -587,9 +577,10 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             self._native_neighbor_lookup = True
         rpc_subgraph_callee = RpcSubGraphCallee(self.sampler, self.device)
         self.rpc_subgraph_callee_id = rpc_register(rpc_subgraph_callee)
-        # Registered after the GLT callees, on every rank in the same order, whether or not it is used.
+        # Registered after the GLT callees, on every rank in the same order, whether or not it is used, so a rank
+        # serves merged requests whatever its own ``merge_edge_type_rpcs`` setting is.
         self.rpc_multi_etype_callee_id = rpc_register(
-            _RpcMultiEdgeTypeSamplingCallee(self.sampler, self.device, self.with_edge)
+            _RpcMultiEdgeTypeSamplingCallee(rpc_sample_callee)
         )
 
         if self.dist_graph.data_cls == "hetero":
@@ -1068,6 +1059,56 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                 f"Set {NATIVE_NEIGHBOR_LOOKUP_ENV}=off to run without it."
             )
 
+    def _hop_src_ntype(self, etype: Optional[EdgeType]) -> Optional[NodeType]:
+        """The node type of a hop's source nodes: the edge type's anchor end for ``edge_dir``, ``None`` if homogeneous."""
+        # GiGL: src_ntype starts as None. GLT leaves it unbound when edge_dir is neither "out" nor "in".
+        src_ntype: Optional[NodeType] = None
+        if etype is not None:
+            if self.edge_dir == "out":
+                src_ntype = etype[0]
+            elif self.edge_dir == "in":
+                src_ntype = etype[-1]
+        return src_ntype
+
+    def _local_one_hop(
+        self,
+        ids: Int64[torch.Tensor, "num_ids"],
+        num_nbr: int,
+        etype: Optional[EdgeType],
+    ) -> NeighborOutput:
+        """Samples one hop for nodes this partition owns.
+
+        With the native neighbor lookup on, this is ``lookup_local``, the same C++ kernel remote requests run, so one
+        hop uses one kernel and one random stream. With it off, this is ``self.sampler.sample_one_hop``.
+        """
+        if self._native_neighbor_lookup:
+            return lookup_local(self.rpc_sample_callee_id, etype, ids, num_nbr)
+        return self.sampler.sample_one_hop(ids, num_nbr, etype)
+
+    def _reply_neighbor_bound(
+        self,
+        ids: Int64[torch.Tensor, "num_ids"],
+        num_nbr: int,
+        etype: Optional[EdgeType],
+    ) -> Optional[int]:
+        """An upper bound on the neighbors a one-hop reply for ``ids`` holds, or ``None`` if there is none.
+
+        ``_sample_one_hop_multi_etype`` uses it to size merged requests. This default knows only the fan-out, so it
+        charges every id ``num_nbr`` neighbors, and a negative ``num_nbr`` (all neighbors) has no bound. Samplers
+        that know node degrees override it with a tighter bound.
+
+        Args:
+            ids: The ids of the request.
+            num_nbr: Requested neighbors per id; negative means all.
+            etype: The edge type of the request, or ``None`` on a homogeneous graph.
+
+        Returns:
+            The bound, or ``None``.
+        """
+        if num_nbr < 0:
+            return None
+        return ids.numel() * num_nbr
+
     async def _sample_one_hop(
         self,
         srcs: Int64[torch.Tensor, "num_srcs"],
@@ -1081,6 +1122,9 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         a change to it is noticed.
 
         Lines marked ``# GiGL:`` differ from GLT 0.2.4; everything else is copied.
+
+        ``_sample_one_hop_multi_etype`` runs the same routing, local call and stitching for several edge types at once;
+        keep the two in sync. They share ``_hop_src_ntype`` and ``_local_one_hop``.
 
         With the native neighbor lookup on, local and remote nodes go through the same C++ kernel, so one hop uses
         one kernel and one random stream. The local lookup is a torch operator call, which releases the interpreter
@@ -1102,24 +1146,14 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             nbr_out: Optional[NeighborOutput] = None
             if srcs.numel() > 0:
                 # GiGL: with the native lookup on, local nodes use the same C++ kernel as remote ones.
-                if self._native_neighbor_lookup:
-                    nbr_out = lookup_local(
-                        self.rpc_sample_callee_id, etype, srcs, num_nbr
-                    )
-                else:
-                    nbr_out = self.sampler.sample_one_hop(srcs, num_nbr, etype)
+                nbr_out = self._local_one_hop(srcs, num_nbr, etype)
             return nbr_out  # type: ignore[return-value]
 
         orders: Int64[torch.Tensor, "num_srcs"] = torch.arange(
             srcs.size(0), dtype=torch.long, device=device
         )
-        # GiGL: src_ntype starts as None. GLT leaves it unbound when edge_dir is neither "out" nor "in".
-        src_ntype: Optional[NodeType] = None
-        if etype is not None:
-            if self.edge_dir == "out":
-                src_ntype = etype[0]
-            elif self.edge_dir == "in":
-                src_ntype = etype[-1]
+        # GiGL: src_ntype is resolved by a helper shared with _sample_one_hop_multi_etype.
+        src_ntype = self._hop_src_ntype(etype)
         partition_ids: Integer[torch.Tensor, "num_srcs"] = (
             self.dist_graph.get_node_partitions(srcs, src_ntype).to(device)
         )
@@ -1142,12 +1176,7 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         ):
             if pidx == self.data.partition_idx:
                 # GiGL: with the native lookup on, local nodes use the same C++ kernel as remote ones.
-                if self._native_neighbor_lookup:
-                    p_nbr_out: NeighborOutput = lookup_local(
-                        self.rpc_sample_callee_id, etype, p_ids, num_nbr
-                    )
-                else:
-                    p_nbr_out = self.sampler.sample_one_hop(p_ids, num_nbr, etype)
+                p_nbr_out = self._local_one_hop(p_ids, num_nbr, etype)
                 partition_results.append(PartialNeighborOutput(p_orders, p_nbr_out))
             else:
                 remote_orders_list.append(p_orders)
@@ -1199,7 +1228,7 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         self,
         srcs_by_etype: dict[Optional[EdgeType], Int64[torch.Tensor, "num_srcs"]],
         num_nbr: int,
-        max_rpc_bytes: int = DEFAULT_MERGED_RPC_MAX_BYTES,
+        max_rpc_bytes: int = DEFAULT_MERGE_EDGE_TYPE_RPC_MAX_BYTES,
     ) -> dict[Optional[EdgeType], NeighborOutput]:
         """Samples one hop for several edge types with one RPC per remote partition.
 
@@ -1207,9 +1236,14 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         call, the per-edge-type server calls and the stitching are the same, and each edge type's partial
         results are stitched in the same order (own partition first, then remote partitions in routing order).
         Only the transport differs: a remote partition gets one request holding the ids of every edge type
-        that routes to it, instead of one request per edge type. When the estimated request or response of
-        that request would exceed ``max_rpc_bytes``, the partition's edge types are split, in order, into
-        several requests (see ``_split_requests_by_byte_budget``).
+        that routes to it, instead of one request per edge type.
+
+        When the estimated request or response of that request would exceed ``max_rpc_bytes``, the partition's edge
+        types are split, in order, into several requests (see ``_split_requests_by_byte_budget``). The response
+        estimate comes from ``_reply_neighbor_bound``.
+
+        Every edge type is routed first and every remote request is sent before any local lookup runs, so the remote
+        partitions work while this one serves its own nodes.
 
         With the native neighbor lookup on, local nodes use ``lookup_local`` and a remote request is the TorchScript
         function behind ``lookup_remote_multi``, as in ``_sample_one_hop``. Otherwise local nodes use
@@ -1221,7 +1255,8 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             max_rpc_bytes: Byte budget of one request and of one response.
 
         Returns:
-            The ``NeighborOutput`` of each edge type, keyed like ``srcs_by_etype``.
+            The ``NeighborOutput`` of each edge type, keyed like ``srcs_by_etype``. As in ``_sample_one_hop``, an
+            empty ``int64`` tensor stands in for an edge type when no partition owns any of its sources.
         """
         if self.data.graph_caching or len(srcs_by_etype) <= 1:
             etypes = list(srcs_by_etype)
@@ -1236,7 +1271,8 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         device: torch.device = self.device
         node_pb_all = self.dist_graph.node_pb
         srcs_by_etype_on_device: dict[Optional[EdgeType], torch.Tensor] = {}
-        local_results: dict[Optional[EdgeType], list[PartialNeighborOutput]] = {}
+        # The (edge type, ids, orders) of each local lookup, run after the remote requests are sent.
+        local_requests: list[tuple[Optional[EdgeType], torch.Tensor, torch.Tensor]] = []
         # Per edge type, the remote (partition, orders) pairs in routing order.
         remote_routes: dict[Optional[EdgeType], list[tuple[int, torch.Tensor]]] = {}
         # Per remote partition, the (edge type, ids) requests in edge type order.
@@ -1246,84 +1282,93 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         for etype, raw_srcs in srcs_by_etype.items():
             srcs = raw_srcs.to(device)
             srcs_by_etype_on_device[etype] = srcs
-            local_results[etype] = []
             remote_routes[etype] = []
-            src_ntype: Optional[NodeType] = None
-            if etype is not None:
-                if self.edge_dir == "out":
-                    src_ntype = etype[0]
-                elif self.edge_dir == "in":
-                    src_ntype = etype[-1]
+            src_ntype = self._hop_src_ntype(etype)
             orders = torch.arange(srcs.size(0), dtype=torch.long, device=device)
             partition_ids = self.dist_graph.get_node_partitions(srcs, src_ntype).to(
                 device
             )
-            node_pb = (
-                node_pb_all[src_ntype] if isinstance(node_pb_all, dict) else node_pb_all
-            )
+            node_pb = node_pb_all
+            if isinstance(node_pb_all, dict):
+                node_pb = node_pb_all[src_ntype]
             for pidx, p_ids, p_orders in self._group_hop_srcs_by_partition(
                 srcs, orders, partition_ids, node_pb
             ):
                 if pidx == self.data.partition_idx:
-                    # GiGL: with the native lookup on, local nodes use the same C++ kernel as remote ones.
-                    if self._native_neighbor_lookup:
-                        local_output = lookup_local(
-                            self.rpc_sample_callee_id, etype, p_ids, num_nbr
-                        )
-                    else:
-                        local_output = self.sampler.sample_one_hop(
-                            p_ids, num_nbr, etype
-                        )
-                    local_results[etype].append(
-                        PartialNeighborOutput(p_orders, local_output)
-                    )
+                    local_requests.append((etype, p_ids, p_orders))
                 else:
                     remote_routes[etype].append((pidx, p_orders))
                     requests_by_partition.setdefault(pidx, []).append(
                         (etype, p_ids.cpu())
                     )
 
-        remote_outputs: dict[tuple[int, Optional[EdgeType]], NeighborOutput] = {}
         # One RPC per (partition, group); each entry keeps the requests it carries.
         rpc_requests: list[
             tuple[int, list[tuple[Optional[EdgeType], torch.Tensor]]]
         ] = []
         for pidx, requests in requests_by_partition.items():
-            for group in _split_requests_by_byte_budget(
-                [ids for _, ids in requests], num_nbr, self.with_edge, max_rpc_bytes
-            ):
+            request_sizes: list[int] = []
+            reply_neighbor_bounds: list[Optional[int]] = []
+            for etype, ids in requests:
+                request_sizes.append(ids.numel())
+                reply_neighbor_bounds.append(
+                    self._reply_neighbor_bound(ids, num_nbr, etype)
+                )
+            groups = _split_requests_by_byte_budget(
+                request_sizes, reply_neighbor_bounds, self.with_edge, max_rpc_bytes
+            )
+            if len(groups) > 1:
+                logger.debug(
+                    f"Merged one-hop request to partition {pidx} split into {len(groups)} RPCs for "
+                    f"{len(requests)} edge types under a budget of {max_rpc_bytes} bytes."
+                )
+            for group in groups:
                 rpc_requests.append((pidx, [requests[index] for index in group]))
-        if rpc_requests:
-            # GLT's callee replies with ``NeighborOutput``s; the native lookup with the tuples of their fields.
-            futs: list[
-                Union[
-                    torch.futures.Future[list[NeighborOutput]],
-                    torch.futures.Future[list[NativeLookupReply]],
-                ]
-            ] = []
-            for pidx, requests in rpc_requests:
-                to_worker = self.rpc_router.get_to_worker(pidx)
-                etypes = [etype for etype, _ in requests]
-                ids_per_etype = [ids for _, ids in requests]
-                # GiGL: a native request is served without the interpreter lock, one lookup per edge type.
-                if self._native_neighbor_lookup:
-                    futs.append(
-                        lookup_remote_multi(
-                            to_worker,
-                            self.rpc_sample_callee_id,
-                            etypes,
-                            ids_per_etype,
-                            num_nbr,
-                        )
+
+        # GLT's callee replies with ``NeighborOutput``s; the native lookup with the tuples of their fields.
+        futs: list[
+            Union[
+                torch.futures.Future[list[NeighborOutput]],
+                torch.futures.Future[list[NativeLookupReply]],
+            ]
+        ] = []
+        for pidx, requests in rpc_requests:
+            to_worker = self.rpc_router.get_to_worker(pidx)
+            etypes = [etype for etype, _ in requests]
+            ids_per_etype = [ids for _, ids in requests]
+            # GiGL: a native request is served without the interpreter lock, one lookup per edge type.
+            if self._native_neighbor_lookup:
+                futs.append(
+                    lookup_remote_multi(
+                        to_worker,
+                        self.rpc_sample_callee_id,
+                        etypes,
+                        ids_per_etype,
+                        num_nbr,
                     )
-                else:
-                    futs.append(
-                        rpc_request_async(
-                            to_worker,
-                            self.rpc_multi_etype_callee_id,
-                            args=(ids_per_etype, num_nbr, etypes),
-                        )
+                )
+            else:
+                futs.append(
+                    rpc_request_async(
+                        to_worker,
+                        self.rpc_multi_etype_callee_id,
+                        args=(ids_per_etype, num_nbr, etypes),
                     )
+                )
+
+        # The local lookups run while the remote requests are in flight.
+        local_results: dict[Optional[EdgeType], list[PartialNeighborOutput]] = (
+            defaultdict(list)
+        )
+        for etype, p_ids, p_orders in local_requests:
+            local_results[etype].append(
+                PartialNeighborOutput(
+                    p_orders, self._local_one_hop(p_ids, num_nbr, etype)
+                )
+            )
+
+        remote_outputs: dict[tuple[int, Optional[EdgeType]], NeighborOutput] = {}
+        if futs:
             res_fut_list = await wrap_torch_future(torch.futures.collect_all(futs))
             for (pidx, requests), res_fut in zip(rpc_requests, res_fut_list):
                 # ``wait`` re-raises a failed remote call, so a failure surfaces here instead of hanging.
@@ -1331,23 +1376,21 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                 for (etype, _), reply in zip(requests, replies, strict=True):
                     # GiGL: a native reply is the tuple of ``NeighborOutput``'s fields.
                     if self._native_neighbor_lookup:
-                        remote_outputs[(pidx, etype)] = NeighborOutput(*reply)
-                    else:
-                        remote_outputs[(pidx, etype)] = reply
+                        reply = NeighborOutput(*reply)
+                    remote_outputs[(pidx, etype)] = reply
 
         results: dict[Optional[EdgeType], NeighborOutput] = {}
         for etype, srcs in srcs_by_etype_on_device.items():
             partition_results = list(local_results[etype])
             if not remote_routes[etype]:
                 # As in _sample_one_hop: only the own partition (or nothing) owns the sources.
-                results[etype] = (
-                    partition_results[0].output
-                    if partition_results
-                    else cast(
+                if partition_results:
+                    results[etype] = partition_results[0].output
+                else:
+                    results[etype] = cast(
                         NeighborOutput,
                         torch.tensor([], device=device, dtype=torch.int64),
                     )
-                )
                 continue
             for pidx, p_orders in remote_routes[etype]:
                 partition_results.append(

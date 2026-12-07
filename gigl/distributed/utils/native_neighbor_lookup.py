@@ -160,7 +160,7 @@ def _serve_remote_multi_lookup(
     replies: list[tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = []
     for index in range(len(ids_per_edge_type)):
         replies.append(
-            _lookup_neighbors_op(
+            _serve_remote_lookup(
                 sampler_id, edge_types[index], ids_per_edge_type[index], req_num
             )
         )
