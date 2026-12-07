@@ -1,3 +1,4 @@
+import datetime
 import os
 from collections import abc
 from unittest import mock
@@ -9,7 +10,10 @@ from parameterized import param, parameterized
 from gigl.common.utils.feature_quantization.lossless_compression import (
     FEATURE_COMPRESSION_ENV,
 )
-from gigl.distributed.dataset_factory import build_dataset_from_task_config_uri
+from gigl.distributed.dataset_factory import (
+    build_dataset,
+    build_dataset_from_task_config_uri,
+)
 from gigl.src.mocking.lib.versioning import get_mocked_dataset_artifact_metadata
 from gigl.src.mocking.mocking_assets.mocked_datasets_for_pipeline_tests import (
     CORA_USER_DEFINED_NODE_ANCHOR_MOCKED_DATASET_INFO,
@@ -68,6 +72,23 @@ class TestDatasetFactory(TestCase):
             self.assertTrue(
                 dataset.val_node_ids.keys() == set([DEFAULT_HOMOGENEOUS_NODE_TYPE])
             )
+
+    def test_process_group_timeout_reaches_the_env_process_group(self) -> None:
+        # With no caller process group, build_dataset creates one; the timeout must reach it.
+        torch.distributed.destroy_process_group()
+        timeout = datetime.timedelta(minutes=90)
+        with mock.patch.object(
+            torch.distributed,
+            "init_process_group",
+            side_effect=RuntimeError("stop after init"),
+        ) as init_process_group:
+            with self.assertRaisesRegex(RuntimeError, "stop after init"):
+                build_dataset(
+                    serialized_graph_metadata=mock.MagicMock(),
+                    sample_edge_direction="out",
+                    process_group_timeout=timeout,
+                )
+        init_process_group.assert_called_once_with(backend="gloo", timeout=timeout)
 
     def test_node_and_edge_features_are_compressed_by_default_and_off_keeps_float32(
         self,

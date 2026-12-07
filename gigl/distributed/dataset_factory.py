@@ -3,6 +3,7 @@ DatasetFactory is responsible for building and returning a DistDataset class or 
 process which initializes rpc + worker group, loads and builds a partitioned dataset, and shuts down the rpc + worker group.
 """
 
+import datetime
 import time
 from collections.abc import Mapping
 from typing import Literal, MutableMapping, Optional, Type, Union
@@ -269,6 +270,7 @@ def _build_dataset_process(
     _ssl_positive_label_percentage: Optional[float] = None,
     weight_edge_feat_name: Optional[Union[str, dict[EdgeType, str]]] = None,
     retain_edge_ids: bool = False,
+    process_group_timeout: Optional[datetime.timedelta] = None,
 ) -> None:
     """
     This function is spawned by a single process per machine and is responsible for:
@@ -307,6 +309,8 @@ def _build_dataset_process(
         splitter (Optional[Union[NodeSplitter, NodeAnchorLinkSplitter]]): Optional splitter to use for splitting the graph data into train, val, and test sets. If not provided (None), no splitting will be performed.
         _ssl_positive_label_percentage (Optional[float]): Percentage of edges to select as self-supervised labels. Must be None if supervised edge labels are provided in advance.
             Slotted for refactor once this functionality is available in the transductive `splitter` directly
+        process_group_timeout (Optional[datetime.timedelta]): Timeout for the gloo process group the distributed
+            splitter uses. ``None`` keeps torch's default.
     """
 
     # Sets up the worker group and rpc connection. We need to ensure we cleanup by calling shutdown_rpc() after we no longer need the rpc connection.
@@ -341,6 +345,7 @@ def _build_dataset_process(
             init_method=f"tcp://{master_ip_address}:{splitter_port}",
             world_size=node_world_size,
             rank=node_rank,
+            timeout=process_group_timeout,
         )
 
     output_dataset: DistDataset = _load_and_build_partitioned_dataset(
@@ -381,6 +386,7 @@ def build_dataset(
     ] = None,  # WARNING: This field will be deprecated in the future
     weight_edge_feat_name: Optional[Union[str, dict[EdgeType, str]]] = None,
     retain_edge_ids: bool = False,
+    process_group_timeout: Optional[datetime.timedelta] = None,
 ) -> DistDataset:
     """
     Launches a spawned process for building and returning a DistDataset instance provided some
@@ -424,6 +430,12 @@ def build_dataset(
             such a graph with ``with_edge=True``. Explicit IDs and edge features are
             unaffected.
             TODO(kmonte): remove retain_edge_ids once internal callers no longer set it.
+        process_group_timeout (Optional[datetime.timedelta]): Timeout for the gloo process groups
+            this function creates: the ``env://`` group it initializes when the caller has none, and
+            the group the distributed splitter uses. Collectives on a large graph can take longer
+            than torch's default (30 minutes for gloo) across many nodes, for example the
+            splitter's barriers while the partitioned graph is assembled. ``None`` keeps torch's
+            default. A process group the caller already initialized keeps its own timeout.
 
     Node and edge feature columns are losslessly compressed unless the ``GIGL_FEATURE_COMPRESSION`` environment variable is
     ``off`` (case-insensitive). Unset or ``auto`` compresses: every column that is integral on all ranks (for example
@@ -474,7 +486,9 @@ def build_dataset(
                 + "`init_process_group` to communicate necessary setup information."
             )
             should_cleanup_distributed_context = True
-            torch.distributed.init_process_group(backend="gloo")
+            torch.distributed.init_process_group(
+                backend="gloo", timeout=process_group_timeout
+            )
 
         node_world_size = torch.distributed.get_world_size()
         node_rank = torch.distributed.get_rank()
@@ -528,6 +542,7 @@ def build_dataset(
             _ssl_positive_label_percentage,
             weight_edge_feat_name,
             retain_edge_ids,
+            process_group_timeout,
         ),
     )
 
