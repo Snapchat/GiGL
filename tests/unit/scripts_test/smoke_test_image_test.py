@@ -44,6 +44,10 @@ class SmokeTestImageArgsTest(TestCase):
         for image_type, preset in smoke_test_image.IMAGE_TYPE_PRESETS.items():
             self.assertEqual(preset.boot_env, image_type == "dataflow")
 
+    def test_only_cpu_and_cuda_presets_require_jemalloc(self) -> None:
+        for image_type, preset in smoke_test_image.IMAGE_TYPE_PRESETS.items():
+            self.assertEqual(preset.require_jemalloc, image_type in ("cpu", "cuda"))
+
 
 class SmokeTestImageChecksTest(TestCase):
     def test_parse_version_compares_numerically(self) -> None:

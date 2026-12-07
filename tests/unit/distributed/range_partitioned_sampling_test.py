@@ -150,12 +150,17 @@ def _sample_on_partition(
 
     degrees = compute_and_broadcast_degree_tensor(dataset.graph, edge_dir)
     sampler = BaseDistNeighborSampler(
-        data=dataset, num_neighbors=[-1], with_edge=True, concurrency=1
+        data=dataset,
+        num_neighbors=[-1],
+        with_edge=True,
+        concurrency=1,
+        device=torch.device("cpu"),
     )
     ppr_sampler = DistPPRNeighborSampler(
         data=dataset,
         num_neighbors=[-1],
         concurrency=1,
+        device=torch.device("cpu"),
         degree_tensors=degrees,
         max_ppr_nodes=10,
     )
