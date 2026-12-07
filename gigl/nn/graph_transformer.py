@@ -2114,11 +2114,7 @@ class GraphTransformerEncoder(nn.Module):
             sequence_construction_method=self._sequence_construction_method,
             sampling_direction=self._sampling_direction,
             prioritize_hop_order=self._prioritize_hop_order,
-            node_global_ids_dict=(
-                get_node_global_ids_dict(data)
-                if self._sequence_construction_method == "ppr"
-                else None
-            ),
+            node_global_ids_dict=get_node_global_ids_dict(data),
             anchor_based_attention_bias_attr_names=self._anchor_based_attention_bias_attr_names,
             anchor_based_input_attr_names=self._anchor_based_input_attr_names,
             pairwise_attention_bias_attr_names=self._pairwise_attention_bias_attr_names,
@@ -2440,7 +2436,8 @@ class GraphTransformerEncoder(nn.Module):
             node_type_offsets: Offset of each node type in the homogeneous ids.
             num_nodes: Number of nodes over all node types.
             anchor_indices: Homogeneous node id of each anchor.
-            data: The batch, read for ``ppr_relation_channel_masks``.
+            data: The batch, read for ``ppr_relation_channel_masks`` and the
+                global node ids (``data[node_type].node``).
 
         Returns:
             The layout, with ``relation_edges`` set when a relation attention or
