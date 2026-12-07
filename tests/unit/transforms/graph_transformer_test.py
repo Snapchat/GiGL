@@ -15,7 +15,6 @@ from gigl.transforms.graph_transformer import (
     _build_sequence_layout_from_ppr_edges,
     _get_k_hop_neighbors_sparse,
     build_ppr_sequence_grids,
-    get_node_global_ids_dict,
     heterodata_to_graph_transformer_input,
     lookup_csr_values,
     lookup_csr_values_without_host_sync,
@@ -1658,17 +1657,20 @@ _PRODUCT_TO_INTEREST_PPR: EdgeType = EdgeType(
 
 
 class TestPprSequenceGridsCanonicalOrder(TestCase):
-    """Tied PPR tokens are ordered by ``(destination node type, global id)``.
+    """Tied PPR tokens are ordered by destination node type, then sampler edge order.
 
     The seed ``p:7`` has one stronger neighbour ``p:1`` and four tied neighbours,
-    ``p:{3, 9}`` and ``i:{2, 5}``. Batch A inserts the edge types as ``(p, i)``
-    with one local numbering; batch B inserts ``(i, p)`` with shuffled local ids.
+    ``p:{3, 9}`` and ``i:{2, 5}``. Each edge type's edges are listed in the PPR
+    kernel's emission order (score desc, global id asc). Batch A inserts the edge
+    types as ``(p, i)`` with one local numbering; batch B inserts ``(i, p)`` with
+    shuffled local ids.
     """
 
     _ANCHOR_GLOBAL_ID: int = 7
-    # Destination global ids and PPR weights of the seed's edges, per edge type.
+    # Destination global ids and PPR weights of the seed's edges, per edge type,
+    # in the kernel's emission order.
     _EDGES: dict[EdgeType, tuple[list[int], list[float]]] = {
-        _PRODUCT_TO_PRODUCT_PPR: ([1, 9, 3], [0.5, 0.25, 0.25]),
+        _PRODUCT_TO_PRODUCT_PPR: ([1, 3, 9], [0.5, 0.25, 0.25]),
         _PRODUCT_TO_INTEREST_PPR: ([2, 5], [0.25, 0.25]),
     }
     # Destinations the seed expanded; every other edge carries a 0 flag.
@@ -1682,15 +1684,15 @@ class TestPprSequenceGridsCanonicalOrder(TestCase):
         max_seq_len: int,
     ) -> tuple[list[tuple[str, int]], dict[tuple[str, int], int]]:
         """Returns the seed's tokens and each token's expanded flag."""
-        node_global_ids_dict = {
-            _PPR_PRODUCT: torch.tensor(product_global_ids),
-            _PPR_INTEREST: torch.tensor(interest_global_ids),
+        global_ids_by_node_type: dict[NodeType, list[int]] = {
+            _PPR_PRODUCT: product_global_ids,
+            _PPR_INTEREST: interest_global_ids,
         }
         local_ids_by_node_type: dict[NodeType, dict[int, int]] = {}
-        for node_type, global_ids in node_global_ids_dict.items():
+        for node_type, global_ids in global_ids_by_node_type.items():
             local_ids: dict[int, int] = {}
-            for local_id, global_id in enumerate(global_ids.tolist()):
-                local_ids[int(global_id)] = local_id
+            for local_id, global_id in enumerate(global_ids):
+                local_ids[global_id] = local_id
             local_ids_by_node_type[node_type] = local_ids
         anchor_local_id = local_ids_by_node_type[_PPR_PRODUCT][self._ANCHOR_GLOBAL_ID]
         edge_index_dict: dict[EdgeType, torch.Tensor] = {}
@@ -1714,8 +1716,8 @@ class TestPprSequenceGridsCanonicalOrder(TestCase):
         token_names: list[tuple[str, int]] = []
         for node_type in (_PPR_PRODUCT, _PPR_INTEREST):
             node_type_offsets[node_type] = len(token_names)
-            for global_id in node_global_ids_dict[node_type].tolist():
-                token_names.append((str(node_type), int(global_id)))
+            for global_id in global_ids_by_node_type[node_type]:
+                token_names.append((str(node_type), global_id))
         grids = build_ppr_sequence_grids(
             edge_index_dict=edge_index_dict,
             edge_attr_dict=edge_attr_dict,
@@ -1731,7 +1733,6 @@ class TestPprSequenceGridsCanonicalOrder(TestCase):
             return_edge_weights=False,
             return_relation_features=False,
             return_expanded_token_mask=True,
-            node_global_ids_dict=node_global_ids_dict,
         )
         assert grids.expanded_token_mask is not None
         valid = grids.valid_mask[0]
@@ -1758,10 +1759,10 @@ class TestPprSequenceGridsCanonicalOrder(TestCase):
             max_seq_len=max_seq_len,
         )
         self.assertEqual(tokens_a, tokens_b)
-        # Canonical: weight desc, then node type name ("i" < "p"), then global id.
+        # Weight desc, then node type name ("i" < "p"), then sampler edge order.
         expected = [("p", 7), ("p", 1), ("i", 2), ("i", 5), ("p", 3), ("p", 9)]
         self.assertEqual(tokens_a, expected[: min(max_seq_len, len(expected))])
-        # The expanded flags follow their edges through the canonical permutation.
+        # The expanded flags stay with their edges.
         self.assertEqual(flags_a, flags_b)
         for token, flag in flags_a.items():
             if token == ("p", self._ANCHOR_GLOBAL_ID):
@@ -1770,10 +1771,6 @@ class TestPprSequenceGridsCanonicalOrder(TestCase):
                 self.assertEqual(flag, int(token in self._EXPANDED), token)
 
     def test_grids_unchanged_without_ties(self) -> None:
-        node_global_ids_dict = {
-            _PPR_PRODUCT: torch.tensor([7, 1, 3]),
-            _PPR_INTEREST: torch.tensor([5]),
-        }
         grids = build_ppr_sequence_grids(
             edge_index_dict={
                 _PRODUCT_TO_INTEREST_PPR: torch.tensor([[0], [0]]),
@@ -1793,30 +1790,11 @@ class TestPprSequenceGridsCanonicalOrder(TestCase):
             return_edge_weights=False,
             return_relation_features=False,
             return_expanded_token_mask=False,
-            node_global_ids_dict=node_global_ids_dict,
         )
         token_names = [("p", 7), ("p", 1), ("p", 3), ("i", 5)]
         valid = grids.valid_mask[0]
         tokens = [token_names[i] for i in grids.node_index[0][valid].tolist()]
         self.assertEqual(tokens, [("p", 7), ("p", 1), ("i", 5), ("p", 3)])
-
-
-class TestGetNodeGlobalIdsDict(TestCase):
-    def test_returns_ids_of_node_types_that_have_them(self) -> None:
-        data = HeteroData()
-        data["user"].x = torch.zeros(2, 1)
-        data["user"].node = torch.tensor([10, 4])
-        data["story"].x = torch.zeros(1, 1)
-        global_ids = get_node_global_ids_dict(data)
-        self.assertEqual(set(global_ids), {"user"})
-        torch.testing.assert_close(global_ids["user"], torch.tensor([10, 4]))
-
-    def test_raises_when_ids_and_feature_rows_differ(self) -> None:
-        data = HeteroData()
-        data["user"].x = torch.zeros(3, 1)
-        data["user"].node = torch.tensor([10, 4])
-        with self.assertRaises(ValueError):
-            get_node_global_ids_dict(data)
 
 
 if __name__ == "__main__":

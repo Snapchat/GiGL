@@ -1,12 +1,12 @@
 """PPR GraphTransformer sequences must not depend on the batch a seed is sampled in.
 
 Forward push splits a node's residual equally over its neighbours, so a seed's hop-1
-neighbours of DIFFERENT node types tie exactly. Ties used to be broken by the batch's
-edge type insertion order and local node numbering, which differ between an ABLP batch
-(anchor + co-seeded positive) and a node-only ``DistNeighborLoader`` batch (random
-negatives, inference). Sinusoidal positional encoding then turned that order into a
-positive-vs-negative signature. These tests pin the canonical order
-``(-weight, destination node type, global id)``.
+neighbours of DIFFERENT node types tie exactly. The batch's edge type insertion order
+differs between an ABLP batch (anchor + co-seeded positive) and a node-only
+``DistNeighborLoader`` batch (random negatives, inference), so it must not decide ties:
+sinusoidal positional encoding would turn that order into a positive-vs-negative
+signature. These tests pin the order ``(-weight, destination node type, global id)``;
+within a node type the PPR kernel already emits tied edges by global id.
 
 Graph (edge_dir="out", every edge stored in both directions):
 
@@ -36,7 +36,6 @@ from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
 from gigl.transforms.graph_transformer import (
     PPR_EXPANDED_FEATURE_NAME,
     build_ppr_sequence_grids,
-    get_node_global_ids_dict,
     get_node_type_offsets,
     lookup_pairwise_relation_indices,
 )
@@ -195,7 +194,6 @@ def _seed_view(datum: HeteroData, seed_type: str, seed_global_id: int) -> _SeedV
         return_edge_weights=True,
         return_relation_features=True,
         return_expanded_token_mask=True,
-        node_global_ids_dict=get_node_global_ids_dict(datum),
     )
     valid = grids.valid_mask[0]
     tokens = [homogeneous_names[i] for i in grids.node_index[0][valid].tolist()]
