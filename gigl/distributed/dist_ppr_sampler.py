@@ -1,5 +1,6 @@
 import asyncio
 from collections import defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Optional, Union, cast
 
@@ -59,10 +60,84 @@ _PPR_HOMOGENEOUS_EDGE_TYPE = (
 PPRTensorOutput = Union[torch.Tensor, dict[NodeType, torch.Tensor]]
 
 
-def _edge_type_key(edge_type: EdgeType) -> tuple[str, str, str]:
-    """``(src, relation, dst)`` as plain strings (GiGL ``EdgeType`` and GLT tuples compare equal)."""
-    src, relation, dst = edge_type
-    return (str(src), str(relation), str(dst))
+def validate_ppr_traversal_filters(
+    terminal_node_types: Collection[NodeType],
+    excluded_edge_types: Collection[EdgeType],
+    graph_edge_types: Optional[Collection[EdgeType]],
+) -> None:
+    """Check ``terminal_node_types`` and ``excluded_edge_types`` against the graph.
+
+    Both options are only supported on heterogeneous graphs.
+
+    Label edge types are not part of the graph PPR walks, so they cannot be excluded and
+    their node types do not count as known node types.
+
+    Args:
+        terminal_node_types: Node types that receive PPR mass but never propagate it.
+        excluded_edge_types: Graph edge types the PPR walk never follows.
+        graph_edge_types: The graph's edge types, or ``None`` for a homogeneous graph.
+            Pass ``None`` for labeled-homogeneous graphs too: they are heterogeneous only
+            to carry label edges.
+
+    Raises:
+        ValueError: If either option is set on a homogeneous graph, or names a node type or
+            edge type that is not in the graph.
+    """
+    if not terminal_node_types and not excluded_edge_types:
+        return
+    if graph_edge_types is None:
+        raise ValueError(
+            "terminal_node_types and excluded_edge_types are only supported for "
+            "heterogeneous PPR sampling."
+        )
+    known_edge_types: set[EdgeType] = set()
+    known_node_types: set[NodeType] = set()
+    for edge_type in graph_edge_types:
+        if is_label_edge_type(edge_type):
+            continue
+        known_edge_types.add(tuple(edge_type))
+        known_node_types.add(edge_type[0])
+        known_node_types.add(edge_type[-1])
+    unknown_terminal_types = set(terminal_node_types) - known_node_types
+    if unknown_terminal_types:
+        raise ValueError(
+            f"Unknown PPR terminal_node_types {sorted(unknown_terminal_types)}; "
+            f"graph node types are {sorted(known_node_types)}."
+        )
+    unknown_excluded_types: set[EdgeType] = set()
+    for edge_type in excluded_edge_types:
+        if tuple(edge_type) not in known_edge_types:
+            unknown_excluded_types.add(tuple(edge_type))
+    if unknown_excluded_types:
+        raise ValueError(
+            f"Unknown PPR excluded_edge_types {sorted(unknown_excluded_types)}; "
+            f"graph edge types are {sorted(known_edge_types)}."
+        )
+
+
+def validate_ppr_seed_types_are_not_terminal(
+    seed_node_types: Collection[NodeType],
+    terminal_node_types: Collection[NodeType],
+) -> None:
+    """Raise if a PPR seed node type is terminal.
+
+    A terminal seed never pushes, so its walk would stop at the seed. Under ABLP the
+    supervision (positive and negative label) node types are seeds too.
+
+    Args:
+        seed_node_types: Node types PPR runs a walk from.
+        terminal_node_types: Node types that receive PPR mass but never propagate it.
+
+    Raises:
+        ValueError: If any seed node type is terminal.
+    """
+    terminal_seed_types = set(seed_node_types) & set(terminal_node_types)
+    if terminal_seed_types:
+        raise ValueError(
+            f"PPR seed node types {sorted(terminal_seed_types)} are in "
+            "terminal_node_types; a terminal seed never propagates PPR mass. Under ABLP, "
+            "supervision node types are seeds too."
+        )
 
 
 @dataclass(frozen=True)
@@ -243,11 +318,13 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             original graph edges alongside virtual PPR edges. The sampler emits
             original edges from adjacency rows fetched while running PPR and whose
             source and destination are both in the final PPR-selected node set.
-        terminal_node_types: Node types that receive PPR mass but never propagate it (their
-            traversal edge types are dropped and their requeue threshold is 0, i.e. the kernel's
-            destination-only path). See ``PPRSamplerOptions.terminal_node_types``.
-        excluded_edge_types: Graph edge types the walk never follows (dropped from their anchor
-            node type's traversal edge types). See ``PPRSamplerOptions.excluded_edge_types``.
+        terminal_node_types: Node types that receive PPR mass but never propagate it.
+            Their traversal edge types are dropped and their requeue threshold is 0, which is
+            the kernel's destination-only path.
+            See ``PPRSamplerOptions.terminal_node_types``.
+        excluded_edge_types: Graph edge types the walk never follows.
+            They are dropped from their anchor node type's traversal edge types.
+            See ``PPRSamplerOptions.excluded_edge_types``.
     """
 
     def __init__(
@@ -265,12 +342,8 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         max_fetch_iterations: Optional[int] = None,
         typed_channel_ratios: Optional[dict[TypedPPRChannelKey, float]] = None,
         include_sampled_edges: bool = False,
-        terminal_node_types: Optional[
-            Union[list[NodeType], tuple[NodeType, ...], set[NodeType]]
-        ] = None,
-        excluded_edge_types: Optional[
-            Union[list[EdgeType], tuple[EdgeType, ...], set[EdgeType]]
-        ] = None,
+        terminal_node_types: Collection[NodeType] = (),
+        excluded_edge_types: Collection[EdgeType] = (),
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -285,12 +358,11 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         self._num_neighbors_per_hop = num_neighbors_per_hop
         self._max_fetch_iterations = max_fetch_iterations
         self._include_sampled_edges = include_sampled_edges
-        self._terminal_node_types: frozenset[NodeType] = frozenset(
-            terminal_node_types or ()
-        )
-        # Plain (src, rel, dst) string tuples, so GiGL EdgeType NamedTuples and GLT tuples compare equal.
-        self._excluded_edge_types: frozenset[tuple[str, str, str]] = frozenset(
-            _edge_type_key(edge_type) for edge_type in (excluded_edge_types or ())
+        self._terminal_node_types: frozenset[NodeType] = frozenset(terminal_node_types)
+        # tuple() accepts lists (for example from a YAML config). GiGL EdgeType NamedTuples
+        # hash and compare equal to plain tuples, so membership tests work for both.
+        self._excluded_edge_types: frozenset[EdgeType] = frozenset(
+            tuple(edge_type) for edge_type in excluded_edge_types
         )
 
         # Build mapping from node type to edge types that can be traversed from that node type.
@@ -327,75 +399,35 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         # Terminal ("dead-end") node types receive PPR mass but never propagate it: they keep
         # their edge type IDs (so IDs, degree validation and typed-channel allowlists are
         # unchanged) but get no traversal edge types in the kernel maps below, and an empty
-        # degree tensor (requeue threshold 0 => full absorption, the destination-only path).
-        if self._terminal_node_types:
-            if self._is_homogeneous:
-                raise ValueError(
-                    "terminal_node_types is only supported for heterogeneous PPR sampling."
-                )
-            known_node_types = {
-                node_type
-                for edge_type in self.edge_types
-                if not is_label_edge_type(edge_type)
-                for node_type in (edge_type[0], edge_type[-1])
-            }
-            unknown_terminal_types = self._terminal_node_types - known_node_types
-            if unknown_terminal_types:
-                raise ValueError(
-                    f"Unknown PPR terminal_node_types {sorted(unknown_terminal_types)}; "
-                    f"graph node types are {sorted(known_node_types)}."
-                )
-        # Excluded edge types are never walked: like terminal node types they keep their edge type
-        # IDs but are dropped from the traversal maps below, so their rows are never fetched.
-        if self._excluded_edge_types:
-            if self._is_homogeneous:
-                raise ValueError(
-                    "excluded_edge_types is only supported for heterogeneous PPR sampling."
-                )
-            known_edge_types = {
-                _edge_type_key(edge_type)
-                for edge_type in self.edge_types
-                if not is_label_edge_type(edge_type)
-            }
-            unknown_excluded_types = self._excluded_edge_types - known_edge_types
-            if unknown_excluded_types:
-                raise ValueError(
-                    f"Unknown PPR excluded_edge_types {sorted(unknown_excluded_types)}; "
-                    f"graph edge types are {sorted(known_edge_types)}."
-                )
-
-        def _traversable_edge_types(
-            node_type: NodeType, edge_types: list[EdgeType]
-        ) -> list[EdgeType]:
-            if node_type in self._terminal_node_types:
-                return []
-            if not self._excluded_edge_types:
-                return edge_types
-            return [
-                edge_type
-                for edge_type in edge_types
-                if _edge_type_key(edge_type) not in self._excluded_edge_types
-            ]
+        # degree tensor (requeue threshold 0, so they absorb everything, the destination-only
+        # path). Excluded edge types also keep their IDs but are dropped from the traversal
+        # maps, so their rows are never fetched.
+        validate_ppr_traversal_filters(
+            terminal_node_types=self._terminal_node_types,
+            excluded_edge_types=self._excluded_edge_types,
+            graph_edge_types=None if self._is_homogeneous else self.edge_types,
+        )
 
         # Edge types the walk follows from each node type: every edge type, minus those of
         # terminal node types and the excluded ones.
-        self._node_type_to_traversable_edge_types: dict[NodeType, list[EdgeType]] = {
-            node_type: _traversable_edge_types(node_type, edge_types)
-            for node_type, edge_types in self._node_type_to_edge_types.items()
-        }
+        self._node_type_to_traversable_edge_types: dict[NodeType, list[EdgeType]] = {}
+        for node_type, edge_types in self._node_type_to_edge_types.items():
+            self._node_type_to_traversable_edge_types[node_type] = (
+                self._get_traversable_edge_types(node_type, edge_types)
+            )
         if self._excluded_edge_types:
-            logger.info(
+            logger.debug(
                 f"PPR excluded_edge_types: never walked {sorted(self._excluded_edge_types)}."
             )
         if self._terminal_node_types:
-            dropped_edge_types = sorted(
-                edge_type
-                for node_type in self._terminal_node_types
-                for edge_type in self._node_type_to_edge_types.get(node_type, [])
-            )
-            logger.info(
+            dropped_edge_types: list[EdgeType] = []
+            for node_type in self._terminal_node_types:
+                dropped_edge_types.extend(
+                    self._node_type_to_edge_types.get(node_type, [])
+                )
+            logger.debug(
                 f"PPR terminal_node_types={sorted(self._terminal_node_types)}: dropped "
-                f"traversal edge types {dropped_edge_types}."
+                f"traversal edge types {sorted(dropped_edge_types)}."
             )
 
         typed_channel_groups, typed_channel_ratio_list = (
@@ -473,14 +505,17 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         # tensor; the C++ kernel returns 0 for those, matching _get_total_degree.
         # Terminal node types also get an empty tensor: the kernel then reads degree 0 for them
         # (requeue threshold 0), so a terminal node absorbs every residual it receives.
-        self._degree_tensors_for_cpp: list[torch.Tensor] = [
-            torch.zeros(0, dtype=torch.int32)
-            if node_type in self._terminal_node_types
-            else self._node_type_to_total_degree.get(
-                node_type, torch.zeros(0, dtype=torch.int32)
-            )
-            for node_type in all_node_types
-        ]
+        # Excluded edge types still count toward the stored total degree, which sets the
+        # requeue threshold; see ``PPRSamplerOptions.excluded_edge_types``.
+        self._degree_tensors_for_cpp: list[torch.Tensor] = []
+        for node_type in all_node_types:
+            if node_type in self._terminal_node_types:
+                degree_tensor = torch.zeros(0, dtype=torch.int32)
+            else:
+                degree_tensor = self._node_type_to_total_degree.get(
+                    node_type, torch.zeros(0, dtype=torch.int32)
+                )
+            self._degree_tensors_for_cpp.append(degree_tensor)
 
         self._typed_ppr_channel_to_node_type_id_to_edge_type_ids: TypedPPRChannelTraversalMaps = []
         if typed_channel_groups is not None:
@@ -492,6 +527,18 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                     node_types=self._ntype_id_to_ntype,
                 )
             )
+
+    def _get_traversable_edge_types(
+        self, node_type: NodeType, edge_types: list[EdgeType]
+    ) -> list[EdgeType]:
+        """Edge types the walk follows from ``node_type``: none if terminal, else non-excluded."""
+        if node_type in self._terminal_node_types:
+            return []
+        traversable_edge_types: list[EdgeType] = []
+        for edge_type in edge_types:
+            if edge_type not in self._excluded_edge_types:
+                traversable_edge_types.append(edge_type)
+        return traversable_edge_types
 
     def _convert_degree_tensors_to_dict(
         self,
@@ -1065,6 +1112,10 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         if is_hetero:
             assert isinstance(nodes_to_sample, dict)
             assert input_type is not None
+            if self._terminal_node_types:
+                validate_ppr_seed_types_are_not_terminal(
+                    nodes_to_sample.keys(), self._terminal_node_types
+                )
             nodes_by_seed_type = nodes_to_sample
 
             # Register all seeds (anchors + supervision nodes for ABLP) with the

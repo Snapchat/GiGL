@@ -32,7 +32,7 @@ from graphlearn_torch.sampler import (
 )
 from graphlearn_torch.utils import reverse_edge_type
 from torch_geometric.data import Data, HeteroData
-from torch_geometric.typing import EdgeType
+from torch_geometric.typing import EdgeType, NodeType
 from typing_extensions import Self
 
 import gigl.distributed.utils
@@ -47,6 +47,8 @@ from gigl.distributed.dist_ppr_sampler import (
     PPR_EDGE_INDEX_METADATA_KEY,
     PPR_EXPANDED_METADATA_KEY,
     PPR_WEIGHT_METADATA_KEY,
+    validate_ppr_seed_types_are_not_terminal,
+    validate_ppr_traversal_filters,
 )
 from gigl.distributed.dist_sampling_producer import DistSamplingProducer
 from gigl.distributed.graph_store.compute import async_request_server
@@ -57,6 +59,7 @@ from gigl.distributed.graph_store.messages import (
 )
 from gigl.distributed.graph_store.remote_channel import RemoteReceivingChannel
 from gigl.distributed.graph_store.remote_dist_dataset import RemoteDistDataset
+from gigl.distributed.sampler import ABLPNodeSamplerInput
 from gigl.distributed.sampler_options import PPRSamplerOptions, SamplerOptions
 from gigl.distributed.utils.channel import MonitoredShmChannel
 from gigl.distributed.utils.dist_typed_sampler import (
@@ -121,6 +124,64 @@ def _build_ppr_relation_channel_masks(
             key = tuple(batch_edge_type)
             channel_masks[key] = channel_masks.get(key, 0) | bit
     return channel_masks
+
+
+def _validate_ppr_traversal_filter_options(
+    sampler_options: PPRSamplerOptions,
+    sampler_input: Union[NodeSamplerInput, list[NodeSamplerInput]],
+    dataset_schema: DatasetSchema,
+) -> None:
+    """Fail fast on invalid ``terminal_node_types`` / ``excluded_edge_types``.
+
+    The sampler repeats these checks, but it runs in sampling workers or storage servers,
+    where an error is harder to see.
+
+    Labeled-homogeneous graphs are rejected along with homogeneous ones: they are
+    heterogeneous only to carry label edges.
+
+    Args:
+        sampler_options: The PPR sampler options.
+        sampler_input: The loader's seeds, one input per storage server in graph-store mode.
+        dataset_schema: The dataset's schema.
+
+    Raises:
+        ValueError: If an option is set on a homogeneous or labeled-homogeneous graph, names
+            a node type or edge type that is not in the graph, or makes a seed node type
+            (including an ABLP supervision node type) terminal.
+    """
+    if (
+        not sampler_options.terminal_node_types
+        and not sampler_options.excluded_edge_types
+    ):
+        return
+    graph_edge_types: Optional[list[EdgeType]] = dataset_schema.edge_types
+    if dataset_schema.is_homogeneous_with_labeled_edge_type:
+        graph_edge_types = None
+    validate_ppr_traversal_filters(
+        terminal_node_types=sampler_options.terminal_node_types,
+        excluded_edge_types=sampler_options.excluded_edge_types,
+        graph_edge_types=graph_edge_types,
+    )
+    if isinstance(sampler_input, list):
+        sampler_inputs = sampler_input
+    else:
+        sampler_inputs = [sampler_input]
+    seed_node_types: set[NodeType] = set()
+    for node_sampler_input in sampler_inputs:
+        if node_sampler_input.input_type is not None:
+            seed_node_types.add(node_sampler_input.input_type)
+        if isinstance(node_sampler_input, ABLPNodeSamplerInput):
+            # Label edge types connect the anchor type and a supervision type, in either
+            # orientation, so both ends are seed types.
+            label_edge_types = list(
+                node_sampler_input.positive_label_by_edge_types.keys()
+            ) + list(node_sampler_input.negative_label_by_edge_types.keys())
+            for label_edge_type in label_edge_types:
+                seed_node_types.add(label_edge_type[0])
+                seed_node_types.add(label_edge_type[-1])
+    validate_ppr_seed_types_are_not_terminal(
+        seed_node_types, sampler_options.terminal_node_types
+    )
 
 
 @dataclass(frozen=True)
@@ -315,6 +376,12 @@ class BaseDistLoader(DistLoader):
                 "PPR output. Homogeneous graphs and labeled-homogeneous ABLP "
                 "graphs produce homogeneous Data and cannot represent virtual "
                 "PPR and original edges as separate edge types."
+            )
+        if isinstance(sampler_options, PPRSamplerOptions):
+            _validate_ppr_traversal_filter_options(
+                sampler_options=sampler_options,
+                sampler_input=sampler_input,
+                dataset_schema=dataset_schema,
             )
         self._non_blocking_transfers = non_blocking_transfers
         self._backend_key = backend_key
