@@ -243,7 +243,7 @@ def _build_compact_graph(
 ) -> Graph:
     """A CPU graph over ``CompactTopology``, with the indptr forced to int64 when ``wide_indptr``."""
     limit = -1 if wide_indptr else torch.iinfo(torch.int32).max
-    with mock.patch("gigl.utils.csr.INT32_INDPTR_MAX_EDGES", limit):
+    with mock.patch("gigl.utils.csr._INT32_INDPTR_MAX_EDGES", limit):
         topology = CompactTopology(
             coo,
             layout="CSR",

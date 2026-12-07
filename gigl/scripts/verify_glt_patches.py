@@ -36,6 +36,7 @@ import subprocess
 import sys
 
 import torch
+from graphlearn_torch import py_graphlearn_torch as pywrap
 from graphlearn_torch.data import Graph, Topology
 
 # The CSR patch replaces at::_unique with a bitmap count; a column id beyond the id domain the bitmap can
@@ -75,7 +76,6 @@ def build_cpu_csr_graph(
 
 def _probe_cpu_random_missing_edge_ids(index_dtype: torch.dtype) -> None:
     """Exercise both CPU random sampler entry points in an isolated process."""
-    from graphlearn_torch import py_graphlearn_torch as pywrap
 
     indptr = torch.tensor([0, 2], dtype=torch.int64)
     indices = torch.tensor([4, 7], dtype=index_dtype)
@@ -220,7 +220,6 @@ def verify_int32_indices() -> bool:
 
     # Full fanout (req_num > max degree) makes UniformSample copy rather than draw, so the two
     # graphs are comparable id-by-id. This is the property whose failure is SILENT.
-    from graphlearn_torch import py_graphlearn_torch as pywrap
 
     seeds = torch.tensor([0, 2], dtype=torch.int64)
     neighbors64, degrees64 = pywrap.CPURandomSampler(graph64.graph_handler).sample(
@@ -286,8 +285,6 @@ def verify_queue_teardown() -> bool:
     dequeued message is in flight.
     """
     import pickle
-
-    from graphlearn_torch import py_graphlearn_torch as pywrap
 
     marker = getattr(pywrap.SampleQueue, "supports_unpin_on_teardown", None)
     compiled_in = _check(
@@ -367,7 +364,6 @@ def verify_int32_indptr() -> bool:
     int64 columns and the both-int32 layout GiGL builds. Identical sampling is the property whose
     failure is silent: a reader that mistook int32 offsets for int64 would sample the wrong rows.
     """
-    from graphlearn_torch import py_graphlearn_torch as pywrap
 
     indptr_values = [0, 3, 3, 6]
     column_values = [5, 2, 9, 1, 7, 4]

@@ -53,14 +53,14 @@ DEFAULT_SORT_BLOCK_EDGES = 1 << 25
 DEFAULT_BAND_BYTES = 4 * 2**30
 # The largest edge count whose offsets (the indptr values, 0..num_edges) fit in int32. Tests lower
 # this to exercise the int64 fallback without allocating 2**31 edges; it is not a tuning knob.
-INT32_INDPTR_MAX_EDGES = torch.iinfo(torch.int32).max
+_INT32_INDPTR_MAX_EDGES = torch.iinfo(torch.int32).max
 
 
 def select_indptr_dtype(num_edges: int) -> torch.dtype:
     """Return the narrowest dtype that holds every offset of an ``indptr`` over ``num_edges`` edges.
 
     The values of ``indptr`` are edge offsets in ``[0, num_edges]``, so int32 is exact while
-    ``num_edges`` is at most ``INT32_INDPTR_MAX_EDGES`` and int64 is needed beyond it. The count
+    ``num_edges`` is at most ``_INT32_INDPTR_MAX_EDGES`` and int64 is needed beyond it. The count
     is per CSR, i.e. the edges this rank holds of one edge type, not the graph total.
 
     Example:
@@ -75,7 +75,7 @@ def select_indptr_dtype(num_edges: int) -> torch.dtype:
     Returns:
         torch.dtype: ``torch.int32`` or ``torch.int64``.
     """
-    return torch.int32 if num_edges <= INT32_INDPTR_MAX_EDGES else torch.int64
+    return torch.int32 if num_edges <= _INT32_INDPTR_MAX_EDGES else torch.int64
 
 
 def _first_row_at_or_past(indptr: torch.Tensor, edge_offset: int) -> int:
@@ -369,11 +369,10 @@ def build_csr_from_coo(
             edge_ids=edge_ids,
         )
     indptr[0] = 0
-    # The degrees are int64; casting inside cumsum keeps the running sum in indptr's dtype, which
-    # holds it because the total is num_edges.
-    torch.cumsum(
-        parallel_degrees(row, num_rows), dim=0, dtype=indptr.dtype, out=indptr[1:]
-    )
+    # Counted straight into indptr and summed in place, so no separate degree array is allocated.
+    # The running sum fits indptr's dtype because the total is num_edges.
+    parallel_degrees(row, indptr[1:])
+    indptr[1:].cumsum_(0)
     gc.collect()
 
     # random_access=True: the scatter writes all over the array, so memory is preferred; bands

@@ -507,7 +507,7 @@ class IndptrDtypeTest(TestCase):
     """The indptr is int32 while the edge count fits and int64 beyond it, in every code path.
 
     A graph past 2**31 edges cannot be allocated in a unit test, so the overflow boundary is
-    exercised by lowering ``INT32_INDPTR_MAX_EDGES``; the default is asserted separately.
+    exercised by lowering ``_INT32_INDPTR_MAX_EDGES``; the default is asserted separately.
     """
 
     @parameterized.expand(
@@ -538,7 +538,7 @@ class IndptrDtypeTest(TestCase):
     def test_the_lowered_limit_moves_the_boundary(
         self, _name: str, num_edges: int, expected: torch.dtype
     ) -> None:
-        with mock.patch("gigl.utils.csr.INT32_INDPTR_MAX_EDGES", 100):
+        with mock.patch("gigl.utils.csr._INT32_INDPTR_MAX_EDGES", 100):
             self.assertEqual(select_indptr_dtype(num_edges), expected)
 
     @parameterized.expand(
@@ -556,7 +556,7 @@ class IndptrDtypeTest(TestCase):
         col = torch.randint(0, num_rows, (4_000,), generator=generator).to(column_dtype)
 
         narrow = build_csr_from_coo(row, col, num_rows=num_rows, retain_edge_ids=True)
-        with mock.patch("gigl.utils.csr.INT32_INDPTR_MAX_EDGES", 100):
+        with mock.patch("gigl.utils.csr._INT32_INDPTR_MAX_EDGES", 100):
             wide = build_csr_from_coo(row, col, num_rows=num_rows, retain_edge_ids=True)
 
         self.assertEqual(narrow.indptr.dtype, torch.int32)
@@ -571,7 +571,7 @@ class IndptrDtypeTest(TestCase):
         self.assertEqual(
             build_csr_from_coo(empty, empty, num_rows=4).indptr.dtype, torch.int32
         )
-        with mock.patch("gigl.utils.csr.INT32_INDPTR_MAX_EDGES", -1):
+        with mock.patch("gigl.utils.csr._INT32_INDPTR_MAX_EDGES", -1):
             self.assertEqual(
                 build_csr_from_coo(empty, empty, num_rows=4).indptr.dtype, torch.int64
             )
@@ -623,7 +623,7 @@ class IndptrDtypeTest(TestCase):
             )
 
         narrow_topology = build()
-        with mock.patch("gigl.utils.csr.INT32_INDPTR_MAX_EDGES", 100):
+        with mock.patch("gigl.utils.csr._INT32_INDPTR_MAX_EDGES", 100):
             wide_topology = build()
 
         self.assertEqual(narrow_topology.indptr.dtype, torch.int32)
