@@ -56,15 +56,16 @@ _INT32_MAX: Final[int] = torch.iinfo(torch.int32).max
 # All-reduce the degree tensor one slice at a time. The full padded int64
 # tensor for a large graph is several GiB; materializing it (plus the collective
 # buffer) on the process-group device OOMs small GPUs. Since the result is
-# CPU-bound anyway, only one slice is moved to the device per collective. A
-# chunked element-wise SUM is bit-identical to a whole-tensor SUM (every rank
-# pads to the same size and uses identical slice bounds). This runs once at
-# loader setup, so it adds no per-batch throughput cost.
+# CPU-bound anyway, only one int64 slice (64M x 8 B = 512 MB) is on the device
+# per collective. A chunked element-wise SUM is bit-identical to a whole-tensor
+# SUM because every rank pads to the same size and uses identical slice bounds,
+# so all ranks issue the same collectives in lockstep. This runs once at loader
+# setup, so it adds no per-batch throughput cost.
 _DEGREE_ALLREDUCE_CHUNK: Final[int] = 64_000_000
 
 # Host-side slice size for summing degrees across edge types. Every rank on a
-# machine runs this at once, so the int64 temporaries (about four per slice)
-# are kept small.
+# machine runs this at once, so each rank holds one int64 slice at a time
+# (16M x 8 B = 128 MB).
 _DEGREE_ACCUMULATE_CHUNK: Final[int] = 16_000_000
 
 
@@ -186,11 +187,9 @@ def _accumulate_degrees_in_place(
     for start in range(0, len(degrees), chunk_size):
         end = min(start + chunk_size, len(degrees))
         segment = existing[start:end]
-        segment.copy_(
-            _clamp_to_int32(
-                segment.to(torch.int64) + degrees[start:end].to(torch.int64)
-            )
-        )
+        widened = segment.to(torch.int64)
+        widened.add_(degrees[start:end]).clamp_(max=_INT32_MAX)
+        segment.copy_(widened)
     return existing
 
 
@@ -256,44 +255,48 @@ def _all_reduce_single_degree_tensor(
     device: torch.device,
     chunk_size: int = _DEGREE_ALLREDUCE_CHUNK,
 ) -> torch.Tensor:
-    """All-reduce a single tensor with size sync and over-counting correction.
+    """All-reduce a single int32 degree tensor with size sync and over-counting correction.
 
     The reduction is chunked so only one ``chunk_size`` slice is resident on
-    ``device`` at a time, keeping the (potentially multi-GiB) degree tensor off
-    the GPU except for the slice currently being reduced.
+    ``device`` at a time (see ``_DEGREE_ALLREDUCE_CHUNK``).
 
-    The result is written into an int32 buffer on the host. When ``tensor`` is
-    already int32 and needs no padding, that buffer is ``tensor`` itself, so its
+    The result is written into an int32 buffer on the host.
+    When ``tensor`` needs no padding, that buffer is ``tensor`` itself, so its
     contents are overwritten with the reduced degrees.
+
+    Args:
+        tensor (torch.Tensor): int32 degrees on the host.
+        local_world_size (int): Number of ranks on this machine, each of which
+            contributes the same degrees.
+        device (torch.device): Process-group device for the collectives.
+        chunk_size (int): Number of nodes reduced per collective.
+
+    Returns:
+        torch.Tensor: int32 reduced degrees, saturated at int32 max.
+
+    Raises:
+        ValueError: If ``tensor`` is not int32.
     """
+    if tensor.dtype != torch.int32:
+        raise ValueError(f"Expected int32 degrees, got {tensor.dtype}.")
     # Synchronize max size across all ranks.
     local_size = torch.tensor([tensor.size(0)], dtype=torch.long, device=device)
     torch.distributed.all_reduce(local_size, op=torch.distributed.ReduceOp.MAX)
     max_size = int(local_size.item())
 
-    # Pad on CPU in int32. Each slice is widened to int64 only while it is being
-    # reduced, so the host never holds a full int64 copy of the tensor, which
-    # would be multiplied by every rank on the machine.
-    padded = _pad_to_size(tensor, max_size).to(torch.int32)
-    # Reduce the degree tensor one contiguous slice at a time. Every rank agreed
-    # on max_size above, so all ranks iterate identical [start, end) bounds and
-    # issue the same number of all_reduce calls -- the collective stays in
-    # lockstep and cannot hang on a rank-count mismatch. Only the current slice is
-    # copied to the device and each summed slice is written straight back to CPU,
-    # so peak device memory is a single chunk rather than the whole (multi-GiB)
-    # tensor. Summing per-slice is exact: each element belongs to exactly one
-    # slice and is reduced across all ranks there.
+    # Pad on CPU in int32, so the host never holds a full int64 copy, which
+    # every rank on the machine would multiply.
+    padded = _pad_to_size(tensor, max_size)
     for start in range(0, max_size, chunk_size):
         end = min(start + chunk_size, max_size)
         # int64 on the device: the pre-correction sum counts each machine's
         # degrees local_world_size times and can exceed int32.
         chunk = padded[start:end].to(device=device, dtype=torch.int64)
         torch.distributed.all_reduce(chunk, op=torch.distributed.ReduceOp.SUM)
-        # Correct for over-counting, then clamp before casting so high-degree
-        # nodes saturate instead of wrapping. Written back into the int32 slice.
-        padded[start:end] = _clamp_to_int32(
-            torch.div(chunk, local_world_size, rounding_mode="floor")
-        ).cpu()
+        # Correct for over-counting, then clamp so the int32 write-back
+        # saturates instead of wrapping. In place, so the device holds one slice.
+        chunk.div_(local_world_size, rounding_mode="floor").clamp_(max=_INT32_MAX)
+        padded[start:end] = chunk.cpu()
 
     return padded
 

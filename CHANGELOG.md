@@ -12,9 +12,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   instead of glibc malloc, so GLT sampler worker processes return freed memory to the OS rather than growing for the
   whole job. Set `LD_PRELOAD=` (empty) in the container environment to go back to glibc malloc. The Dataflow image is
   unchanged by @kmontemayor2-sc
-- Sum degree tensors across edge types in place, one fixed-size int64 slice at a time, and pad the degree all-reduce
-  input in int32 rather than int64, so each rank no longer builds full-size int64 copies of the degrees on the host.
-  Degrees above the int32 max still saturate instead of wrapping by @mkolodner-sc
+
+### Fixed
+
+- Computing degree tensors no longer builds full-size int64 copies of the degrees on the host, and the degree
+  all-reduce holds one int64 slice on the process-group device at a time, which lowers peak memory per rank on large
+  graphs. Results are unchanged by @mkolodner-sc
 
 ## [0.4.0] - Nov 19, 2026
 
