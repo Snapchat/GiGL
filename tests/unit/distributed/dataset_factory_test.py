@@ -1,6 +1,8 @@
 import datetime
+import inspect
 import os
 from collections import abc
+from typing import Optional
 from unittest import mock
 
 import torch
@@ -10,7 +12,9 @@ from parameterized import param, parameterized
 from gigl.common.utils.feature_quantization.lossless_compression import (
     FEATURE_COMPRESSION_ENV,
 )
+from gigl.distributed.constants import DATASET_BUILD_PROCESS_GROUP_TIMEOUT_ENV
 from gigl.distributed.dataset_factory import (
+    _build_dataset_process,
     build_dataset,
     build_dataset_from_task_config_uri,
 )
@@ -77,11 +81,14 @@ class TestDatasetFactory(TestCase):
         # With no caller process group, build_dataset creates one; the timeout must reach it.
         torch.distributed.destroy_process_group()
         timeout = datetime.timedelta(minutes=90)
-        with mock.patch.object(
-            torch.distributed,
-            "init_process_group",
-            side_effect=RuntimeError("stop after init"),
-        ) as init_process_group:
+        with (
+            mock.patch("gigl.distributed.dataset_factory.mp.Manager"),
+            mock.patch.object(
+                torch.distributed,
+                "init_process_group",
+                side_effect=RuntimeError("stop after init"),
+            ) as init_process_group,
+        ):
             with self.assertRaisesRegex(RuntimeError, "stop after init"):
                 build_dataset(
                     serialized_graph_metadata=mock.MagicMock(),
@@ -89,6 +96,100 @@ class TestDatasetFactory(TestCase):
                     process_group_timeout=timeout,
                 )
         init_process_group.assert_called_once_with(backend="gloo", timeout=timeout)
+
+    @parameterized.expand(
+        [
+            param(
+                "argument",
+                process_group_timeout=datetime.timedelta(minutes=90),
+                env_value=None,
+                expected_timeout=datetime.timedelta(minutes=90),
+            ),
+            param(
+                "argument_wins_over_environment",
+                process_group_timeout=datetime.timedelta(minutes=90),
+                env_value="60",
+                expected_timeout=datetime.timedelta(minutes=90),
+            ),
+            param(
+                "environment",
+                process_group_timeout=None,
+                env_value="5400",
+                expected_timeout=datetime.timedelta(seconds=5400),
+            ),
+            param(
+                "torch_default",
+                process_group_timeout=None,
+                env_value=None,
+                expected_timeout=None,
+            ),
+        ]
+    )
+    def test_process_group_timeout_reaches_the_splitter_process(
+        self,
+        _,
+        process_group_timeout: Optional[datetime.timedelta],
+        env_value: Optional[str],
+        expected_timeout: Optional[datetime.timedelta],
+    ) -> None:
+        # The splitter group is created in the spawned process, so check the timeout it is handed,
+        # bound by parameter name so the check survives reordering of the spawn arguments.
+        env_overrides: dict[str, str] = {}
+        if env_value is not None:
+            env_overrides[DATASET_BUILD_PROCESS_GROUP_TIMEOUT_ENV] = env_value
+        with (
+            mock.patch.dict(os.environ, env_overrides),
+            mock.patch("gigl.distributed.dataset_factory.mp.Manager"),
+            mock.patch(
+                "gigl.distributed.dataset_factory.mp.spawn",
+                side_effect=RuntimeError("stop at spawn"),
+            ) as spawn,
+        ):
+            if env_value is None:
+                os.environ.pop(DATASET_BUILD_PROCESS_GROUP_TIMEOUT_ENV, None)
+            with self.assertRaisesRegex(RuntimeError, "stop at spawn"):
+                build_dataset(
+                    serialized_graph_metadata=mock.MagicMock(),
+                    sample_edge_direction="out",
+                    process_group_timeout=process_group_timeout,
+                )
+        spawn_args = spawn.call_args.kwargs["args"]
+        bound_arguments = inspect.signature(_build_dataset_process).bind(0, *spawn_args)
+        self.assertEqual(
+            bound_arguments.arguments["process_group_timeout"], expected_timeout
+        )
+
+    @parameterized.expand(
+        [
+            param(
+                "non_positive_argument",
+                process_group_timeout=datetime.timedelta(0),
+                env_value=None,
+            ),
+            param(
+                "non_integer_environment", process_group_timeout=None, env_value="soon"
+            ),
+            param(
+                "non_positive_environment", process_group_timeout=None, env_value="0"
+            ),
+        ]
+    )
+    def test_invalid_process_group_timeout_raises(
+        self,
+        _,
+        process_group_timeout: Optional[datetime.timedelta],
+        env_value: Optional[str],
+    ) -> None:
+        env_overrides: dict[str, str] = {}
+        if env_value is not None:
+            env_overrides[DATASET_BUILD_PROCESS_GROUP_TIMEOUT_ENV] = env_value
+        with mock.patch.dict(os.environ, env_overrides):
+            with self.assertRaises(ValueError):
+                build_dataset(
+                    serialized_graph_metadata=mock.MagicMock(),
+                    sample_edge_direction="out",
+                    process_group_timeout=process_group_timeout,
+                )
 
     def test_node_and_edge_features_are_compressed_by_default_and_off_keeps_float32(
         self,

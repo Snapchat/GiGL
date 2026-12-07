@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `build_dataset` and `build_dataset_from_task_config_uri` take an optional `process_group_timeout`
+  (`datetime.timedelta`) for the gloo process groups dataset building creates. When it is `None`, the
+  `GIGL_DATASET_BUILD_PROCESS_GROUP_TIMEOUT_SECONDS` environment variable sets it, and when that is unset torch's
+  default is kept. RPC timeouts are unaffected by @mkolodner-sc
+
 ### Changed
 
 - The CPU and CUDA images use jemalloc (`LD_PRELOAD` of the distro `libjemalloc2`, `MALLOC_CONF=background_thread:true`)

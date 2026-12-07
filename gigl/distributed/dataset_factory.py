@@ -28,7 +28,10 @@ from gigl.common.logger import Logger
 from gigl.common.utils.decorator import tf_on_cpu
 from gigl.common.utils.garbage_collection import freeze_gc
 from gigl.common.utils.parse import str_to_bool
-from gigl.distributed.constants import DEFAULT_MASTER_DATA_BUILDING_PORT
+from gigl.distributed.constants import (
+    DEFAULT_MASTER_DATA_BUILDING_PORT,
+    resolve_dataset_build_process_group_timeout,
+)
 from gigl.distributed.dist_context import DistributedContext
 from gigl.distributed.dist_dataset import DistDataset
 from gigl.distributed.dist_partitioner import DistPartitioner
@@ -310,7 +313,7 @@ def _build_dataset_process(
         _ssl_positive_label_percentage (Optional[float]): Percentage of edges to select as self-supervised labels. Must be None if supervised edge labels are provided in advance.
             Slotted for refactor once this functionality is available in the transductive `splitter` directly
         process_group_timeout (Optional[datetime.timedelta]): Timeout for the gloo process group the distributed
-            splitter uses. ``None`` keeps torch's default.
+            splitter uses, already resolved by ``build_dataset``. ``None`` keeps torch's default.
     """
 
     # Sets up the worker group and rpc connection. We need to ensure we cleanup by calling shutdown_rpc() after we no longer need the rpc connection.
@@ -431,11 +434,21 @@ def build_dataset(
             unaffected.
             TODO(kmonte): remove retain_edge_ids once internal callers no longer set it.
         process_group_timeout (Optional[datetime.timedelta]): Timeout for the gloo process groups
-            this function creates: the ``env://`` group it initializes when the caller has none, and
-            the group the distributed splitter uses. Collectives on a large graph can take longer
-            than torch's default (30 minutes for gloo) across many nodes, for example the
-            splitter's barriers while the partitioned graph is assembled. ``None`` keeps torch's
-            default. A process group the caller already initialized keeps its own timeout.
+            this function creates.
+
+            The ``env://`` group, created only when the caller has none, carries the rendezvous and
+            the setup broadcasts (master IP address and free ports).
+
+            The distributed splitter's group carries its ``all_gather``, which waits for the slowest
+            rank to finish loading, partitioning and building its partition.
+
+            ``None`` falls back to the ``GIGL_DATASET_BUILD_PROCESS_GROUP_TIMEOUT_SECONDS``
+            environment variable, and to torch's default (see
+            ``torch.distributed.init_process_group``) when that is unset.
+
+            A process group the caller already initialized keeps its own timeout.
+
+            RPC timeouts, such as those of the partitioner, are unaffected.
 
     Node and edge feature columns are losslessly compressed unless the ``GIGL_FEATURE_COMPRESSION`` environment variable is
     ``off`` (case-insensitive). Unset or ``auto`` compresses: every column that is integral on all ranks (for example
@@ -457,6 +470,10 @@ def build_dataset(
 
     assert sample_edge_direction == "in" or sample_edge_direction == "out", (
         f"Provided edge direction from inference args must be one of `in` or `out`, got {sample_edge_direction}"
+    )
+
+    process_group_timeout = resolve_dataset_build_process_group_timeout(
+        process_group_timeout
     )
 
     if splitter is not None:
@@ -560,6 +577,7 @@ def build_dataset_from_task_config_uri(
     distributed_context: Optional[DistributedContext] = None,
     is_inference: bool = True,
     _tfrecord_uri_pattern: str = ".*-of-.*\.tfrecord(\.gz)?$",
+    process_group_timeout: Optional[datetime.timedelta] = None,
 ) -> DistDataset:
     """
     Builds a dataset from a provided `task_config_uri` as part of GiGL orchestration. Parameters to
@@ -600,6 +618,10 @@ def build_dataset_from_task_config_uri(
         is_inference (bool): Whether the run is for inference or training. If True, arguments will
             be read from inferenceArgs. Otherwise, arguments witll be read from trainerArgs.
         _tfrecord_uri_pattern (str): INTERNAL ONLY. Regex pattern for loading serialized tf records. Defaults to ".*-of-.*\.tfrecord(\.gz)?$".
+        process_group_timeout (Optional[datetime.timedelta]): Timeout for the gloo process groups dataset
+            building creates. See ``build_dataset``.
+            ``None`` falls back to the ``GIGL_DATASET_BUILD_PROCESS_GROUP_TIMEOUT_SECONDS`` environment variable,
+            so orchestrated jobs can set it without code changes.
     """
 
     if distributed_context is not None:
@@ -704,6 +726,7 @@ def build_dataset_from_task_config_uri(
         splitter=splitter,
         _ssl_positive_label_percentage=ssl_positive_label_percentage,
         retain_edge_ids=retain_edge_ids,
+        process_group_timeout=process_group_timeout,
     )
     dataset.max_labels_per_anchor_node = max_labels_per_anchor_node
 
