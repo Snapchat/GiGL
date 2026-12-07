@@ -290,6 +290,9 @@ def _all_reduce_single_degree_tensor(
         torch.distributed.all_reduce(chunk, op=torch.distributed.ReduceOp.SUM)
         # Correct for over-counting, then clamp so the int32 write-back
         # saturates instead of wrapping. In place, so the device holds one slice.
+        # TODO(mkolodner-sc): Compute degrees once per machine in build_dataset, which
+        # already runs one process per machine, so there is no over-count to divide out
+        # and each rank no longer repeats the computation.
         chunk.div_(local_world_size, rounding_mode="floor").clamp_(max=_INT32_MAX)
         padded[start:end] = chunk.cpu()
 
