@@ -19,7 +19,7 @@ index 058353e..c00860b 100644
 @@ -167,7 +167,27 @@ void Graph::InitCPUGraphFromCSR(
    CheckEq<int64_t>(indptr.dim(), 1);
    CheckEq<int64_t>(indices.dim(), 1);
-
+ 
 -  row_ptr_ = indptr.data_ptr<int64_t>();
 +  // Row pointers (indptr) may be int32 or int64. The values are edge offsets in [0, edge_count], so
 +  // int32 is only valid while edge_count fits in int32; that is checked below. Exactly one of
@@ -61,36 +61,31 @@ index 4f2a34e..67e4d31 100644
    int64_t row_num = graph_->GetRowCount();
    int64_t col_num = graph_->GetColCount();
 diff --git a/graphlearn_torch/csrc/cpu/random_sampler.cc b/graphlearn_torch/csrc/cpu/random_sampler.cc
-index 1547197..9fe52d1 100644
+index 1547197..e688179 100644
 --- a/graphlearn_torch/csrc/cpu/random_sampler.cc
 +++ b/graphlearn_torch/csrc/cpu/random_sampler.cc
-@@ -74,13 +74,38 @@ void UniformSampleImpl(const ColT* col_begin,
+@@ -18,6 +18,8 @@ limitations under the License.
+ 
+ #include <cstdint>
+ #include <cassert>
++#include <utility>
++#include <vector>
+ 
+ namespace graphlearn_torch {
+ 
+@@ -74,13 +76,24 @@ void UniformSampleImpl(const ColT* col_begin,
    }
  }
-
+ 
 -template <typename ColT>
-+// Per-node neighbor count, generic over the row-pointer storage type RowT (int32 or int64; see
-+// Graph::RowIsInt32). The indptr values are edge offsets in [0, edge_count]; degrees are computed
-+// in int64 regardless, so narrowing the stored indptr never narrows the arithmetic.
++// Per-node neighbor count; defined at the end of this file.
 +template <typename RowT>
 +void FillNbrsNumImpl(const int64_t* nodes,
 +                     const int32_t bs,
 +                     const int32_t req_num,
 +                     const int64_t row_count,
 +                     const RowT* row_ptr,
-+                     int64_t* out_nbr_num) {
-+  at::parallel_for(0, bs, 1, [&](int32_t start, int32_t end){
-+    for(int32_t i = start; i < end; i++){
-+      auto v = nodes[i];
-+      if (v < row_count) {
-+        out_nbr_num[i] = std::min(static_cast<int64_t>(req_num),
-+          static_cast<int64_t>(row_ptr[v+1]) - static_cast<int64_t>(row_ptr[v]));
-+      } else {
-+        out_nbr_num[i] = 0;
-+      }
-+    }
-+  });
-+}
++                     int64_t* out_nbr_num);
 +
 +// Generic over both the row-pointer type RowT and the column-id type ColT. row_ptr[v] indexes
 +// col_idx; the two narrow independently (see Graph::RowIsInt32 / Graph::ColIsInt32).
@@ -105,10 +100,10 @@ index 1547197..9fe52d1 100644
                            const ColT* col_idx,
                            int64_t* out_nbrs) {
    at::parallel_for(0, bs, 1, [&](int32_t start, int32_t end){
-@@ -94,13 +119,13 @@ void CSRRowWiseSampleImpl(const int64_t* nodes,
+@@ -94,13 +107,13 @@ void CSRRowWiseSampleImpl(const int64_t* nodes,
    });
  }
-
+ 
 -template <typename ColT>
 +template <typename RowT, typename ColT>
  void CSRRowWiseSampleImpl(const int64_t* nodes,
@@ -121,57 +116,71 @@ index 1547197..9fe52d1 100644
                            const ColT* col_idx,
                            const int64_t* edge_ids,
                            int64_t* out_nbrs,
-@@ -124,13 +149,16 @@ CPURandomSampler::Sample(const torch::Tensor& nodes, int32_t req_num) {
+@@ -117,6 +130,25 @@ void CSRRowWiseSampleImpl(const int64_t* nodes,
+   });
+ }
+ 
++// Calls fn(row_ptr, col_idx) with the graph's row-pointer and column-id pointers at their storage
++// types (int32 or int64 each; see Graph::RowIsInt32 / Graph::ColIsInt32). The widths are runtime
++// properties of the graph, so this is the one place that branches on them.
++template <typename GraphT, typename Fn>
++void VisitCSR(GraphT* graph, Fn&& fn) {
++  auto with_cols = [&](auto row_ptr) {
++    if (graph->ColIsInt32()) {
++      fn(row_ptr, graph->GetColIdx32());
++    } else {
++      fn(row_ptr, graph->GetColIdx());
++    }
++  };
++  if (graph->RowIsInt32()) {
++    with_cols(graph->GetRowPtr32());
++  } else {
++    with_cols(graph->GetRowPtr());
++  }
++}
++
+ }  // namespace
+ 
+ std::tuple<torch::Tensor, torch::Tensor>
+@@ -124,27 +156,22 @@ CPURandomSampler::Sample(const torch::Tensor& nodes, int32_t req_num) {
    if (req_num < 0) req_num = std::numeric_limits<int32_t>::max();
    const int64_t* nodes_ptr = nodes.data_ptr<int64_t>();
    int64_t bs = nodes.size(0);
 -  const auto row_ptr = graph_->GetRowPtr();
 -  const auto col_idx = graph_->GetColIdx();
    const auto row_count = graph_->GetRowCount();
-+  const bool row_is_int32 = graph_->RowIsInt32();
-
+ 
    torch::Tensor nbrs_num = torch::empty(bs, nodes.options());
    auto nbrs_num_ptr = nbrs_num.data_ptr<int64_t>();
 -  FillNbrsNum(nodes_ptr, bs, req_num, row_count, row_ptr, nbrs_num_ptr);
-+  if (row_is_int32) {
-+    FillNbrsNumImpl(nodes_ptr, bs, req_num, row_count, graph_->GetRowPtr32(), nbrs_num_ptr);
-+  } else {
-+    FillNbrsNumImpl(nodes_ptr, bs, req_num, row_count, graph_->GetRowPtr(), nbrs_num_ptr);
-+  }
-   int64_t nbrs_offset[bs + 1];
-   nbrs_offset[0] = 0;
-   for(int64_t i = 1; i <= bs; ++i) {
-@@ -138,12 +166,24 @@ CPURandomSampler::Sample(const torch::Tensor& nodes, int32_t req_num) {
-   }
-
-   torch::Tensor nbrs = torch::empty(nbrs_offset[bs], nodes.options());
+-  int64_t nbrs_offset[bs + 1];
+-  nbrs_offset[0] = 0;
+-  for(int64_t i = 1; i <= bs; ++i) {
+-    nbrs_offset[i] = nbrs_offset[i - 1] + nbrs_num_ptr[i - 1];
+-  }
++  torch::Tensor nbrs;
++  VisitCSR(graph_, [&](auto row_ptr, auto col_idx) {
++    FillNbrsNumImpl(nodes_ptr, bs, req_num, row_count, row_ptr, nbrs_num_ptr);
++    std::vector<int64_t> nbrs_offset(bs + 1, 0);
++    for(int64_t i = 1; i <= bs; ++i) {
++      nbrs_offset[i] = nbrs_offset[i - 1] + nbrs_num_ptr[i - 1];
++    }
+ 
+-  torch::Tensor nbrs = torch::empty(nbrs_offset[bs], nodes.options());
 -  if (graph_->ColIsInt32()) {
 -    CSRRowWiseSampleImpl(nodes_ptr, nbrs_offset, bs, req_num, row_count,
 -      row_ptr, graph_->GetColIdx32(), nbrs.data_ptr<int64_t>());
-+  int64_t* out_nbrs = nbrs.data_ptr<int64_t>();
-+  // Dispatch independently on the row-pointer and column-id storage dtypes.
-+  if (row_is_int32) {
-+    if (graph_->ColIsInt32()) {
-+      CSRRowWiseSampleImpl(nodes_ptr, nbrs_offset, bs, req_num, row_count,
-+        graph_->GetRowPtr32(), graph_->GetColIdx32(), out_nbrs);
-+    } else {
-+      CSRRowWiseSampleImpl(nodes_ptr, nbrs_offset, bs, req_num, row_count,
-+        graph_->GetRowPtr32(), graph_->GetColIdx(), out_nbrs);
-+    }
-   } else {
+-  } else {
 -    CSRRowWiseSampleImpl(nodes_ptr, nbrs_offset, bs, req_num, row_count,
--      row_ptr, col_idx, nbrs.data_ptr<int64_t>());
-+    if (graph_->ColIsInt32()) {
-+      CSRRowWiseSampleImpl(nodes_ptr, nbrs_offset, bs, req_num, row_count,
-+        graph_->GetRowPtr(), graph_->GetColIdx32(), out_nbrs);
-+    } else {
-+      CSRRowWiseSampleImpl(nodes_ptr, nbrs_offset, bs, req_num, row_count,
-+        graph_->GetRowPtr(), graph_->GetColIdx(), out_nbrs);
-+    }
-   }
++    nbrs = torch::empty(nbrs_offset[bs], nodes.options());
++    CSRRowWiseSampleImpl(nodes_ptr, nbrs_offset.data(), bs, req_num, row_count,
+       row_ptr, col_idx, nbrs.data_ptr<int64_t>());
+-  }
++  });
    return std::make_tuple(nbrs, nbrs_num);
  }
-@@ -153,14 +193,17 @@ CPURandomSampler::SampleWithEdge(const torch::Tensor& nodes, int32_t req_num) {
+ 
+@@ -153,54 +180,54 @@ CPURandomSampler::SampleWithEdge(const torch::Tensor& nodes, int32_t req_num) {
    if (req_num < 0) req_num = std::numeric_limits<int32_t>::max();
    const int64_t* nodes_ptr = nodes.data_ptr<int64_t>();
    int64_t bs = nodes.size(0);
@@ -179,78 +188,93 @@ index 1547197..9fe52d1 100644
 -  const auto col_idx = graph_->GetColIdx();
    const auto edge_ids = graph_->GetEdgeId();
    const auto row_count = graph_->GetRowCount();
-+  const bool row_is_int32 = graph_->RowIsInt32();
-
+ 
    torch::Tensor nbrs_num = torch::empty(bs, nodes.options());
    auto nbrs_num_ptr = nbrs_num.data_ptr<int64_t>();
 -  FillNbrsNum(nodes_ptr, bs, req_num, row_count, row_ptr, nbrs_num_ptr);
-+  if (row_is_int32) {
-+    FillNbrsNumImpl(nodes_ptr, bs, req_num, row_count, graph_->GetRowPtr32(), nbrs_num_ptr);
-+  } else {
-+    FillNbrsNumImpl(nodes_ptr, bs, req_num, row_count, graph_->GetRowPtr(), nbrs_num_ptr);
-+  }
-   int64_t nbrs_offset[bs + 1];
-   nbrs_offset[0] = 0;
-   for(int64_t i = 1; i <= bs; ++i) {
-@@ -177,35 +220,31 @@ CPURandomSampler::SampleWithEdge(const torch::Tensor& nodes, int32_t req_num) {
-
-   torch::Tensor nbrs = torch::empty(nbrs_offset[bs], nodes.options());
-   torch::Tensor out_eid = torch::empty(nbrs_offset[bs], nodes.options());
+-  int64_t nbrs_offset[bs + 1];
+-  nbrs_offset[0] = 0;
+-  for(int64_t i = 1; i <= bs; ++i) {
+-    nbrs_offset[i] = nbrs_offset[i - 1] + nbrs_num_ptr[i - 1];
+-  }
++  torch::Tensor nbrs = torch::empty(0, nodes.options());
++  torch::Tensor out_eid = torch::empty(0, nodes.options());
++  VisitCSR(graph_, [&](auto row_ptr, auto col_idx) {
++    FillNbrsNumImpl(nodes_ptr, bs, req_num, row_count, row_ptr, nbrs_num_ptr);
++    std::vector<int64_t> nbrs_offset(bs + 1, 0);
++    for(int64_t i = 1; i <= bs; ++i) {
++      nbrs_offset[i] = nbrs_offset[i - 1] + nbrs_num_ptr[i - 1];
++    }
+ 
+-  if (edge_ids == nullptr && nbrs_offset[bs] == 0) {
+-    return std::make_tuple(torch::empty(0, nodes.options()), nbrs_num,
+-                           torch::empty(0, nodes.options()));
+-  }
+-  TORCH_CHECK(edge_ids != nullptr,
+-              "CPURandomSampler::SampleWithEdge requires edge ids; initialize the graph "
+-              "with edge ids or call sample() when edge ids are not needed");
+-
+-  torch::Tensor nbrs = torch::empty(nbrs_offset[bs], nodes.options());
+-  torch::Tensor out_eid = torch::empty(nbrs_offset[bs], nodes.options());
 -  if (graph_->ColIsInt32()) {
 -    CSRRowWiseSampleImpl(nodes_ptr, nbrs_offset, bs, req_num, row_count,
 -                         row_ptr, graph_->GetColIdx32(), edge_ids,
 -                         nbrs.data_ptr<int64_t>(), out_eid.data_ptr<int64_t>());
-+  int64_t* out_nbrs = nbrs.data_ptr<int64_t>();
-+  int64_t* out_eid_ptr = out_eid.data_ptr<int64_t>();
-+  // Dispatch independently on the row-pointer and column-id storage dtypes.
-+  if (row_is_int32) {
-+    if (graph_->ColIsInt32()) {
-+      CSRRowWiseSampleImpl(nodes_ptr, nbrs_offset, bs, req_num, row_count,
-+                           graph_->GetRowPtr32(), graph_->GetColIdx32(), edge_ids,
-+                           out_nbrs, out_eid_ptr);
-+    } else {
-+      CSRRowWiseSampleImpl(nodes_ptr, nbrs_offset, bs, req_num, row_count,
-+                           graph_->GetRowPtr32(), graph_->GetColIdx(), edge_ids,
-+                           out_nbrs, out_eid_ptr);
-+    }
-   } else {
+-  } else {
 -    CSRRowWiseSampleImpl(nodes_ptr, nbrs_offset, bs, req_num, row_count,
--                         row_ptr, col_idx, edge_ids,
--                         nbrs.data_ptr<int64_t>(), out_eid.data_ptr<int64_t>());
-+    if (graph_->ColIsInt32()) {
-+      CSRRowWiseSampleImpl(nodes_ptr, nbrs_offset, bs, req_num, row_count,
-+                           graph_->GetRowPtr(), graph_->GetColIdx32(), edge_ids,
-+                           out_nbrs, out_eid_ptr);
-+    } else {
-+      CSRRowWiseSampleImpl(nodes_ptr, nbrs_offset, bs, req_num, row_count,
-+                           graph_->GetRowPtr(), graph_->GetColIdx(), edge_ids,
-+                           out_nbrs, out_eid_ptr);
++    if (edge_ids == nullptr && nbrs_offset[bs] == 0) {
++      return;
 +    }
-   }
++    TORCH_CHECK(edge_ids != nullptr,
++                "CPURandomSampler::SampleWithEdge requires edge ids; initialize the graph "
++                "with edge ids or call sample() when edge ids are not needed");
++
++    nbrs = torch::empty(nbrs_offset[bs], nodes.options());
++    out_eid = torch::empty(nbrs_offset[bs], nodes.options());
++    CSRRowWiseSampleImpl(nodes_ptr, nbrs_offset.data(), bs, req_num, row_count,
+                          row_ptr, col_idx, edge_ids,
+                          nbrs.data_ptr<int64_t>(), out_eid.data_ptr<int64_t>());
+-  }
++  });
    return std::make_tuple(nbrs, nbrs_num, out_eid);
  }
-
+ 
 -void CPURandomSampler::FillNbrsNum(const int64_t* nodes,
 -                                   const int32_t bs,
 -                                   const int32_t req_num,
 -                                   const int64_t row_count,
 -                                   const int64_t* row_ptr,
 -                                   int64_t* out_nbr_num) {
--  at::parallel_for(0, bs, 1, [&](int32_t start, int32_t end){
--    for(int32_t i = start; i < end; i++){
--      auto v = nodes[i];
--      if (v < row_count) {
--        out_nbr_num[i] = std::min(static_cast<int64_t>(req_num),
++namespace {
++
++// Per-node neighbor count, generic over the row-pointer storage type RowT (int32 or int64; see
++// Graph::RowIsInt32). The indptr values are edge offsets in [0, edge_count]; degrees are computed
++// in int64 regardless, so narrowing the stored indptr never narrows the arithmetic.
++template <typename RowT>
++void FillNbrsNumImpl(const int64_t* nodes,
++                     const int32_t bs,
++                     const int32_t req_num,
++                     const int64_t row_count,
++                     const RowT* row_ptr,
++                     int64_t* out_nbr_num) {
+   at::parallel_for(0, bs, 1, [&](int32_t start, int32_t end){
+     for(int32_t i = start; i < end; i++){
+       auto v = nodes[i];
+       if (v < row_count) {
+         out_nbr_num[i] = std::min(static_cast<int64_t>(req_num),
 -          row_ptr[v+1]-row_ptr[v]);
--      } else {
--        out_nbr_num[i] = 0;
--      }
--    }
--  });
--}
--
++          static_cast<int64_t>(row_ptr[v+1]) - static_cast<int64_t>(row_ptr[v]));
+       } else {
+         out_nbr_num[i] = 0;
+       }
+@@ -208,4 +235,6 @@ void CPURandomSampler::FillNbrsNum(const int64_t* nodes,
+   });
+ }
+ 
 -}  // namespace graphlearn_torch
 \ No newline at end of file
++}  // namespace
++
 +}  // namespace graphlearn_torch
 diff --git a/graphlearn_torch/csrc/cpu/random_sampler.h b/graphlearn_torch/csrc/cpu/random_sampler.h
 index e19b173..b4c67f4 100644
@@ -258,7 +282,7 @@ index e19b173..b4c67f4 100644
 +++ b/graphlearn_torch/csrc/cpu/random_sampler.h
 @@ -33,16 +33,13 @@ public:
    SampleWithEdge(const torch::Tensor& nodes, int32_t req_num) override;
-
+ 
  private:
 -  void FillNbrsNum(const int64_t* nodes, const int32_t bs,
 -    const int32_t req_num,  const int64_t row_count,
@@ -271,11 +295,11 @@ index e19b173..b4c67f4 100644
 +  // templates in random_sampler.cc, generic over the row-pointer type (int64 or int32; see
 +  // Graph::RowIsInt32) and the column-id type (int64 or int32; see Graph::ColIsInt32). Outputs are
 +  // always int64 -- the storage dtype is an implementation detail of the graph, not of the API.
-
+ 
  };
-
+ 
  } // namespace graphlearn_torch
-
+ 
 -#endif // GRAPHLEARN_TORCH_CPU_RANDOM_SAMPLER_H_
 \ No newline at end of file
 +#endif // GRAPHLEARN_TORCH_CPU_RANDOM_SAMPLER_H_
@@ -342,7 +366,7 @@ index 4a24485..c04f574 100644
 @@ -91,6 +91,20 @@ public:
      return col_is_int32_;
    }
-
+ 
 +  // int32 row-pointer (indptr) support, CPU sampling only. The indptr length is row_count+1 and
 +  // its values are edge offsets in [0, edge_count]; when edge_count < 2^31 the indptr array halves
 +  // by storing int32 (checked at init). Exactly one of row_ptr_ / row_ptr32_ is set. Samplers that
