@@ -604,7 +604,8 @@ def tensors_to_graph_transformer_input(
         # With include_sampled_edges, a co-seeded ABLP positive enters the
         # anchor's sequence as a residual top-up node the anchor never expanded;
         # its own push then supplies edges the anchor's solo sample never would.
-        # The per-edge ppr_is_expanded flag marks which tokens the anchor pushed.
+        # The per-edge ppr_is_expanded flag marks which tokens the anchor's walk
+        # pushed and whose neighbor row that walk fetched.
         ppr_edge_is_expanded_parts = [
             ppr_is_expanded_dict.get(et) for et in ppr_edge_types
         ]

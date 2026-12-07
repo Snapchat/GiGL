@@ -387,6 +387,11 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             self._node_type_to_id[self._get_destination_type(edge_type)]
             for edge_type in all_edge_types
         ]
+        # Node type owning each edge type's cached neighbor rows, i.e. the source
+        # end for ``edge_dir``. Matches the cache key the C++ kernel uses.
+        self._edge_type_id_to_owner_node_type: list[NodeType] = [
+            self._get_source_type(edge_type) for edge_type in all_edge_types
+        ]
         # Degree tensors indexed by ntype_id.  Destination-only types get an empty
         # tensor; the C++ kernel returns 0 for those, matching _get_total_degree.
         self._degree_tensors_for_cpp: list[torch.Tensor] = [
@@ -432,8 +437,11 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         """Get the node type at the destination end of an edge type."""
         return edge_type[0] if self.edge_dir == "in" else edge_type[-1]
 
-    def _get_owner_node_type(self, edge_type: EdgeType) -> NodeType:
-        """Get the node type whose neighbor row the walk fetches for an edge type."""
+    def _get_source_type(self, edge_type: EdgeType) -> NodeType:
+        """Get the node type whose neighbor row the walk fetches for an edge type.
+
+        This is the node type the C++ kernel keys its neighbor cache by.
+        """
         return edge_type[-1] if self.edge_dir == "in" else edge_type[0]
 
     async def _batch_fetch_neighbors(
@@ -852,11 +860,15 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         This intentionally does not issue another graph-store request; it extracts
         sampled edge rows already cached while computing PPR.
 
-        Each seed type runs its own PPR walk with its own neighbor cache, and an
-        ABLP batch emits the union of every walk's rows. A row fetched only by one
-        walk (e.g. a co-seeded positive's) must not be attributed to another walk,
-        so the second return value records, per walk, which nodes own a row in
-        that walk's cache.
+        Each seed node type runs its own PPR walk with its own neighbor cache,
+        and an ABLP batch emits the union of every walk's rows. A row fetched only
+        by one walk (e.g. a co-seeded positive of a different node type than the
+        anchor) must not be attributed to another walk, so the second return
+        value records, per walk, which nodes own a row in that walk's cache.
+
+        Seeds of the same node type (an anchor and a same-type positive, or the
+        anchors of one batch) share a walk and therefore its cache, so this
+        attribution does not separate them.
 
         Args:
             node_dict: Selected global node IDs per node type, in local-index order.
@@ -876,8 +888,8 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
               attached as a single sampled-edge layer.
             - Per walk, a map from node type to an int64 tensor aligned with
               ``node_dict[node_type]``. Bit ``c`` of an entry is set when channel
-              ``c`` of that walk cached an edge row owned by the node whose other
-              endpoint is also selected.
+              ``c`` of that walk cached the node's neighbor row and that row has
+              at least one neighbor in ``node_dict``.
         """
         selected_node_ids_by_node_type_id = {
             self._node_type_to_id[node_type]: node_ids.cpu()
@@ -886,9 +898,9 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
 
         # Extract per state (not per walk) so cache ownership stays attributable
         # to a single walk and channel, then merge the edges here.
-        edge_type_id_to_parts: dict[int, list[tuple[torch.Tensor, ...]]] = defaultdict(
-            list
-        )
+        edge_type_id_to_rows: dict[int, list[torch.Tensor]] = defaultdict(list)
+        edge_type_id_to_cols: dict[int, list[torch.Tensor]] = defaultdict(list)
+        edge_type_id_to_edge_ids: dict[int, list[torch.Tensor]] = defaultdict(list)
         cached_owner_masks_by_walk: list[dict[NodeType, torch.Tensor]] = []
         for walk_states in ppr_cache_states_by_walk:
             cached_owner_masks = {
@@ -902,43 +914,47 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                     self.with_edge,
                 )
                 for edge_type_id, extracted in extracted_edges.items():
-                    owner_node_type = self._get_owner_node_type(
-                        self._etype_id_to_etype[edge_type_id]
-                    )
+                    owner_node_type = self._edge_type_id_to_owner_node_type[
+                        edge_type_id
+                    ]
                     cached_owner_masks[owner_node_type][extracted.rows] |= (
                         1 << channel_index
                     )
-                    edge_type_id_to_parts[edge_type_id].append(
-                        (
-                            extracted.rows,
-                            extracted.cols,
+                    edge_type_id_to_rows[edge_type_id].append(extracted.rows)
+                    edge_type_id_to_cols[edge_type_id].append(extracted.cols)
+                    if extracted.edge_ids is not None:
+                        edge_type_id_to_edge_ids[edge_type_id].append(
                             extracted.edge_ids
-                            if extracted.edge_ids is not None
-                            else torch.empty(0, dtype=torch.long),
                         )
-                    )
             cached_owner_masks_by_walk.append(cached_owner_masks)
 
         rows_dict: dict[EdgeType, torch.Tensor] = {}
         cols_dict: dict[EdgeType, torch.Tensor] = {}
         edge_dict: dict[EdgeType, torch.Tensor] = {}
-        for edge_type_id, parts in edge_type_id_to_parts.items():
+        for edge_type_id, row_parts in edge_type_id_to_rows.items():
             edge_type = self._etype_id_to_etype[edge_type_id]
             output_edge_type = (
                 reverse_edge_type(edge_type) if self.edge_dir == "in" else edge_type
             )
-            rows = torch.cat([part[0] for part in parts])
-            cols = torch.cat([part[1] for part in parts])
-            edge_ids = (
-                torch.cat([part[2] for part in parts]) if self.with_edge else None
-            )
+            rows = torch.cat(row_parts)
             if rows.numel() == 0:
                 continue
-            keep = _first_occurrence_indices(rows, cols)
-            rows_dict[output_edge_type] = rows[keep]
-            cols_dict[output_edge_type] = cols[keep]
+            cols = torch.cat(edge_type_id_to_cols[edge_type_id])
+            edge_ids: Optional[torch.Tensor] = None
+            if self.with_edge:
+                edge_ids = torch.cat(edge_type_id_to_edge_ids[edge_type_id])
+            # A single state's extraction is already deduplicated in C++; only
+            # edges merged from several walks or channels can repeat.
+            if len(row_parts) > 1:
+                keep = _first_occurrence_indices(rows, cols)
+                rows = rows[keep]
+                cols = cols[keep]
+                if edge_ids is not None:
+                    edge_ids = edge_ids[keep]
+            rows_dict[output_edge_type] = rows
+            cols_dict[output_edge_type] = cols
             if edge_ids is not None:
-                edge_dict[output_edge_type] = edge_ids[keep]
+                edge_dict[output_edge_type] = edge_ids
 
         if not rows_dict:
             empty_edge_dict = {} if self.with_edge else None
@@ -1091,11 +1107,11 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             neighbor_dict: dict[EdgeType, list[torch.Tensor]] = {}
             ppr_edge_type_to_flat_weights: dict[EdgeType, torch.Tensor] = {}
             ppr_edge_type_to_flat_is_expanded: dict[EdgeType, torch.Tensor] = {}
-            ppr_edge_type_to_walk_index: dict[EdgeType, int] = {}
+            seed_type_to_walk_index: dict[NodeType, int] = {
+                seed_type: walk_index for walk_index, seed_type in enumerate(seed_types)
+            }
 
-            for walk_index, (seed_type, ppr_result) in enumerate(
-                zip(seed_types, ppr_results)
-            ):
+            for seed_type, ppr_result in zip(seed_types, ppr_results):
                 assert isinstance(ppr_result.node_ids, dict)
                 assert isinstance(ppr_result.weights, dict)
                 assert isinstance(ppr_result.valid_counts, dict)
@@ -1121,7 +1137,6 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                     ppr_edge_type_to_flat_is_expanded[ppr_edge_type] = (
                         node_type_to_flat_is_expanded[node_type]
                     )
-                    ppr_edge_type_to_walk_index[ppr_edge_type] = walk_index
 
                     # Skip empty pairs; induce_next handles deduplication across
                     # seed types so a neighbor reachable from multiple seed types
@@ -1176,9 +1191,13 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                         ppr_cache_states_by_walk.append([ppr_cache_state])
                     elif ppr_cache_state is not None:
                         ppr_cache_states_by_walk.append(list(ppr_cache_state))
-                # Walk indices recorded for the is_expanded filter below must line
-                # up with seed_types, so every walk must have returned a cache.
-                assert len(ppr_cache_states_by_walk) == len(seed_types)
+                # Walk indices used by the is_expanded filter below must line up
+                # with seed_types, so every walk must have returned a cache.
+                if len(ppr_cache_states_by_walk) != len(seed_types):
+                    raise ValueError(
+                        f"Expected one PPR cache per seed type walk ({len(seed_types)}), "
+                        f"got {len(ppr_cache_states_by_walk)}."
+                    )
                 # Keep the cache scan off the asyncio event-loop thread. The
                 # pybind wrapper releases the GIL around the C++ extraction.
                 (
@@ -1234,16 +1253,21 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                     if cached_owner_masks_by_walk is not None:
                         # ``is_expanded`` records that the seed pushed the node, but
                         # past ``max_fetch_iterations`` a push can run on a node whose
-                        # row this walk never cached. Another seed type's walk may
-                        # have cached that row, and the union of all walks' rows is
-                        # emitted, so a pushed-but-uncached owner would pick up edges
-                        # the seed's own walk (e.g. an anchor sampled alone) never
-                        # sees. Keep a push bit only where this walk cached the row.
-                        flat_is_expanded = (
-                            flat_is_expanded
-                            & cached_owner_masks_by_walk[
-                                ppr_edge_type_to_walk_index[ppr_edge_type]
-                            ][ppr_edge_type[2]][cols.cpu()].to(flat_is_expanded.device)
+                        # row this walk never cached. A walk for another seed node
+                        # type (e.g. a positive of a different type than the anchor)
+                        # may have cached that row, and the union of all walks' rows
+                        # is emitted, so a pushed-but-uncached owner would pick up
+                        # edges the anchor sampled alone never sees. Keep a push bit
+                        # only where this walk cached the row. Seeds of the same
+                        # node type share one walk and its cache, so this does not
+                        # separate them.
+                        walk_index = seed_type_to_walk_index[ppr_edge_type[0]]
+                        walk_cached_owner_masks = cached_owner_masks_by_walk[walk_index]
+                        neighbor_cached_mask = walk_cached_owner_masks[
+                            ppr_edge_type[2]
+                        ][cols.cpu()]
+                        flat_is_expanded = flat_is_expanded & neighbor_cached_mask.to(
+                            flat_is_expanded.device
                         )
                 else:
                     edge_index = torch.zeros(2, 0, dtype=torch.long, device=self.device)

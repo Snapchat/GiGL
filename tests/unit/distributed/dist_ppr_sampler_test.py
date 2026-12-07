@@ -42,6 +42,7 @@ from torch_geometric.data import Data, HeteroData
 from gigl.distributed.dist_ablp_neighborloader import DistABLPLoader
 from gigl.distributed.distributed_neighborloader import DistNeighborLoader
 from gigl.distributed.sampler_options import PPRSamplerOptions
+from gigl.distributed.utils.dist_typed_sampler import TypedPPRChannelKey
 from gigl.types.graph import (
     DEFAULT_HOMOGENEOUS_EDGE_TYPE,
     DEFAULT_HOMOGENEOUS_NODE_TYPE,
@@ -1043,34 +1044,66 @@ def _anchor_kept_relation_edges(
 
     Mirrors the transformer's relation filter: an edge is kept when both of its
     endpoints are tokens of the anchor and its owner (the node whose neighbor row
-    produced the edge, the target of the collated edge) was marked expanded in
-    the anchor's PPR walk.
+    produced the edge, the target of the collated edge) was expanded by the
+    anchor's walk. For typed PPR the owner's ``ppr_is_expanded`` bitmask is ANDed
+    with the edge type's channel mask, which the loader attaches to the batch as
+    ``ppr_relation_channel_masks``, so the bit must be set for a channel that
+    traverses that edge type. The anchor counts as expanded in every channel.
 
     Returns:
         ``(edge_type, source_global_id, owner_global_id)`` tuples.
     """
     expanded_flags = _anchor_ppr_expanded_flags(datum, anchor_node_type, anchor_id)
-    tokens = {(anchor_node_type, anchor_id), *expanded_flags}
-    expanded = {(anchor_node_type, anchor_id)} | {
-        token for token, flag in expanded_flags.items() if flag != 0
+    # The anchor pushes itself in every channel, so all of its bits are set.
+    owner_flags: dict[tuple[str, int], int] = {
+        **expanded_flags,
+        (anchor_node_type, anchor_id): -1,
     }
-    return {
-        (edge_type, source_id, owner_id)
-        for edge_type, source_id, owner_id in _raw_original_edges(datum)
-        if (edge_type[0], source_id) in tokens and (edge_type[2], owner_id) in expanded
-    }
+    relation_channel_masks: Optional[dict[tuple[str, str, str], int]] = getattr(
+        datum, "ppr_relation_channel_masks", None
+    )
+    kept_edges: set[tuple[tuple[str, str, str], int, int]] = set()
+    for edge_type, source_id, owner_id in _raw_original_edges(datum):
+        owner_token = (edge_type[2], owner_id)
+        if (
+            edge_type[0],
+            source_id,
+        ) not in owner_flags or owner_token not in owner_flags:
+            continue
+        owner_flag = owner_flags[owner_token]
+        channel_mask: Optional[int] = None
+        if relation_channel_masks is not None:
+            channel_mask = relation_channel_masks.get(tuple(edge_type))
+        if channel_mask is None:
+            keep = owner_flag != 0
+        else:
+            keep = (owner_flag & channel_mask) != 0
+        if keep:
+            kept_edges.add((edge_type, source_id, owner_id))
+    return kept_edges
 
 
 def _run_ppr_ablp_co_seeded_positive_does_not_change_anchor_relation_edges(
-    _: int, typed: bool, max_fetch_iterations: Optional[int]
+    _: int,
+    typed: bool,
+    max_fetch_iterations: Optional[int],
+    edge_dir: Literal["in", "out"],
+    expected_story_1_flag: int,
 ) -> None:
     """Verify a co-seeded ABLP positive does not change its anchor's relation edges.
 
+    The positive (story 1) has a different node type than the anchor (user 0),
+    so it runs its own walk.
+
     With ``max_fetch_iterations=1`` the anchor's walk pushes story 1 but never
     fetches its row, while the positive's own walk (seeded at story 1) does. The
-    anchor's relation edges must match those from sampling
-    the anchor alone. With no fetch cap the anchor's walk fetches every row it
-    pushes, so the co-seeded positive must change nothing either.
+    anchor's relation edges must match those from sampling the anchor alone.
+
+    With no fetch cap the anchor's walk fetches every row it pushes, so the
+    co-seeded positive must change nothing either.
+
+    ``expected_story_1_flag`` is the anchor's exact ``ppr_is_expanded`` value for
+    story 1 in the ABLP batch.
     """
     create_test_process_group()
 
@@ -1083,22 +1116,21 @@ def _run_ppr_ablp_co_seeded_positive_does_not_change_anchor_relation_edges(
             USER_TO_STORY: torch.tensor([[0, 0, 1, 2], [0, 1, 0, 1]]),
             STORY_TO_USER: torch.tensor([[0, 1, 0, 1], [0, 0, 1, 2]]),
         },
-        edge_dir="out",
+        edge_dir=edge_dir,
     )
+    typed_channel_ratios: Optional[dict[TypedPPRChannelKey, float]] = None
+    if typed:
+        typed_channel_ratios = {
+            (USER_TO_STORY, STORY_TO_USER): 0.5,
+            (STORY_TO_USER,): 0.5,
+        }
     sampler_options = PPRSamplerOptions(
         alpha=_TEST_ALPHA,
         eps=_TEST_EPS,
         max_ppr_nodes=_TEST_MAX_PPR_NODES,
         max_fetch_iterations=max_fetch_iterations,
         include_sampled_edges=True,
-        typed_channel_ratios=(
-            {
-                (USER_TO_STORY, STORY_TO_USER): 0.5,
-                (STORY_TO_USER,): 0.5,
-            }
-            if typed
-            else None
-        ),
+        typed_channel_ratios=typed_channel_ratios,
     )
 
     ablp_loader = DistABLPLoader(
@@ -1134,11 +1166,14 @@ def _run_ppr_ablp_co_seeded_positive_does_not_change_anchor_relation_edges(
         "Co-seeded positive changed the anchor's relation edges: "
         f"extra={ablp_edges - solo_edges}, missing={solo_edges - ablp_edges}"
     )
-    if max_fetch_iterations is not None:
-        # The anchor's walk pushed story 1 without caching its row, so the
-        # expanded bit must be cleared even though the positive's walk cached it.
-        ablp_flags = _anchor_ppr_expanded_flags(ablp_datum, str(USER), 0)
-        assert ablp_flags[(str(STORY), 1)] == 0
+    ablp_flags = _anchor_ppr_expanded_flags(ablp_datum, str(USER), 0)
+    solo_flags = _anchor_ppr_expanded_flags(solo_datum, str(USER), 0)
+    # Under the fetch cap the anchor's walk pushed story 1 without caching its
+    # row, so its bits must be cleared even though the positive's walk cached it.
+    assert ablp_flags[(str(STORY), 1)] == expected_story_1_flag, ablp_flags
+    assert ablp_flags == solo_flags, (
+        f"ABLP flags {ablp_flags} differ from solo flags {solo_flags}"
+    )
 
     # The batch still emits the union of every walk's rows: the positive's walk
     # contributes rows the anchor-only batch lacks, and none are dropped.
@@ -1227,34 +1262,75 @@ class DistPPRSamplerTest(TestCase):
     @parameterized.expand(
         [
             param(
-                "untyped_channels_when_the_fetch_cap_is_hit",
+                "untyped_channels_when_the_fetch_cap_is_hit_edge_dir_in",
                 typed=False,
                 max_fetch_iterations=1,
+                edge_dir="in",
+                expected_story_1_flag=0,
             ),
             param(
-                "typed_channels_when_the_fetch_cap_is_hit",
-                typed=True,
+                "untyped_channels_when_the_fetch_cap_is_hit_edge_dir_out",
+                typed=False,
                 max_fetch_iterations=1,
+                edge_dir="out",
+                expected_story_1_flag=0,
             ),
             param(
-                "untyped_channels_without_a_fetch_cap",
+                "untyped_channels_without_a_fetch_cap_edge_dir_in",
                 typed=False,
                 max_fetch_iterations=None,
+                edge_dir="in",
+                expected_story_1_flag=1,
             ),
             param(
-                "typed_channels_without_a_fetch_cap",
+                "untyped_channels_without_a_fetch_cap_edge_dir_out",
+                typed=False,
+                max_fetch_iterations=None,
+                edge_dir="out",
+                expected_story_1_flag=1,
+            ),
+            param(
+                "typed_channels_when_the_fetch_cap_is_hit_edge_dir_in",
+                typed=True,
+                max_fetch_iterations=1,
+                edge_dir="in",
+                expected_story_1_flag=0,
+            ),
+            param(
+                "typed_channels_when_the_fetch_cap_is_hit_edge_dir_out",
+                typed=True,
+                max_fetch_iterations=1,
+                edge_dir="out",
+                expected_story_1_flag=0,
+            ),
+            param(
+                "typed_channels_without_a_fetch_cap_edge_dir_in",
                 typed=True,
                 max_fetch_iterations=None,
+                edge_dir="in",
+                expected_story_1_flag=1,
+            ),
+            param(
+                "typed_channels_without_a_fetch_cap_edge_dir_out",
+                typed=True,
+                max_fetch_iterations=None,
+                edge_dir="out",
+                expected_story_1_flag=1,
             ),
         ]
     )
     def test_ppr_sampler_ablp_co_seeded_positive_does_not_change_anchor_relation_edges(
-        self, _, typed: bool, max_fetch_iterations: Optional[int]
+        self,
+        _: str,
+        typed: bool,
+        max_fetch_iterations: Optional[int],
+        edge_dir: Literal["in", "out"],
+        expected_story_1_flag: int,
     ) -> None:
         """Verify a co-seeded ABLP positive does not change its anchor's relation edges."""
         mp.spawn(
             fn=_run_ppr_ablp_co_seeded_positive_does_not_change_anchor_relation_edges,
-            args=(typed, max_fetch_iterations),
+            args=(typed, max_fetch_iterations, edge_dir, expected_story_1_flag),
         )
 
     def test_ppr_sampler_homogeneous_ablp(self) -> None:
