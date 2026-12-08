@@ -658,7 +658,6 @@ def build_dataset_from_task_config_uri(
     distributed_context: Optional[DistributedContext] = None,
     is_inference: bool = True,
     _tfrecord_uri_pattern: str = ".*-of-.*\.tfrecord(\.gz)?$",
-    excluded_edge_types: Optional[Sequence[EdgeType]] = None,
 ) -> DistDataset:
     """
     Builds a dataset from a provided `task_config_uri` as part of GiGL orchestration. Parameters to
@@ -699,8 +698,6 @@ def build_dataset_from_task_config_uri(
         is_inference (bool): Whether the run is for inference or training. If True, arguments will
             be read from inferenceArgs. Otherwise, arguments witll be read from trainerArgs.
         _tfrecord_uri_pattern (str): INTERNAL ONLY. Regex pattern for loading serialized tf records. Defaults to ".*-of-.*\.tfrecord(\.gz)?$".
-        excluded_edge_types (Optional[Sequence[EdgeType]]): Heterogeneous graph edge types to leave out
-            of the dataset. See ``build_dataset``.
     """
 
     if distributed_context is not None:
@@ -805,7 +802,6 @@ def build_dataset_from_task_config_uri(
         splitter=splitter,
         _ssl_positive_label_percentage=ssl_positive_label_percentage,
         retain_edge_ids=retain_edge_ids,
-        excluded_edge_types=excluded_edge_types,
     )
     dataset.max_labels_per_anchor_node = max_labels_per_anchor_node
 
