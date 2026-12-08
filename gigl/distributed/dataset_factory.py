@@ -113,6 +113,8 @@ def _exclude_edge_types(
         serialized_graph_metadata.positive_label_entity_info,
         serialized_graph_metadata.negative_label_entity_info,
     ):
+        # Label info is keyed by edge type on a heterogeneous graph. A single
+        # ``SerializedTFRecordInfo`` is the homogeneous form, which names no edge type.
         if label_entity_info is None or isinstance(
             label_entity_info, SerializedTFRecordInfo
         ):
