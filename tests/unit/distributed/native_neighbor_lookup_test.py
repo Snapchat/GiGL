@@ -560,7 +560,14 @@ class NativeLookupTest(TestCase):
         indices = torch.tensor([7, 8, 1, 2, 3], dtype=dtype)
         edge_ids = torch.tensor([70, 80, 10, 20, 30])
         self.native.register_csr(
-            7, _edge_type_key(_ABC), indptr, indices, edge_ids, 10, True
+            sampler_id=7,
+            edge_type=_edge_type_key(_ABC),
+            indptr=indptr,
+            indices=indices,
+            edge_ids=edge_ids,
+            edge_weights=None,
+            compressed_id_offset=10,
+            with_edge=True,
         )
         output = lookup_local(7, _ABC, torch.tensor([12, 9, 10, 11, 13, 12]), 1000)
         self.assertEqual(output.nbr_num.tolist(), [3, 0, 2, 0, 0, 3])
@@ -570,26 +577,28 @@ class NativeLookupTest(TestCase):
 
     def test_without_edge_ids_replies_without_edges(self) -> None:
         self.native.register_csr(
-            7,
-            "homogeneous_edge",
-            torch.tensor([0, 1]),
-            torch.tensor([4]),
-            None,
-            0,
-            False,
+            sampler_id=7,
+            edge_type="homogeneous_edge",
+            indptr=torch.tensor([0, 1]),
+            indices=torch.tensor([4]),
+            edge_ids=None,
+            edge_weights=None,
+            compressed_id_offset=0,
+            with_edge=False,
         )
         output = lookup_local(7, None, torch.tensor([0]), -1)
         self.assertIsNone(output.edge)
 
     def test_a_non_empty_sample_with_edges_needs_edge_ids(self) -> None:
         self.native.register_csr(
-            7,
-            "homogeneous_edge",
-            torch.tensor([0, 1, 1]),
-            torch.tensor([4]),
-            None,
-            0,
-            True,
+            sampler_id=7,
+            edge_type="homogeneous_edge",
+            indptr=torch.tensor([0, 1, 1]),
+            indices=torch.tensor([4]),
+            edge_ids=None,
+            edge_weights=None,
+            compressed_id_offset=0,
+            with_edge=True,
         )
         output = lookup_local(7, None, torch.tensor([1]), -1)
         self.assertEqual(output.nbr_num.tolist(), [0])
@@ -600,13 +609,14 @@ class NativeLookupTest(TestCase):
 
     def test_long_rows_are_sampled_with_replacement_from_the_row(self) -> None:
         self.native.register_csr(
-            7,
-            "homogeneous_edge",
-            torch.tensor([0, 6]),
-            torch.arange(100, 106),
-            None,
-            0,
-            False,
+            sampler_id=7,
+            edge_type="homogeneous_edge",
+            indptr=torch.tensor([0, 6]),
+            indices=torch.arange(100, 106),
+            edge_ids=None,
+            edge_weights=None,
+            compressed_id_offset=0,
+            with_edge=False,
         )
         output = lookup_local(7, None, torch.tensor([0, 0]), 4)
         self.assertEqual(output.nbr_num.tolist(), [4, 4])
@@ -619,13 +629,14 @@ class NativeLookupTest(TestCase):
     def test_an_indptr_that_overruns_indices_is_rejected(self) -> None:
         with self.assertRaises(RuntimeError):
             self.native.register_csr(
-                7,
-                "homogeneous_edge",
-                torch.tensor([0, 3]),
-                torch.tensor([4]),
-                None,
-                0,
-                False,
+                sampler_id=7,
+                edge_type="homogeneous_edge",
+                indptr=torch.tensor([0, 3]),
+                indices=torch.tensor([4]),
+                edge_ids=None,
+                edge_weights=None,
+                compressed_id_offset=0,
+                with_edge=False,
             )
 
 
