@@ -146,7 +146,7 @@ class DistributedDatasetTestCase(TestCase):
         self.assertEqual(dataset.node_feature_info, expected_node_feature_info)
         self.assertEqual(dataset.edge_feature_info, expected_edge_feature_info)
 
-    def test_build_dataset_without_excluded_edge_types(self):
+    def test_build_dataset_leaves_out_excluded_edge_types(self):
         user = NodeType("user")
         story = NodeType("story")
         user_to_story = EdgeType(user, Relation("to"), story)

@@ -168,10 +168,13 @@ class PPRSamplerOptions:
             for ``max_ppr_nodes``. They still get original edges whose fetched row belongs to a
             non-terminal endpoint, for example ``user -> hub`` from the user's row.
 
-            A terminal node is queued as soon as it receives any residual (requeue threshold 0
-            instead of ``alpha * eps * degree``), because pushing it costs no fetch. Its whole
-            received mass is therefore a finalized PPR score rather than residual top-up. This
-            is the kernel's existing destination-only-node-type path.
+            A terminal node is queued as soon as it receives any residual: the sampler passes
+            the C++ kernel an empty degree tensor for terminal types (``DistPPRNeighborSampler``
+            builds the per-type degree tensors), and the kernel reads an empty tensor as degree
+            0 (``readTotalDegree`` in ``ppr_forward_push.cpp``), so the requeue threshold is 0
+            instead of ``alpha * eps * degree``. Pushing a terminal node costs no fetch, and its
+            whole received mass becomes a finalized PPR score. Destination-only node types take
+            the same path.
 
             Traversal edge types are anchored by ``edge_dir``: with ``"out"`` a node type
             traverses the edge types whose source it is, with ``"in"`` those whose destination
