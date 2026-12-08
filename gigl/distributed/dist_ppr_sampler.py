@@ -9,7 +9,6 @@ import torch
 # under a gigl.core namespace rather than importing directly from the C++ extension.
 from gigl_core import (
     NeighborFetchTensors,
-    OriginalEdgeExtractTensors,
     PPRExtractTensors,
     PPRForwardPush,
     drain_typed_ppr_channel_queues,
@@ -855,7 +854,7 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         self,
         node_dict: dict[NodeType, torch.Tensor],
         ppr_cache_states_by_walk: list[list[PPRForwardPush]],
-    ) -> tuple[SampledEdgeResult, Optional[list[dict[NodeType, torch.Tensor]]]]:
+    ) -> tuple[SampledEdgeResult, list[dict[NodeType, torch.Tensor]]]:
         """Extract original edges over selected nodes from C++ PPR caches.
 
         This intentionally does not issue another graph-store request; it extracts
@@ -870,11 +869,6 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         Seeds of the same node type (an anchor and a same-type positive, or the
         anchors of one batch) share a walk and therefore its cache, so this
         attribution does not separate them.
-
-        Without ``max_fetch_iterations`` every pushed node's row is fetched by
-        the walk that pushed it, so no walk can borrow another's row. Then all
-        caches are scanned in one extraction and no attribution is returned,
-        which skips the per-walk scans and masks.
 
         Args:
             node_dict: Selected global node IDs per node type, in local-index order.
@@ -892,8 +886,7 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
               ``num_sampled_edges`` maps each original edge type to GLT's
               per-hop edge counts list, using one count because these edges are
               attached as a single sampled-edge layer.
-            - ``None`` when ``max_fetch_iterations`` is unset. Otherwise, per
-              walk, a map from node type to an int64 tensor aligned with
+            - Per walk, a map from node type to an int64 tensor aligned with
               ``node_dict[node_type]``. Bit ``c`` of an entry is set when channel
               ``c`` of that walk cached the node's neighbor row and that row has
               at least one neighbor in ``node_dict``.
@@ -903,49 +896,37 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             for node_type, node_ids in node_dict.items()
         }
 
+        # Extract per state (not per walk) so cache ownership stays attributable
+        # to a single walk and channel, then merge the edges here.
         edge_type_id_to_rows: dict[int, list[torch.Tensor]] = defaultdict(list)
         edge_type_id_to_cols: dict[int, list[torch.Tensor]] = defaultdict(list)
         edge_type_id_to_edge_ids: dict[int, list[torch.Tensor]] = defaultdict(list)
-
-        def extract(
-            states: list[PPRForwardPush],
-        ) -> dict[int, OriginalEdgeExtractTensors]:
-            extracted_edges = extract_original_edges_from_ppr_caches(
-                states,
-                selected_node_ids_by_node_type_id,
-                self.with_edge,
-            )
-            for edge_type_id, extracted in extracted_edges.items():
-                edge_type_id_to_rows[edge_type_id].append(extracted.rows)
-                edge_type_id_to_cols[edge_type_id].append(extracted.cols)
-                if extracted.edge_ids is not None:
-                    edge_type_id_to_edge_ids[edge_type_id].append(extracted.edge_ids)
-            return extracted_edges
-
-        cached_owner_masks_by_walk: Optional[list[dict[NodeType, torch.Tensor]]] = None
-        if self._max_fetch_iterations is None:
-            all_states: list[PPRForwardPush] = []
-            for walk_states in ppr_cache_states_by_walk:
-                all_states.extend(walk_states)
-            extract(all_states)
-        else:
-            # Extract per state (not per walk) so cache ownership stays attributable
-            # to a single walk and channel, then merge the edges below.
-            cached_owner_masks_by_walk = []
-            for walk_states in ppr_cache_states_by_walk:
-                cached_owner_masks = {
-                    node_type: torch.zeros(node_ids.size(0), dtype=torch.long)
-                    for node_type, node_ids in node_dict.items()
-                }
-                for channel_index, state in enumerate(walk_states):
-                    for edge_type_id, extracted in extract([state]).items():
-                        owner_node_type = self._edge_type_id_to_owner_node_type[
-                            edge_type_id
-                        ]
-                        cached_owner_masks[owner_node_type][extracted.rows] |= (
-                            1 << channel_index
+        cached_owner_masks_by_walk: list[dict[NodeType, torch.Tensor]] = []
+        for walk_states in ppr_cache_states_by_walk:
+            cached_owner_masks = {
+                node_type: torch.zeros(node_ids.size(0), dtype=torch.long)
+                for node_type, node_ids in node_dict.items()
+            }
+            for channel_index, state in enumerate(walk_states):
+                extracted_edges = extract_original_edges_from_ppr_caches(
+                    [state],
+                    selected_node_ids_by_node_type_id,
+                    self.with_edge,
+                )
+                for edge_type_id, extracted in extracted_edges.items():
+                    owner_node_type = self._edge_type_id_to_owner_node_type[
+                        edge_type_id
+                    ]
+                    cached_owner_masks[owner_node_type][extracted.rows] |= (
+                        1 << channel_index
+                    )
+                    edge_type_id_to_rows[edge_type_id].append(extracted.rows)
+                    edge_type_id_to_cols[edge_type_id].append(extracted.cols)
+                    if extracted.edge_ids is not None:
+                        edge_type_id_to_edge_ids[edge_type_id].append(
+                            extracted.edge_ids
                         )
-                cached_owner_masks_by_walk.append(cached_owner_masks)
+            cached_owner_masks_by_walk.append(cached_owner_masks)
 
         rows_dict: dict[EdgeType, torch.Tensor] = {}
         cols_dict: dict[EdgeType, torch.Tensor] = {}

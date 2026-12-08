@@ -1189,70 +1189,6 @@ def _run_ppr_ablp_co_seeded_positive_does_not_change_anchor_relation_edges(
     shutdown_rpc()
 
 
-def _run_ppr_uncapped_extraction_matches_per_walk_extraction(
-    _: int,
-    typed: bool,
-) -> None:
-    """Verify the single-scan path without a fetch cap emits the per-walk path's edges.
-
-    A cap far above the walk's fetch count never binds, so it samples the same
-    walks but takes the per-walk extraction.
-
-    Expanded flags are not compared: the per-walk path also clears the flag of a
-    fetched node whose row has no edge into the batch.
-    """
-    create_test_process_group()
-
-    dataset = create_heterogeneous_dataset_for_ablp(
-        positive_labels={0: [1], 1: [0], 2: [1]},
-        train_node_ids=[0],
-        val_node_ids=[1],
-        test_node_ids=[2],
-        edge_indices={
-            USER_TO_STORY: torch.tensor([[0, 0, 1, 2], [0, 1, 0, 1]]),
-            STORY_TO_USER: torch.tensor([[0, 1, 0, 1], [0, 0, 1, 2]]),
-        },
-        edge_dir="in",
-    )
-    typed_channel_ratios: Optional[dict[TypedPPRChannelKey, float]] = None
-    if typed:
-        typed_channel_ratios = {
-            (USER_TO_STORY, STORY_TO_USER): 0.5,
-            (STORY_TO_USER,): 0.5,
-        }
-
-    def sample(max_fetch_iterations: Optional[int]) -> HeteroData:
-        sampler_options = PPRSamplerOptions(
-            alpha=_TEST_ALPHA,
-            eps=_TEST_EPS,
-            max_ppr_nodes=_TEST_MAX_PPR_NODES,
-            max_fetch_iterations=max_fetch_iterations,
-            include_sampled_edges=True,
-            typed_channel_ratios=typed_channel_ratios,
-        )
-        loader = DistABLPLoader(
-            dataset=dataset,
-            num_neighbors=[],
-            input_nodes=(USER, torch.tensor([0])),
-            supervision_edge_type=USER_TO_STORY,
-            sampler_options=sampler_options,
-            pin_memory_device=torch.device("cpu"),
-            batch_size=1,
-        )
-        datum = next(iter(loader))
-        assert isinstance(datum, HeteroData)
-        return datum
-
-    uncapped = sample(None)
-    capped = sample(1_000_000)
-    assert _raw_original_edges(uncapped) == _raw_original_edges(capped)
-    assert _anchor_kept_relation_edges(
-        uncapped, str(USER), 0
-    ) == _anchor_kept_relation_edges(capped, str(USER), 0)
-
-    shutdown_rpc()
-
-
 # ---------------------------------------------------------------------------
 # Test class
 # ---------------------------------------------------------------------------
@@ -1323,6 +1259,8 @@ class DistPPRSamplerTest(TestCase):
         """Verify ABLP label edges are excluded from anchor-seed PPR walks."""
         mp.spawn(fn=_run_ppr_ablp_label_edges_do_not_affect_anchor_ppr, args=())
 
+    # One case per edge direction and channel mode under the cap, plus one without
+    # a cap; each case spawns a process, so the full cross product is not run.
     @parameterized.expand(
         [
             param(
@@ -1333,13 +1271,6 @@ class DistPPRSamplerTest(TestCase):
                 expected_story_1_flag=0,
             ),
             param(
-                "untyped_channels_when_the_fetch_cap_is_hit_edge_dir_out",
-                typed=False,
-                max_fetch_iterations=1,
-                edge_dir="out",
-                expected_story_1_flag=0,
-            ),
-            param(
                 "untyped_channels_without_a_fetch_cap_edge_dir_in",
                 typed=False,
                 max_fetch_iterations=None,
@@ -1347,39 +1278,11 @@ class DistPPRSamplerTest(TestCase):
                 expected_story_1_flag=1,
             ),
             param(
-                "untyped_channels_without_a_fetch_cap_edge_dir_out",
-                typed=False,
-                max_fetch_iterations=None,
-                edge_dir="out",
-                expected_story_1_flag=1,
-            ),
-            param(
-                "typed_channels_when_the_fetch_cap_is_hit_edge_dir_in",
-                typed=True,
-                max_fetch_iterations=1,
-                edge_dir="in",
-                expected_story_1_flag=0,
-            ),
-            param(
                 "typed_channels_when_the_fetch_cap_is_hit_edge_dir_out",
                 typed=True,
                 max_fetch_iterations=1,
                 edge_dir="out",
                 expected_story_1_flag=0,
-            ),
-            param(
-                "typed_channels_without_a_fetch_cap_edge_dir_in",
-                typed=True,
-                max_fetch_iterations=None,
-                edge_dir="in",
-                expected_story_1_flag=1,
-            ),
-            param(
-                "typed_channels_without_a_fetch_cap_edge_dir_out",
-                typed=True,
-                max_fetch_iterations=None,
-                edge_dir="out",
-                expected_story_1_flag=1,
             ),
         ]
     )
@@ -1395,21 +1298,6 @@ class DistPPRSamplerTest(TestCase):
         mp.spawn(
             fn=_run_ppr_ablp_co_seeded_positive_does_not_change_anchor_relation_edges,
             args=(typed, max_fetch_iterations, edge_dir, expected_story_1_flag),
-        )
-
-    @parameterized.expand(
-        [
-            param("untyped_channels", typed=False),
-            param("typed_channels", typed=True),
-        ]
-    )
-    def test_ppr_sampler_uncapped_extraction_matches_per_walk_extraction(
-        self, _: str, typed: bool
-    ) -> None:
-        """Verify the uncapped single-scan extraction emits the per-walk extraction's edges."""
-        mp.spawn(
-            fn=_run_ppr_uncapped_extraction_matches_per_walk_extraction,
-            args=(typed,),
         )
 
     def test_ppr_sampler_homogeneous_ablp(self) -> None:
