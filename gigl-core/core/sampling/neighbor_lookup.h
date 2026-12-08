@@ -22,19 +22,33 @@
 
 namespace gigl {
 
-// The CSR of one edge type of one partition. The tensors are references to the dataset's
-// storage, not copies.
+// The CSR of one edge type of one partition. indptr, indices and edgeIds are references to the dataset's
+// storage, not copies. cumulativeWeights is built from the edge weights at registration and owned here.
 struct RegisteredCsr {
-    torch::Tensor indptr;                     // int32 or int64 [rowCount + 1]
-    torch::Tensor indices;                    // int32 or int64 [edgeCount]
-    std::optional<torch::Tensor> edgeIds;     // int64 [edgeCount]; none when the graph has no edge ids
-    std::optional<torch::Tensor> edgeWeights; // float32 [edgeCount]; none means rows are sampled uniformly
-    int64_t compressedIdOffset;               // global id of row 0
-    bool withEdge;                            // whether replies carry edge ids
+    torch::Tensor indptr;                           // int32 or int64 [rowCount + 1]
+    torch::Tensor indices;                          // int32 or int64 [edgeCount]
+    std::optional<torch::Tensor> edgeIds;           // int64 [edgeCount]; none when the graph has no edge ids
+    std::optional<torch::Tensor> cumulativeWeights; // float32 [edgeCount], from cumulativeRowWeights; none means
+                                                    // rows are sampled uniformly
+    int64_t compressedIdOffset;                     // global id of row 0
+    bool withEdge;                                  // whether replies carry edge ids
 };
 
-// Registers (or replaces) the CSR of (samplerId, edgeType). Validates dtypes, devices and shapes.
-// With edgeWeights, a row longer than reqNum is sampled by weight; without, uniformly.
+// Checks the edge weights of a CSR and returns their inclusive prefix sums within each row (float32, the length
+// of edgeWeights). Edges past indptr's last entry get zero. This costs one float32 per edge, built once.
+//
+// Raises when edgeWeights:
+//   - is not a contiguous 1-D float32 CPU tensor.
+//   - is shorter than indptr's last entry.
+//   - has a negative, NaN or infinite weight.
+//   - has a row of two or more edges whose weights sum to zero, or past the float32 range. There is nothing to draw
+//     by weight from such a row.
+// A row of one edge is always copied, never drawn from, so its weight may be zero.
+torch::Tensor cumulativeRowWeights(const torch::Tensor& indptr, const torch::Tensor& edgeWeights);
+
+// Registers (or replaces) the CSR of (samplerId, edgeType). Validates dtypes, devices and shapes, and checks the
+// edge weights as cumulativeRowWeights does. With edgeWeights, a row longer than reqNum is sampled by weight;
+// without, uniformly.
 void registerCsr(int64_t samplerId,
                  const std::string& edgeType,
                  torch::Tensor indptr,

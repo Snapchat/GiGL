@@ -26,6 +26,8 @@ def register_csr(
         edge_weights (Optional[torch.Tensor]): Contiguous float32 CPU edge weights, shape ``[edge_count]``, or
             ``None`` for uniform sampling. With weights, a row longer than the requested fan-out is sampled by weight
             with replacement, as GLT's weighted sampler does.
+            Registration stores the per-row prefix sums of the weights, one float32 per edge, and does not keep
+            ``edge_weights``.
         compressed_id_offset (int): The global id of row 0.
         with_edge (bool): Whether lookups return edge ids.
 
@@ -33,6 +35,8 @@ def register_csr(
         RuntimeError: If a tensor is not on the CPU, not contiguous or not 1-D, if a dtype is not as above, if
             ``indptr`` is empty, does not start at 0 or ends past ``indices``, or if ``edge_ids`` or ``edge_weights`` and
             ``indices`` differ in length.
+            Also raises if an edge weight is negative, NaN or infinite, or if a row of two or more edges has weights
+            that sum to zero (or past the float32 range).
     """
     ...
 

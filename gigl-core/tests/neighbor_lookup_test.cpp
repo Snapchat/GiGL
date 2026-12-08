@@ -429,10 +429,11 @@ RegisteredCsr weightedRowCsr(const std::vector<float>& weights) {
         neighborValues.push_back(1000 + position);
         edgeIdValues.push_back(5000 + position);
     }
-    return RegisteredCsr{torch::tensor(Vec{0, degree}, torch::kLong),
+    const torch::Tensor indptr = torch::tensor(Vec{0, degree}, torch::kLong);
+    return RegisteredCsr{indptr,
                          torch::tensor(neighborValues, torch::kLong),
                          torch::tensor(edgeIdValues, torch::kLong),
-                         torch::tensor(weights, torch::kFloat),
+                         gigl::cumulativeRowWeights(indptr, torch::tensor(weights, torch::kFloat)),
                          /*compressedIdOffset=*/0,
                          /*withEdge=*/true};
 }
@@ -532,10 +533,11 @@ TEST(NeighborLookupTest, WeightsAndEdgeIdsLineUpOnSeveralOffsetRowsOfEveryIndexW
 
     for (const torch::ScalarType indexDtype : {torch::kLong, torch::kInt}) {
         for (const torch::ScalarType indptrDtype : {torch::kLong, torch::kInt}) {
-            const RegisteredCsr csr{smallIndptr().to(indptrDtype),
+            const torch::Tensor indptr = smallIndptr().to(indptrDtype);
+            const RegisteredCsr csr{indptr,
                                     smallIndices(indexDtype),
                                     smallEdgeIds(),
-                                    weights,
+                                    gigl::cumulativeRowWeights(indptr, weights),
                                     kOffset,
                                     /*withEdge=*/true};
 
@@ -599,6 +601,48 @@ TEST(NeighborLookupTest, RegisterCsrRejectsInvalidEdgeWeights) {
                              /*withEdge=*/false),
                  c10::Error);
 
+    // Weights must be finite and non-negative.
+    for (const float badWeight :
+         {-1.0f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        torch::Tensor badWeights = goodWeights.clone();
+        badWeights[4] = badWeight;
+        EXPECT_THROW(registerCsr(kSamplerForValidation,
+                                 edgeType,
+                                 smallIndptr(),
+                                 indices,
+                                 /*edgeIds=*/std::nullopt,
+                                 badWeights,
+                                 /*compressedIdOffset=*/0,
+                                 /*withEdge=*/false),
+                     c10::Error);
+    }
+    // A row of two or more edges (row 3 holds edges 4 and 5) must not have weights that sum to zero.
+    torch::Tensor zeroRowWeights = goodWeights.clone();
+    zeroRowWeights[4] = 0.0f;
+    zeroRowWeights[5] = 0.0f;
+    EXPECT_THROW(registerCsr(kSamplerForValidation,
+                             edgeType,
+                             smallIndptr(),
+                             indices,
+                             /*edgeIds=*/std::nullopt,
+                             zeroRowWeights,
+                             /*compressedIdOffset=*/0,
+                             /*withEdge=*/false),
+                 c10::Error);
+    // A row's weights must not sum past the float32 range.
+    torch::Tensor overflowWeights = goodWeights.clone();
+    overflowWeights[4] = std::numeric_limits<float>::max();
+    overflowWeights[5] = std::numeric_limits<float>::max();
+    EXPECT_THROW(registerCsr(kSamplerForValidation,
+                             edgeType,
+                             smallIndptr(),
+                             indices,
+                             /*edgeIds=*/std::nullopt,
+                             overflowWeights,
+                             /*compressedIdOffset=*/0,
+                             /*withEdge=*/false),
+                 c10::Error);
+
     // None of the failed calls registered anything.
     EXPECT_THROW(lookupNeighbors(kSamplerForValidation, edgeType, ids({100}), /*reqNum=*/1), c10::Error);
 
@@ -608,6 +652,19 @@ TEST(NeighborLookupTest, RegisterCsrRejectsInvalidEdgeWeights) {
                                 indices,
                                 /*edgeIds=*/std::nullopt,
                                 goodWeights,
+                                /*compressedIdOffset=*/0,
+                                /*withEdge=*/false));
+    unregisterCsr(kSamplerForValidation);
+
+    // A one-edge row (row 2, edge 3) with zero weight is accepted: it is always copied, never drawn from.
+    torch::Tensor zeroSingleEdgeWeights = goodWeights.clone();
+    zeroSingleEdgeWeights[3] = 0.0f;
+    EXPECT_NO_THROW(registerCsr(kSamplerForValidation,
+                                edgeType,
+                                smallIndptr(),
+                                indices,
+                                /*edgeIds=*/std::nullopt,
+                                zeroSingleEdgeWeights,
                                 /*compressedIdOffset=*/0,
                                 /*withEdge=*/false));
     unregisterCsr(kSamplerForValidation);
