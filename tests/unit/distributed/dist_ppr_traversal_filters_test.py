@@ -1,4 +1,4 @@
-"""Tests for ``PPRSamplerOptions.terminal_node_types`` and for PPR on a dataset built without some edge types.
+"""Tests for ``PPRSamplerOptions.terminal_node_types``.
 
 Graph (every edge stored in both directions):
 
@@ -12,8 +12,7 @@ Graph (every edge stored in both directions):
     story2 -- hub0
 
 user2 and story2 are reachable from user0 only through hub0. Marking hub terminal keeps
-hub0 as a token but stops walks through it. Building the dataset without the edge types the
-walk takes into hub (``build_dataset(excluded_edge_types=...)``) makes hub unreachable.
+hub0 as a token but stops walks through it.
 
 The reference is a power iteration of the kernel's push rather than NetworkX's
 ``pagerank``: ``pagerank`` sends a dangling node's mass back to the personalization vector,
@@ -99,17 +98,6 @@ _EDGE_INDICES: Final[dict[EdgeType, torch.Tensor]] = {
 }
 
 
-def _without(
-    edge_indices: dict[EdgeType, torch.Tensor], excluded: tuple[EdgeType, ...]
-) -> dict[EdgeType, torch.Tensor]:
-    """The edges a dataset built with ``excluded_edge_types=excluded`` loads."""
-    return {
-        edge_type: edge_index
-        for edge_type, edge_index in edge_indices.items()
-        if edge_type not in excluded
-    }
-
-
 def _anchor_node_type(edge_type: EdgeType, edge_dir: EdgeDirection) -> NodeType:
     """The node type whose adjacency row holds ``edge_type`` for ``edge_dir``."""
     if edge_dir == "out":
@@ -124,30 +112,19 @@ def _output_edge_type(edge_type: EdgeType, edge_dir: EdgeDirection) -> EdgeType:
     return edge_type
 
 
-def _edge_types_walked_into_hub(edge_dir: EdgeDirection) -> tuple[EdgeType, ...]:
-    """Stored edge types a walk follows from a user or story into the hub."""
-    if edge_dir == "out":
-        return (USER_TO_HUB, STORY_TO_HUB)
-    return (HUB_TO_USER, HUB_TO_STORY)
-
-
 def _reference_scores(
     seed: tuple[str, int],
     edge_dir: EdgeDirection,
     edge_indices: dict[EdgeType, torch.Tensor] = _EDGE_INDICES,
-    excluded_edge_types: tuple[EdgeType, ...] = (),
     terminal_node_types: tuple[NodeType, ...] = (),
 ) -> ScoresByNodeType:
     """Exact PPR of the kernel's push.
 
     Solves ``x = alpha * e_seed + (1 - alpha) * sum_u x(u) / deg(u)`` over non-terminal
-    ``u``, where ``deg`` counts only non-excluded edges. Terminal nodes absorb everything
-    they receive.
+    ``u``. Terminal nodes absorb everything they receive.
     """
     neighbors: dict[tuple[str, int], list[tuple[str, int]]] = defaultdict(list)
     for edge_type, edge_index in edge_indices.items():
-        if edge_type in excluded_edge_types:
-            continue
         src_type, _, dst_type = edge_type
         for src, dst in zip(edge_index[0].tolist(), edge_index[1].tolist()):
             if edge_dir == "out":
@@ -354,106 +331,48 @@ def _run_terminal_hub(_: int, edge_dir: EdgeDirection) -> None:
     shutdown_rpc()
 
 
-def _run_dataset_without_hub_edges(_: int, edge_dir: EdgeDirection) -> None:
+def _run_ablp_loader(_: int) -> None:
     create_test_process_group()
-    excluded = _edge_types_walked_into_hub(edge_dir)
-    dataset = create_heterogeneous_dataset(
-        edge_indices=_without(_EDGE_INDICES, excluded), edge_dir=edge_dir
+    dataset = create_heterogeneous_dataset_for_ablp(
+        positive_labels={0: [0], 1: [1], 2: [2]},
+        train_node_ids=[0, 1],
+        val_node_ids=[2],
+        test_node_ids=[],
+        edge_indices=_EDGE_INDICES,
+        edge_dir="out",
     )
-    user_row_into_story = _output_edge_type(
-        USER_TO_STORY if edge_dir == "out" else STORY_TO_USER, edge_dir
-    )
-    for include_sampled_edges, terminal in (
-        (False, ()),
-        (True, ()),
-        (True, (STORY,)),
-    ):
-        options = PPRSamplerOptions(
+    train_node_ids = dataset.train_node_ids
+    assert isinstance(train_node_ids, dict)
+    loader = DistABLPLoader(
+        dataset=dataset,
+        num_neighbors=[],
+        input_nodes=(USER, train_node_ids[USER]),  # ty: ignore[invalid-argument-type] TODO(ty-torch-keyed-access): fix ty false positives for torch-backed keyed container access.
+        supervision_edge_type=USER_TO_STORY,
+        sampler_options=PPRSamplerOptions(
             alpha=_ALPHA,
             eps=_EPS,
             max_ppr_nodes=_MAX_PPR_NODES,
-            include_sampled_edges=include_sampled_edges,
-            terminal_node_types=terminal,
+            terminal_node_types=(HUB,),
+        ),
+        pin_memory_device=torch.device("cpu"),
+        batch_size=1,
+    )
+    batches_checked = 0
+    for datum in loader:
+        assert isinstance(datum, HeteroData)
+        seed = int(datum[USER].batch[0].item())
+        tag = f"ablp terminal=hub seed={seed}"
+        actual = _sampler_scores(datum, str(USER))
+        # Label edges are never walked, so the anchor's walk sees the graph above.
+        expected = _reference_scores(
+            (str(USER), seed), "out", terminal_node_types=(HUB,)
         )
-        for seed in (0, 1, 2):
-            tag = (
-                f"edge_dir={edge_dir} sampled_edges={include_sampled_edges} "
-                f"terminal={terminal} seed={seed}"
-            )
-            datum = _neighbor_batch(dataset, seed, options)
-            actual = _sampler_scores(datum, str(USER))
-            expected = _reference_scores(
-                (str(USER), seed),
-                edge_dir,
-                excluded_edge_types=excluded,
-                terminal_node_types=terminal,
-            )
-            _assert_scores_match(actual, expected, tag)
-            assert str(HUB) not in actual, (tag, actual)
-            if HUB in datum.node_types and "node" in datum[HUB]:
-                assert datum[HUB].node.numel() == 0, tag
-            if seed == 0 and not terminal:
-                # user2 and story2 are reachable from user0 only through hub0.
-                assert set(actual[str(USER)]) == {0, 1}, (tag, actual)
-                assert set(actual[str(STORY)]) == {0, 1}, (tag, actual)
-            if include_sampled_edges:
-                excluded_output_edge_types: list[EdgeType] = []
-                for edge_type in excluded:
-                    excluded_output_edge_types.append(
-                        _output_edge_type(edge_type, edge_dir)
-                    )
-                _assert_no_edges_of(datum, excluded_output_edge_types, tag)
-                _assert_has_edges_of(datum, user_row_into_story, tag)
-    shutdown_rpc()
-
-
-def _run_ablp_loader(_: int) -> None:
-    create_test_process_group()
-    excluded = _edge_types_walked_into_hub("out")
-    for terminal, excluded_edge_types in (((HUB,), ()), ((), excluded)):
-        dataset = create_heterogeneous_dataset_for_ablp(
-            positive_labels={0: [0], 1: [1], 2: [2]},
-            train_node_ids=[0, 1],
-            val_node_ids=[2],
-            test_node_ids=[],
-            edge_indices=_without(_EDGE_INDICES, excluded_edge_types),
-            edge_dir="out",
-        )
-        train_node_ids = dataset.train_node_ids
-        assert isinstance(train_node_ids, dict)
-        loader = DistABLPLoader(
-            dataset=dataset,
-            num_neighbors=[],
-            input_nodes=(USER, train_node_ids[USER]),  # ty: ignore[invalid-argument-type] TODO(ty-torch-keyed-access): fix ty false positives for torch-backed keyed container access.
-            supervision_edge_type=USER_TO_STORY,
-            sampler_options=PPRSamplerOptions(
-                alpha=_ALPHA,
-                eps=_EPS,
-                max_ppr_nodes=_MAX_PPR_NODES,
-                terminal_node_types=terminal,
-            ),
-            pin_memory_device=torch.device("cpu"),
-            batch_size=1,
-        )
-        batches_checked = 0
-        for datum in loader:
-            assert isinstance(datum, HeteroData)
-            seed = int(datum[USER].batch[0].item())
-            tag = f"ablp terminal={terminal} excluded={excluded_edge_types} seed={seed}"
-            actual = _sampler_scores(datum, str(USER))
-            # Label edges are never walked, so the anchor's walk sees the graph above.
-            expected = _reference_scores(
-                (str(USER), seed),
-                "out",
-                excluded_edge_types=excluded_edge_types,
-                terminal_node_types=terminal,
-            )
-            _assert_scores_match(actual, expected, tag)
-            if seed == 0:
-                assert 2 not in actual.get(str(USER), {}), (tag, actual)
-                assert 2 not in actual.get(str(STORY), {}), (tag, actual)
-            batches_checked += 1
-        assert batches_checked == 2, batches_checked
+        _assert_scores_match(actual, expected, tag)
+        if seed == 0:
+            assert 2 not in actual.get(str(USER), {}), (tag, actual)
+            assert 2 not in actual.get(str(STORY), {}), (tag, actual)
+        batches_checked += 1
+    assert batches_checked == 2, batches_checked
     shutdown_rpc()
 
 
@@ -607,12 +526,6 @@ class DistPPRTraversalFiltersTest(TestCase):
         self, _: str, edge_dir: EdgeDirection
     ) -> None:
         mp.spawn(fn=_run_terminal_hub, args=(edge_dir,))
-
-    @parameterized.expand([param("edge_dir_out", "out"), param("edge_dir_in", "in")])
-    def test_dataset_without_hub_edges_neighbor_loader(
-        self, _: str, edge_dir: EdgeDirection
-    ) -> None:
-        mp.spawn(fn=_run_dataset_without_hub_edges, args=(edge_dir,))
 
     def test_ablp_loader(self) -> None:
         mp.spawn(fn=_run_ablp_loader)

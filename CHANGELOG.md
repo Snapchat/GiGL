@@ -13,10 +13,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   with their features, but their adjacency rows are never fetched, so a hub node type can be a one-hop token without
   becoming a bridge between the nodes around it. Seed node types, including ABLP supervision node types, cannot be
   terminal by @mkolodner-sc
-- Add `excluded_edge_types` to `build_dataset` and `build_dataset_from_task_config_uri`, which leaves heterogeneous edge
-  types out of the dataset: their TFRecords are never read, so they cost no memory, no sampler walks them, and node
-  degrees (including those PPR uses for its requeue threshold) do not count them. Their node types are still loaded.
-  Supervision and label edge types cannot be excluded by @mkolodner-sc
 
 ### Changed
 

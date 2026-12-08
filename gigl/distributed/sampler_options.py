@@ -195,9 +195,6 @@ class PPRSamplerOptions:
             Only supported on heterogeneous graphs; homogeneous and labeled-homogeneous graphs
             raise. Empty (the default) leaves sampling unchanged. A typed channel that names
             one of a terminal node type's traversal edge types raises.
-
-            To drop edge types from PPR altogether, leave them out of the dataset instead: pass
-            ``excluded_edge_types`` to ``build_dataset``.
     """
 
     alpha: float = 0.5
