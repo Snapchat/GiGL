@@ -23,11 +23,7 @@ from graphlearn_torch.sampler import NeighborOutput
 from graphlearn_torch.typing import EdgeType
 from parameterized import param, parameterized
 
-from gigl.distributed import base_sampler
-from gigl.distributed.base_sampler import (
-    BaseDistNeighborSampler,
-    _split_requests_by_byte_budget,
-)
+from gigl.distributed.base_sampler import BaseDistNeighborSampler
 from gigl.distributed.constants import (
     NATIVE_NEIGHBOR_LOOKUP_ENV,
     PPR_MERGE_EDGE_TYPE_RPCS_ENV,
@@ -258,7 +254,7 @@ def _check_merged_hops_and_ppr_fetch(rank: int, master_port: int, native: bool) 
     """On two partitions, merged hops return every true neighbor, and the merged PPR fetch matches the unmerged one.
 
     Each frontier holds several edge types routed to the other partition, so the merged requests carry more than one
-    edge type. A one-byte budget splits them into one request per edge type, which must give the same results.
+    edge type.
     """
 
     def check() -> None:
@@ -271,144 +267,41 @@ def _check_merged_hops_and_ppr_fetch(rank: int, master_port: int, native: bool) 
         assert hop_sampler._native_neighbor_lookup == native
         assert merged_ppr._merge_edge_type_rpcs
         assert not unmerged_ppr._merge_edge_type_rpcs
-        for max_rpc_bytes in (base_sampler._MERGED_RPC_MAX_BYTES, 1):
-            with mock.patch.object(
-                base_sampler, "_MERGED_RPC_MAX_BYTES", max_rpc_bytes
-            ):
-                for scenario, frontier in _frontiers(rank).items():
-                    merged = hop_sampler.run_task(
-                        hop_sampler._sample_one_hop_multi_etype(
-                            frontier, _NUM_NEIGHBORS
-                        )
-                    )
-                    assert set(merged) == set(frontier), scenario
-                    for edge_type, ids in frontier.items():
-                        assert _hop_as_pairs(merged[edge_type], ids) == _true_neighbors(
-                            edge_type, ids
-                        ), (max_rpc_bytes, scenario, edge_type)
-
-                    # As in a real fetch round, only edge types with a non-empty frontier are requested.
-                    nodes_by_edge_type_id = {
-                        unmerged_ppr._etype_to_etype_id[edge_type]: ids
-                        for edge_type, ids in frontier.items()
-                        if ids.numel() > 0
-                    }
-                    if not nodes_by_edge_type_id:
-                        continue
-                    unmerged_fetch = _fetch_as_lists(
-                        unmerged_ppr.run_task(
-                            unmerged_ppr._batch_fetch_neighbors(nodes_by_edge_type_id)
-                        )
-                    )
-                    merged_fetch = _fetch_as_lists(
-                        merged_ppr.run_task(
-                            merged_ppr._batch_fetch_neighbors(nodes_by_edge_type_id)
-                        )
-                    )
-                    assert merged_fetch == unmerged_fetch, (max_rpc_bytes, scenario)
-        # The response-size bound used for splitting covers each edge type's real reply.
-        bound_ids = torch.tensor([0, 1, 2])
-        for edge_type in (_USER_BUYS_ITEM, _USER_FOLLOWS_USER):
-            reply = merged_ppr.run_task(
-                merged_ppr._sample_one_hop(bound_ids, -1, edge_type)
+        for scenario, frontier in _frontiers(rank).items():
+            merged = hop_sampler.run_task(
+                hop_sampler._sample_one_hop_multi_etype(frontier, _NUM_NEIGHBORS)
             )
-            assert reply.nbr.numel() <= merged_ppr._reply_neighbor_bound(
-                bound_ids, -1, edge_type
-            ), edge_type
+            assert set(merged) == set(frontier), scenario
+            for edge_type, ids in frontier.items():
+                assert _hop_as_pairs(merged[edge_type], ids) == _true_neighbors(
+                    edge_type, ids
+                ), (scenario, edge_type)
+
+            # As in a real fetch round, only edge types with a non-empty frontier are requested.
+            nodes_by_edge_type_id = {
+                unmerged_ppr._etype_to_etype_id[edge_type]: ids
+                for edge_type, ids in frontier.items()
+                if ids.numel() > 0
+            }
+            if not nodes_by_edge_type_id:
+                continue
+            unmerged_fetch = _fetch_as_lists(
+                unmerged_ppr.run_task(
+                    unmerged_ppr._batch_fetch_neighbors(nodes_by_edge_type_id)
+                )
+            )
+            merged_fetch = _fetch_as_lists(
+                merged_ppr.run_task(
+                    merged_ppr._batch_fetch_neighbors(nodes_by_edge_type_id)
+                )
+            )
+            assert merged_fetch == unmerged_fetch, scenario
         barrier()
         for sampler in (hop_sampler, unmerged_ppr, merged_ppr):
             sampler.shutdown_loop()
         shutdown_rpc()
 
     _run_with_timeout(check)
-
-
-class SplitRequestsByByteBudgetTest(TestCase):
-    @parameterized.expand(
-        [
-            param(
-                "requests_that_fit_the_budget_are_one_group",
-                sizes=[2, 3, 1],
-                bounds=[4, 6, 2],
-                with_edge=False,
-                max_bytes=10_000,
-                expected=[[0, 1, 2]],
-            ),
-            param(
-                "a_request_that_crosses_the_budget_starts_a_new_group",
-                # 8 bytes per id; with no neighbors the response is one count per id, also 8 bytes.
-                sizes=[2, 1, 3],
-                bounds=[0, 0, 0],
-                with_edge=False,
-                max_bytes=24,
-                expected=[[0, 1], [2]],
-            ),
-            param(
-                "the_response_estimate_splits_even_when_the_requests_fit",
-                # One id answers with 1 count + 4 neighbors = 5 int64s = 40 bytes.
-                sizes=[1, 1, 1],
-                bounds=[4, 4, 4],
-                with_edge=False,
-                max_bytes=80,
-                expected=[[0, 1], [2]],
-            ),
-            param(
-                "edge_ids_double_the_neighbors_in_the_response_estimate",
-                # One id answers with 1 + 4 * 2 = 9 int64s = 72 bytes.
-                sizes=[1, 1],
-                bounds=[4, 4],
-                with_edge=True,
-                max_bytes=100,
-                expected=[[0], [1]],
-            ),
-            param(
-                "a_small_neighbor_bound_keeps_large_requests_together",
-                # 10 ids with 10 neighbors in total: 20 int64s = 160 bytes each.
-                sizes=[10, 10],
-                bounds=[10, 10],
-                with_edge=False,
-                max_bytes=320,
-                expected=[[0, 1]],
-            ),
-            param(
-                "a_request_over_the_budget_is_its_own_group",
-                sizes=[1, 100, 1],
-                bounds=[0, 0, 0],
-                with_edge=False,
-                max_bytes=64,
-                expected=[[0], [1], [2]],
-            ),
-            param(
-                "an_unbounded_request_is_its_own_group",
-                sizes=[1, 1, 1, 1],
-                bounds=[0, None, 0, 0],
-                with_edge=False,
-                max_bytes=10_000,
-                expected=[[0], [1], [2, 3]],
-            ),
-            param(
-                "no_requests_give_no_groups",
-                sizes=[],
-                bounds=[],
-                with_edge=False,
-                max_bytes=10,
-                expected=[],
-            ),
-        ]
-    )
-    def test_requests_are_grouped_in_order_within_the_byte_budget(
-        self,
-        _name: str,
-        sizes: list[int],
-        bounds: list[Optional[int]],
-        with_edge: bool,
-        max_bytes: int,
-        expected: list[list[int]],
-    ) -> None:
-        self.assertEqual(
-            _split_requests_by_byte_budget(sizes, bounds, with_edge, max_bytes),
-            expected,
-        )
 
 
 class MergeEnvironmentVariableTest(TestCase):

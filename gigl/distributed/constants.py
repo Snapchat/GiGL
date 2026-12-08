@@ -197,8 +197,7 @@ def resolve_native_neighbor_lookup() -> bool:
 # Whether each PPR fetch round sends one neighbor RPC per remote partition, carrying the frontier of every edge type,
 # instead of one RPC per edge type and remote partition. Fewer, larger RPCs are faster on graphs with many edge types.
 # Allowed values (case-insensitive): "on" or "off". Unset or empty means "on".
-#   on:  one RPC per remote partition per fetch round. A request whose estimated request or response would exceed
-#        512 MiB is split, in order, across several RPCs.
+#   on:  one RPC per remote partition per fetch round.
 #   off: one RPC per edge type and remote partition.
 # The sampling distribution is the same either way. Neighbors, counts and edge ids are identical when
 # ``num_neighbors_per_hop`` is at least every frontier node's degree; below that, both paths draw a random subset,

@@ -176,17 +176,6 @@ def _is_range_partitioned_compact(data: DistDataset) -> bool:
     return range_partitioned and compact
 
 
-_BYTES_PER_ID: Final[int] = (
-    8  # Node ids, neighbor ids, edge ids and counts are all int64.
-)
-
-# Bytes of tensor data one merged one-hop request, or its response, may carry before it is split into several RPCs.
-# GLT's RPC layer (torch RPC over TensorPipe) sets no message-size limit of its own, so this is a safety bound, not a
-# tuning knob: it keeps one request, and the response tensors the server builds and the client holds, well below
-# 2 GiB. Typical PPR fetch rounds are far smaller, so it rarely splits a request.
-_MERGED_RPC_MAX_BYTES: Final[int] = 512 * 1024 * 1024
-
-
 class _RpcMultiEdgeTypeSamplingCallee(RpcCalleeBase):
     """Serves one hop for several edge types in a single RPC.
 
@@ -210,62 +199,6 @@ class _RpcMultiEdgeTypeSamplingCallee(RpcCalleeBase):
         for ids, etype in zip(ids_per_etype, etypes, strict=True):
             outputs.append(self._single_edge_type_callee.call(ids, num_nbr, etype))
         return outputs
-
-
-def _split_requests_by_byte_budget(
-    request_sizes: list[int],
-    reply_neighbor_bounds: list[Optional[int]],
-    with_edge: bool,
-    max_bytes: int,
-) -> list[list[int]]:
-    """Groups consecutive requests so each group's estimated request or response stays within ``max_bytes``.
-
-    A request is estimated as the ids sent.
-    Its response is estimated as one count per id plus the request's bound on the neighbors it returns, twice
-    when ``with_edge`` because each neighbor then also carries an edge id.
-    A request that alone exceeds the budget gets its own group, which is what the unmerged path would send.
-    A request whose neighbor bound is ``None`` has no bound, so it gets its own group.
-
-    Args:
-        request_sizes: The number of ids of each request, in send order.
-        reply_neighbor_bounds: For each request, an upper bound on the neighbors its reply holds, or ``None``.
-        with_edge: Whether the response also carries edge ids.
-        max_bytes: Byte budget of one group's request and of one group's response.
-
-    Returns:
-        Groups of indices into ``request_sizes``; concatenated they are ``0..len(request_sizes) - 1`` in order.
-    """
-    neighbor_ids_per_neighbor = 2 if with_edge else 1
-    groups: list[list[int]] = []
-    request_bytes = 0
-    response_bytes = 0
-    # Set when the last group holds an unbounded request, so the next request starts a new group.
-    last_group_is_closed = False
-    for index, (num_ids, neighbor_bound) in enumerate(
-        zip(request_sizes, reply_neighbor_bounds, strict=True)
-    ):
-        next_request_bytes = num_ids * _BYTES_PER_ID
-        if neighbor_bound is None:
-            groups.append([index])
-            last_group_is_closed = True
-            continue
-        next_response_bytes = (
-            num_ids + neighbor_bound * neighbor_ids_per_neighbor
-        ) * _BYTES_PER_ID
-        if (
-            not groups
-            or last_group_is_closed
-            or request_bytes + next_request_bytes > max_bytes
-            or response_bytes + next_response_bytes > max_bytes
-        ):
-            groups.append([])
-            request_bytes = 0
-            response_bytes = 0
-            last_group_is_closed = False
-        groups[-1].append(index)
-        request_bytes += next_request_bytes
-        response_bytes += next_response_bytes
-    return groups
 
 
 class _GlobalIdNeighborSampler(NeighborSampler):
@@ -1089,30 +1022,6 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             return lookup_local(self.rpc_sample_callee_id, etype, ids, num_nbr)
         return self.sampler.sample_one_hop(ids, num_nbr, etype)
 
-    def _reply_neighbor_bound(
-        self,
-        ids: Int64[torch.Tensor, "num_ids"],
-        num_nbr: int,
-        etype: Optional[EdgeType],
-    ) -> Optional[int]:
-        """An upper bound on the neighbors a one-hop reply for ``ids`` holds, or ``None`` if there is none.
-
-        ``_sample_one_hop_multi_etype`` uses it to size merged requests. This default knows only the fan-out, so it
-        charges every id ``num_nbr`` neighbors, and a negative ``num_nbr`` (all neighbors) has no bound. Samplers
-        that know node degrees override it with a tighter bound.
-
-        Args:
-            ids: The ids of the request.
-            num_nbr: Requested neighbors per id; negative means all.
-            etype: The edge type of the request, or ``None`` on a homogeneous graph.
-
-        Returns:
-            The bound, or ``None``.
-        """
-        if num_nbr < 0:
-            return None
-        return ids.numel() * num_nbr
-
     async def _sample_one_hop(
         self,
         srcs: Int64[torch.Tensor, "num_srcs"],
@@ -1154,10 +1063,6 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         - Routing uses ``_group_hop_srcs_by_partition`` instead of GLT's per-partition mask loop.
         - Every remote request is sent before any local lookup runs, so the remote partitions work while this one
           serves its own nodes.
-
-        When the estimated request or response to one partition would exceed ``_MERGED_RPC_MAX_BYTES``, that
-        partition's edge types are split, in order, into several requests (see ``_split_requests_by_byte_budget``).
-        The response estimate comes from ``_reply_neighbor_bound``.
 
         With the native neighbor lookup on, local nodes use ``lookup_local`` and a remote request is the TorchScript
         function behind ``lookup_remote``, so local and remote nodes go through the same C++ kernel, and neither holds
@@ -1218,31 +1123,8 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                         (etype, p_ids.cpu())
                     )
 
-        # One RPC per (partition, group); each entry keeps the requests it carries.
-        rpc_requests: list[
-            tuple[int, list[tuple[Optional[EdgeType], torch.Tensor]]]
-        ] = []
-        for pidx, requests in requests_by_partition.items():
-            request_sizes: list[int] = []
-            reply_neighbor_bounds: list[Optional[int]] = []
-            for etype, ids in requests:
-                request_sizes.append(ids.numel())
-                reply_neighbor_bounds.append(
-                    self._reply_neighbor_bound(ids, num_nbr, etype)
-                )
-            groups = _split_requests_by_byte_budget(
-                request_sizes,
-                reply_neighbor_bounds,
-                self.with_edge,
-                _MERGED_RPC_MAX_BYTES,
-            )
-            if len(groups) > 1:
-                logger.debug(
-                    f"Merged one-hop request to partition {pidx} split into {len(groups)} RPCs for "
-                    f"{len(requests)} edge types under a budget of {_MERGED_RPC_MAX_BYTES} bytes."
-                )
-            for group in groups:
-                rpc_requests.append((pidx, [requests[index] for index in group]))
+        # One RPC per remote partition, carrying every edge type routed there.
+        rpc_requests = list(requests_by_partition.items())
 
         # GLT's callee replies with ``NeighborOutput``s; the native lookup with the tuples of their fields.
         futs: list[

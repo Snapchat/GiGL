@@ -427,38 +427,6 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             else edge_type
         )
 
-    def _reply_neighbor_bound(
-        self,
-        ids: torch.Tensor,
-        num_nbr: int,
-        etype: Optional[EdgeType],
-    ) -> Optional[int]:
-        """Bounds a one-hop reply by ``sum(min(degree, num_nbr))`` over ``ids``, using the PPR degree tensors.
-
-        A node's total degree bounds its neighbors along any one edge type, so the bound holds per edge type. It is
-        far tighter than ``len(ids) * num_nbr`` when ``num_neighbors_per_hop`` is large and most degrees are small,
-        which keeps merged requests from being split for no reason. Falls back to the fan-out bound when this
-        node type has no degree tensor.
-
-        Args:
-            ids: The ids of the request, global node ids of the hop's source type.
-            num_nbr: Requested neighbors per id; negative means all.
-            etype: The edge type of the request, or ``None`` on a homogeneous graph.
-
-        Returns:
-            The bound, or ``None`` when there is none.
-        """
-        src_ntype = self._hop_src_ntype(etype)
-        if src_ntype is None:
-            src_ntype = DEFAULT_HOMOGENEOUS_NODE_TYPE
-        degrees = self._node_type_to_total_degree.get(src_ntype)
-        if degrees is None or degrees.numel() == 0:
-            return super()._reply_neighbor_bound(ids, num_nbr, etype)
-        id_degrees = degrees[ids].to(torch.int64)
-        if num_nbr >= 0:
-            id_degrees = id_degrees.clamp(max=num_nbr)
-        return int(id_degrees.sum().item())
-
     async def _batch_fetch_neighbors_merged(
         self,
         nodes_by_edge_type_id: dict[int, torch.Tensor],
