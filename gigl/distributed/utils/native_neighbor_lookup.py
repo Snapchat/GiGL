@@ -269,7 +269,7 @@ def lookup_remote(
         Python callback on the future: a callback would take the interpreter lock on an RPC thread, which also serves
         peers.
     """
-    future = rpc.rpc_async(
+    return rpc.rpc_async(
         worker_name,
         _load_lookup_function(),
         args=(
@@ -279,7 +279,6 @@ def lookup_remote(
             req_num,
         ),
     )
-    return cast(torch.futures.Future[list[NativeLookupReply]], future)
 
 
 def lookup_local(

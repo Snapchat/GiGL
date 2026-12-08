@@ -1145,10 +1145,9 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         """Samples one hop for one or more edge types, with one RPC per remote partition.
 
         This is ``graphlearn_torch.distributed.DistNeighborSampler._sample_one_hop`` (GLT 0.2.4) generalized to several
-        edge types. A unit test hashes GLT's source so that a change to it is noticed. Per edge type it does what GLT
-        does: route the sources by partition, look up the own partition's sources locally, send the rest to their
-        partitions and stitch the partial results in order (own partition first, then remote partitions in routing
-        order). Where it differs:
+        edge types. Per edge type it does what GLT does: route the sources by partition, look up the own partition's
+        sources locally, send the rest to their partitions and stitch the partial results in order (own partition
+        first, then remote partitions in routing order). Where it differs:
 
         - A remote partition gets one request holding the ids of every edge type that routes to it, instead of one
           request per edge type.
