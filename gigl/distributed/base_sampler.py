@@ -228,6 +228,7 @@ class _GlobalIdNeighborSampler(NeighborSampler):
 
     def _has_int32_row_pointers(self) -> bool:
         """Whether any topology of the sampled graph stores int32 row pointers."""
+        graphs: list[Graph]
         if isinstance(self.graph, dict):
             graphs = list(self.graph.values())
         else:
