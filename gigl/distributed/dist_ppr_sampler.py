@@ -307,7 +307,7 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         terminal_node_types: Node types that receive PPR mass but never propagate it.
             Their traversal edge types are dropped and their requeue threshold is 0, which is
             the kernel's destination-only path.
-            See ``PPRSamplerOptions.terminal_node_types``.
+            See ``PPRTraversalOptions.terminal_node_types``.
     """
 
     def __init__(

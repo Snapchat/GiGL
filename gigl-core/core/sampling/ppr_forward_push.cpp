@@ -54,7 +54,7 @@ static int32_t unpackEdgeTypeId(uint64_t key) {
 // Reads one node's total out-degree from a resolved degree view. Returns 0 when the node type has
 // no degree data, which happens in two cases:
 //   - a destination-only node type, which has no outgoing edge types;
-//   - a terminal node type (``PPRSamplerOptions.terminal_node_types``). The Python sampler passes an
+//   - a terminal node type (``PPRTraversalOptions.terminal_node_types``). The Python sampler passes an
 //     empty degree tensor for it on purpose, together with no traversable edge types. Its requeue
 //     threshold is then 0, so every residual it receives queues it, and when it is popped its
 //     residual becomes PPR score without being pushed further.

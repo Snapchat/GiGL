@@ -131,7 +131,7 @@ def _validate_ppr_traversal_filter_options(
     sampler_input: Union[NodeSamplerInput, list[NodeSamplerInput]],
     dataset_schema: DatasetSchema,
 ) -> None:
-    """Fail fast on invalid ``terminal_node_types``.
+    """Fail fast on invalid ``PPRTraversalOptions.terminal_node_types``.
 
     The sampler repeats these checks, but it runs in sampling workers or storage servers,
     where an error is harder to see.
@@ -149,13 +149,14 @@ def _validate_ppr_traversal_filter_options(
             a node type that is not in the graph, or makes a seed node type (including an
             ABLP supervision node type) terminal.
     """
-    if not sampler_options.terminal_node_types:
+    terminal_node_types = sampler_options.traversal_options.terminal_node_types
+    if not terminal_node_types:
         return
     graph_edge_types: Optional[list[EdgeType]] = dataset_schema.edge_types
     if dataset_schema.is_homogeneous_with_labeled_edge_type:
         graph_edge_types = None
     validate_ppr_terminal_node_types(
-        terminal_node_types=sampler_options.terminal_node_types,
+        terminal_node_types=terminal_node_types,
         graph_edge_types=graph_edge_types,
     )
     if isinstance(sampler_input, list):
@@ -175,9 +176,7 @@ def _validate_ppr_traversal_filter_options(
             for label_edge_type in label_edge_types:
                 seed_node_types.add(label_edge_type[0])
                 seed_node_types.add(label_edge_type[-1])
-    validate_ppr_seed_types_are_not_terminal(
-        seed_node_types, sampler_options.terminal_node_types
-    )
+    validate_ppr_seed_types_are_not_terminal(seed_node_types, terminal_node_types)
 
 
 @dataclass(frozen=True)

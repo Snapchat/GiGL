@@ -1,4 +1,4 @@
-"""Tests for ``PPRSamplerOptions.terminal_node_types``.
+"""Tests for ``PPRTraversalOptions.terminal_node_types``.
 
 Graph (every edge stored in both directions):
 
@@ -37,7 +37,7 @@ from gigl.distributed.dist_ppr_sampler import (
     validate_ppr_terminal_node_types,
 )
 from gigl.distributed.distributed_neighborloader import DistNeighborLoader
-from gigl.distributed.sampler_options import PPRSamplerOptions
+from gigl.distributed.sampler_options import PPRSamplerOptions, PPRTraversalOptions
 from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
 from gigl.types.graph import (
     DEFAULT_HOMOGENEOUS_EDGE_TYPE,
@@ -260,7 +260,7 @@ def _run_terminal_hub(_: int, edge_dir: EdgeDirection) -> None:
             eps=_EPS,
             max_ppr_nodes=_MAX_PPR_NODES,
             include_sampled_edges=include_sampled_edges,
-            terminal_node_types=(HUB,),
+            traversal_options=PPRTraversalOptions(terminal_node_types=(HUB,)),
         )
         for seed in (0, 1, 2):
             tag = (
@@ -302,7 +302,7 @@ def _run_terminal_hub(_: int, edge_dir: EdgeDirection) -> None:
                 alpha=_ALPHA,
                 eps=_EPS,
                 max_ppr_nodes=1,
-                terminal_node_types=(HUB,),
+                traversal_options=PPRTraversalOptions(terminal_node_types=(HUB,)),
             ),
         )
         actual = _sampler_scores(datum, str(USER))
@@ -318,7 +318,7 @@ def _run_terminal_hub(_: int, edge_dir: EdgeDirection) -> None:
                 alpha=_ALPHA,
                 eps=_EPS,
                 max_ppr_nodes=_MAX_PPR_NODES,
-                terminal_node_types=(HUB,),
+                traversal_options=PPRTraversalOptions(terminal_node_types=(HUB,)),
                 typed_channel_ratios={
                     (USER_TO_USER, USER_TO_STORY, STORY_TO_USER): 0.5,
                     (USER_TO_HUB, STORY_TO_HUB): 0.5,
@@ -352,7 +352,7 @@ def _run_ablp_loader(_: int) -> None:
             alpha=_ALPHA,
             eps=_EPS,
             max_ppr_nodes=_MAX_PPR_NODES,
-            terminal_node_types=(HUB,),
+            traversal_options=PPRTraversalOptions(terminal_node_types=(HUB,)),
         ),
         pin_memory_device=torch.device("cpu"),
         batch_size=1,
@@ -391,7 +391,7 @@ def _run_empty_options_equal_default(_: int) -> None:
             eps=_EPS,
             max_ppr_nodes=_MAX_PPR_NODES,
             include_sampled_edges=include_sampled_edges,
-            terminal_node_types=(),
+            traversal_options=PPRTraversalOptions(terminal_node_types=()),
         )
         for seed in (0, 1, 2):
             default_batch = _flatten(_neighbor_batch(dataset, seed, default_options))
@@ -423,10 +423,19 @@ def _run_loaders_reject_invalid_filters(_: int) -> None:
     )
     invalid_options: list[tuple[PPRSamplerOptions, str]] = [
         (
-            PPRSamplerOptions(terminal_node_types=(NodeType("unknown"),)),
+            PPRSamplerOptions(
+                traversal_options=PPRTraversalOptions(
+                    terminal_node_types=(NodeType("unknown"),)
+                )
+            ),
             "Unknown PPR terminal_node_types",
         ),
-        (PPRSamplerOptions(terminal_node_types=(USER,)), "seed node types"),
+        (
+            PPRSamplerOptions(
+                traversal_options=PPRTraversalOptions(terminal_node_types=(USER,))
+            ),
+            "seed node types",
+        ),
     ]
     for options, message in invalid_options:
         try:
@@ -440,7 +449,11 @@ def _run_loaders_reject_invalid_filters(_: int) -> None:
         edge_index=torch.tensor([[0, 1, 1, 2], [1, 0, 2, 1]])
     )
     for options in (
-        PPRSamplerOptions(terminal_node_types=(DEFAULT_HOMOGENEOUS_NODE_TYPE,)),
+        PPRSamplerOptions(
+            traversal_options=PPRTraversalOptions(
+                terminal_node_types=(DEFAULT_HOMOGENEOUS_NODE_TYPE,)
+            )
+        ),
     ):
         try:
             DistNeighborLoader(
@@ -477,7 +490,9 @@ def _run_loaders_reject_invalid_filters(_: int) -> None:
             num_neighbors=[],
             input_nodes=labeled_train_node_ids[DEFAULT_HOMOGENEOUS_NODE_TYPE],  # ty: ignore[invalid-argument-type] TODO(ty-torch-keyed-access): fix ty false positives for torch-backed keyed container access.
             sampler_options=PPRSamplerOptions(
-                terminal_node_types=(DEFAULT_HOMOGENEOUS_NODE_TYPE,)
+                traversal_options=PPRTraversalOptions(
+                    terminal_node_types=(DEFAULT_HOMOGENEOUS_NODE_TYPE,)
+                )
             ),
             pin_memory_device=torch.device("cpu"),
             batch_size=1,
@@ -504,7 +519,9 @@ def _run_loaders_reject_invalid_filters(_: int) -> None:
             num_neighbors=[],
             input_nodes=(USER, ablp_train_node_ids[USER]),  # ty: ignore[invalid-argument-type] TODO(ty-torch-keyed-access): fix ty false positives for torch-backed keyed container access.
             supervision_edge_type=USER_TO_STORY,
-            sampler_options=PPRSamplerOptions(terminal_node_types=(STORY,)),
+            sampler_options=PPRSamplerOptions(
+                traversal_options=PPRTraversalOptions(terminal_node_types=(STORY,))
+            ),
             pin_memory_device=torch.device("cpu"),
             batch_size=1,
         )
@@ -559,7 +576,7 @@ class DistPPRTraversalFiltersTest(TestCase):
 
     def test_options_reject_a_bare_string(self) -> None:
         with self.assertRaises(ValueError):
-            PPRSamplerOptions(terminal_node_types="hub")  # ty: ignore[invalid-argument-type] Intentionally wrong type.
+            PPRTraversalOptions(terminal_node_types="hub")  # ty: ignore[invalid-argument-type] Intentionally wrong type.
 
 
 if __name__ == "__main__":
