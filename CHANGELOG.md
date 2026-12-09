@@ -15,9 +15,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
-- Computing degree tensors no longer builds full-size int64 copies of the degrees on the host, and the degree
-  all-reduce holds one int64 slice on the process-group device at a time, which lowers peak memory per rank on large
-  graphs. Results are unchanged by @mkolodner-sc
+- Computing degree tensors no longer builds full-size int64 copies of the degrees on the host, and the degree all-reduce
+  holds one int64 slice on the process-group device at a time, which lowers peak memory per rank on large graphs.
+  Results are unchanged by @mkolodner-sc
 
 ## [0.4.0] - Nov 19, 2026
 
