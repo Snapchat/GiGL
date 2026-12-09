@@ -148,10 +148,15 @@ class PPRSamplerOptions:
             regular sampled-edge channel, so their final HeteroData edge
             orientation follows the same ``edge_dir`` convention as k-hop
             sampling. Each PPR edge also carries ``ppr_is_expanded``: a per-node
-            bitmask of the PPR channels whose push expanded (fetched the adjacency
-            row of) that node for its anchor (value 0 or 1 for untyped PPR). The
-            graph-transformer relation filter uses it to drop a co-seeded ABLP
-            positive's sampled edges that the anchor's own push never fetched. The
+            bitmask of the PPR channels whose walk for the anchor's node type both
+            pushed that node and fetched its adjacency row, where the row has at
+            least one neighbor in the selected node set (value 0 or 1 for untyped
+            PPR). Nodes whose fetched row has no selected neighbor, such as
+            degree-0 nodes, report 0. The graph-transformer relation filter uses it
+            to drop a co-seeded ABLP positive's sampled edges that the anchor's own
+            walk never fetched. This separates positives of a different node type
+            than the anchor, which run their own walk; seeds of the same node type
+            share one walk and its neighbor cache. The
             default ``False`` path is also more faithful to PyG's
             ``get_ppr`` API, which returns virtual
             seed-to-PPR-neighbor ``edge_index`` rows with PPR weights rather than

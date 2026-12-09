@@ -15,6 +15,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- With `include_sampled_edges=True` and a binding `max_fetch_iterations`, a PPR anchor's relation edges no longer pick
+  up edges from a co-seeded ABLP positive whose node type differs from the anchor's (that positive runs its own walk).
+  Original edges are now extracted per seed-type walk and typed channel, and `ppr_is_expanded` keeps a node's channel
+  bit only if that walk and channel fetched the node's neighbor row and the row has at least one selected neighbor.
+  Without a fetch cap this also clears the bit for pushed nodes with no selected neighbors (for example degree-0 nodes).
+  Seeds of the same node type (an anchor and a same-type positive, or the anchors of one batch) share one walk and its
+  neighbor cache, so their relation edges and PPR scores can still depend on each other under a binding
+  `max_fetch_iterations` by @mkolodner-sc
 - Computing degree tensors no longer builds full-size int64 copies of the degrees on the host, and the degree all-reduce
   holds one int64 slice on the process-group device at a time, which lowers peak memory per rank on large graphs.
   Results are unchanged by @mkolodner-sc
