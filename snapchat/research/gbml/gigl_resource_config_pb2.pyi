@@ -313,7 +313,8 @@ class VertexAiResourceConfig(google.protobuf.message.Message):
     @property
     def environment_variables(self) -> google.protobuf.internal.containers.ScalarMap[builtins.str, builtins.str]:
         """Extra environment variables to set on every replica of the job.
-        Keys must be valid env var names: [A-Za-z_][A-Za-z0-9_]*.
+        Keys must be valid C identifiers, [A-Za-z_][A-Za-z0-9_]*. Vertex AI requires this:
+        https://github.com/googleapis/python-aiplatform/blob/v1.124.0/google/cloud/aiplatform_v1/types/env_var.py#L40
         If a key matches an env var that GiGL sets itself (e.g. TF_CPP_MIN_LOG_LEVEL), the value here overrides it.
         For a graph store config, set this on each of compute_pool and graph_store_pool.
         """
