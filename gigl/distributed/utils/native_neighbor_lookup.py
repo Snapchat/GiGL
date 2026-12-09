@@ -9,6 +9,8 @@ and no interpreter lock; TorchScript is only the transport.
 The same operator serves the local partition: ``lookup_local`` calls it from Python, and a torch operator call
 releases the interpreter lock while it runs. With the flag on, local and remote nodes go through the same kernel, so
 one hop uses one kernel and one random stream.
+A remote request carries the ids of every edge type a hop sends to that partition (``_sample_one_hop_multi_etype``),
+and its TorchScript function runs the lookup for each edge type in turn.
 
 On by default; ``GIGL_NATIVE_NEIGHBOR_LOOKUP=off`` (``NATIVE_NEIGHBOR_LOOKUP_ENV``) turns it off, identically on
 every process.
@@ -30,14 +32,14 @@ edge-type key::
              -> all_gather                        every rank registered, or every rank raises
 
     Local read (nodes this rank owns)
-      _sample_one_hop -> lookup_local -> torch.ops.gigl_core.lookup_neighbors   python_neighbor_lookup.cpp
+      _sample_one_hop_multi_etype -> lookup_local -> torch.ops.gigl_core.lookup_neighbors   python_neighbor_lookup.cpp
         -> registry lookup by (callee id, edge-type key) -> kernel              neighbor_lookup.{h,cpp}
 
     Remote read (nodes a peer owns)
-      _sample_one_hop -> lookup_remote -> torch RPC ---------------------> peer's RPC thread
+      _sample_one_hop_multi_etype -> lookup_remote -> torch RPC ---------> peer's RPC thread
         -> TorchScript _serve_remote_lookup   compiled in that process by its own registration; found by qualified name
         -> torch.ops.gigl_core.lookup_neighbors -> registry -> kernel     no Python, no interpreter lock
-      reply tuple <- torch RPC <------------------------------------------ back on the caller:
+      reply tuples <- torch RPC <------------------------------------------ back on the caller:
         NeighborOutput(*reply) on the caller's event-loop thread, after ``collect_all``
 
 The registry is keyed by the callee id because the serving process has no other handle to the sampler: the request
@@ -111,11 +113,13 @@ def _edge_type_key(etype: Optional[EdgeType]) -> str:
 
 def _serve_remote_lookup(
     sampler_id: int,
-    edge_type: str,
-    ids: torch.Tensor,
+    edge_types: list[str],
+    ids_per_edge_type: list[torch.Tensor],
     req_num: int,
-) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+) -> list[tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]:
     """The function the server runs for a native neighbor request; compiled by ``_load_lookup_function``.
+
+    Looks up each edge type's ids in order, inside one RPC.
 
     This wrapper exists because ``torch.jit.script`` cannot compile a ``torch.ops`` packet directly, and ``rpc_async``
     does not treat a ``torch.ops`` op as a builtin (it would pickle it as a Python call, taking the interpreter lock on
@@ -123,15 +127,20 @@ def _serve_remote_lookup(
 
     Args:
         sampler_id (int): The sampler's RPC sampling callee id.
-        edge_type (str): The registry key of the edge type, from ``_edge_type_key``.
-        ids (torch.Tensor): Global ids of the nodes to sample from, int64 on the CPU.
+        edge_types (list[str]): The registry key of each edge type, from ``_edge_type_key``.
+        ids_per_edge_type (list[torch.Tensor]): Global ids of the nodes to sample from for each edge type, int64 on the
+            CPU, in the order of ``edge_types``.
         req_num (int): Requested neighbors per node; negative means all.
 
     Returns:
-        tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]: Flat neighbor ids, per-id neighbor counts and edge
-        ids, or ``None`` for edge ids when the CSR was registered with ``with_edge=False``.
+        list[tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]: One reply per edge type, in request order: flat
+        neighbor ids, per-id neighbor counts and edge ids, or ``None`` for edge ids when the CSR was registered with
+        ``with_edge=False``.
     """
-    return _lookup_neighbors_op(sampler_id, edge_type, ids, req_num)
+    replies: list[tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = []
+    for edge_type, ids in zip(edge_types, ids_per_edge_type):
+        replies.append(_lookup_neighbors_op(sampler_id, edge_type, ids, req_num))
+    return replies
 
 
 def _load_lookup_function() -> torch.jit.ScriptFunction:
@@ -240,33 +249,42 @@ def register_partition_csr(
 def lookup_remote(
     worker_name: str,
     sampler_id: int,
-    etype: Optional[EdgeType],
-    ids: torch.Tensor,
+    etypes: list[Optional[EdgeType]],
+    ids_per_edge_type: list[torch.Tensor],
     req_num: int,
-) -> torch.futures.Future[NativeLookupReply]:
-    """Asks ``worker_name``'s process to look up neighbors in its partition, and returns a future of the reply.
+) -> torch.futures.Future[list[NativeLookupReply]]:
+    """Asks ``worker_name``'s process to look up neighbors for one or more edge types in one RPC, and returns a future.
 
     For nodes this process owns, see ``lookup_local``, which returns the neighbors directly.
 
-    The request is a TorchScript RPC function, so the server needs no Python to answer it.
+    The request is a TorchScript RPC function, so the server needs no Python to answer it. It runs the same lookup as
+    ``lookup_local`` for each edge type, in order, and replies with one tuple per edge type.
 
     Args:
-        worker_name (str): The RPC worker that owns ``ids``.
+        worker_name (str): The RPC worker that owns ``ids_per_edge_type``.
         sampler_id (int): The sampler's RPC sampling callee id.
-        etype (Optional[EdgeType]): The edge type to sample along, or ``None`` on a homogeneous graph.
-        ids (torch.Tensor): Global ids of the nodes to sample from, int64 on the CPU.
+        etypes (list[Optional[EdgeType]]): The edge type of each entry of ``ids_per_edge_type``; ``None`` on a
+            homogeneous graph.
+        ids_per_edge_type (list[torch.Tensor]): Global ids of the nodes to sample from for each edge type, int64 on the
+            CPU.
         req_num (int): Requested neighbors per node.
 
     Returns:
-        torch.futures.Future[NativeLookupReply]: A future of ``(neighbors, counts, edge_ids or None)``.
-        The reply is a tuple, which the caller wraps with ``NeighborOutput(*reply)`` on its own event loop, not in a
+        torch.futures.Future[list[NativeLookupReply]]: A future of one ``(neighbors, counts, edge_ids or None)`` per
+        edge type, in the order of ``etypes``.
+        Each reply is a tuple, which the caller wraps with ``NeighborOutput(*reply)`` on its own event loop, not in a
         Python callback on the future: a callback would take the interpreter lock on an RPC thread, which also serves
         peers.
     """
     return rpc.rpc_async(
         worker_name,
         _load_lookup_function(),
-        args=(sampler_id, _edge_type_key(etype), ids, req_num),
+        args=(
+            sampler_id,
+            [_edge_type_key(etype) for etype in etypes],
+            ids_per_edge_type,
+            req_num,
+        ),
     )
 
 
