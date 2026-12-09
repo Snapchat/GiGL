@@ -8,8 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
-- PPR graph transformer sequences break exact PPR-weight ties by destination node type instead of the batch's edge
-  type insertion order. Within a node type, ties keep the PPR kernel's order (global node id), which was already
+- PPR graph transformer sequences break exact PPR-weight ties by destination node type instead of the batch's edge type
+  insertion order. Within a node type, ties keep the PPR kernel's order (global node id), which was already
   batch-independent. Forward push splits residual equally, so a seed's hop-1 neighbors of different node types often
   tie; a seed sampled in an ABLP batch (with its co-seeded positive) and in a node-only batch (as a random negative, or
   at inference) could get its tied tokens in different slots, which positional encoding then exposes. Sequences without
