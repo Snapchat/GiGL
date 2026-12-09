@@ -4,7 +4,7 @@ A ``FusedDistFeature`` sends each remote feature request as a Python RPC to GLT'
 runs ``FusedFeatureStore.cpu_get``. torch RPC holds the interpreter lock while it unpickles such a request, runs the
 callee and pickles the reply, so a sampling worker serves them one at a time, and slower while its own sampling holds
 the lock. A native request is instead sent as a TorchScript RPC function that calls
-``torch.ops.gigl_core.lookup_features``, a C++ gather (``gigl-core/core/sampling/feature_lookup.cpp``) that builds
+``torch.ops.gigl_core.lookup_features``, a C++ gather (``gigl-core/core/features/feature_lookup.cpp``) that builds
 the same ``uint8`` rows as ``cpu_get``. The serving side runs C++ on the RPC thread with no Python and no interpreter
 lock, and the reply, one ``uint8`` tensor, is received without unpickling Python objects.
 
@@ -44,8 +44,8 @@ type key::
 
 The files are ``gigl/distributed/base_sampler.py`` (the all-ranks agreement), ``gigl/distributed/utils/fused_feature.py``
 (the served row layout, registration and the request), this module (the Python API),
-``gigl-core/core/sampling/python_feature_lookup.cpp`` (the torch operator and the pybind functions) and
-``gigl-core/core/sampling/feature_lookup.{h,cpp}`` (the registry and the gather).
+``gigl-core/core/features/python_feature_lookup.cpp`` (the torch operator and the pybind functions) and
+``gigl-core/core/features/feature_lookup.{h,cpp}`` (the registry and the gather).
 
 Registration keeps references to the dataset's tensors; nothing is copied. Entries live as long as the process, except
 that a registration that raises removes what it registered.
