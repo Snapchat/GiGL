@@ -8,11 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
-- Add `PPRSamplerOptions.traversal_options` (`PPRTraversalOptions`), which groups options that change how a heterogeneous
-  PPR walk moves, and its first option, `terminal_node_types`. It defaults to empty, which leaves sampling unchanged. A terminal node type receives PPR mass but never propagates it: its nodes still appear as tokens
-  with their features, but their adjacency rows are never fetched, so a hub node type can be a one-hop token without
-  becoming a bridge between the nodes around it. Seed node types, including ABLP supervision node types, cannot be
-  terminal by @mkolodner-sc
+- Add `PPRSamplerOptions.traversal_options` (`PPRTraversalOptions`), which groups options that change how a
+  heterogeneous PPR walk moves, and its first option, `terminal_node_types`. It defaults to empty, which leaves sampling
+  unchanged. A terminal node type receives PPR mass but never propagates it: its nodes still appear as tokens with their
+  features, but their adjacency rows are never fetched, so a hub node type can be a one-hop token without becoming a
+  bridge between the nodes around it. Seed node types, including ABLP supervision node types, cannot be terminal by
+  @mkolodner-sc
 
 ### Changed
 
