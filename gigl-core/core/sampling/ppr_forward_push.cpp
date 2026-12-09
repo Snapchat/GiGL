@@ -51,8 +51,13 @@ static int32_t unpackEdgeTypeId(uint64_t key) {
     return static_cast<int32_t>(static_cast<uint32_t>(key));
 }
 
-// Reads one node's total out-degree from a resolved degree view. Returns 0 for a
-// destination-only node type: it has no outgoing edge types, so it has no degree data.
+// Reads one node's total out-degree from a resolved degree view. Returns 0 when the node type has
+// no degree data, which happens in two cases:
+//   - a destination-only node type, which has no outgoing edge types;
+//   - a terminal node type (``PPRTraversalOptions.terminal_node_types``). The Python sampler passes an
+//     empty degree tensor for it on purpose, together with no traversable edge types. Its requeue
+//     threshold is then 0, so every residual it receives queues it, and when it is popped its
+//     residual becomes PPR score without being pushed further.
 static inline int32_t readTotalDegree(int32_t nodeId, int32_t nodeTypeId, const DegreeView& degreeView) {
     if (degreeView.degreesInt32.empty() && degreeView.degreesInt64.empty()) {
         return 0;
@@ -149,8 +154,10 @@ PPRForwardPush::PPRForwardPush(const torch::Tensor& seedNodes,
     for (size_t nodeTypeIndex = 0; nodeTypeIndex < _degreeTensors.size(); ++nodeTypeIndex) {
         const auto& degreeTensor = _degreeTensors[nodeTypeIndex];
         if (degreeTensor.numel() == 0) {
-            // Only destination-only node types have no degree data. An empty tensor for
-            // a type with outgoing edges would read every degree as 0 and corrupt scores.
+            // Destination-only node types have no degree data, and terminal node types get an
+            // empty tensor on purpose (see readTotalDegree). Both have no traversable edge types
+            // here. An empty tensor for a type the walk leaves through would read every degree
+            // as 0 and corrupt scores.
             TORCH_CHECK(_nodeTypeToEdgeTypeIds[nodeTypeIndex].empty(),
                         "Degree tensor for ntype_id ",
                         nodeTypeIndex,
