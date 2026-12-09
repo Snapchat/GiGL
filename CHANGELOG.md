@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Add `PPRSamplerOptions.traversal_options` (`PPRTraversalOptions`), which groups options that change how a
+  heterogeneous PPR walk moves, and its first option, `terminal_node_types`. It defaults to empty, which leaves sampling
+  unchanged. A terminal node type receives PPR mass but never propagates it: its nodes still appear as tokens with their
+  features, but their adjacency rows are never fetched, so a hub node type can be a one-hop token without becoming a
+  bridge between the nodes around it. Seed node types, including ABLP supervision node types, cannot be terminal by
+  @mkolodner-sc
 - `build_dataset` and `build_dataset_from_task_config_uri` take an optional `process_group_timeout`
   (`datetime.timedelta`) for the gloo process groups dataset building creates. `None` keeps torch's default. RPC
   timeouts are unaffected by @mkolodner-sc
@@ -18,6 +24,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   instead of glibc malloc, so GLT sampler worker processes return freed memory to the OS rather than growing for the
   whole job. Set `LD_PRELOAD=` (empty) in the container environment to go back to glibc malloc. The Dataflow image is
   unchanged by @kmontemayor2-sc
+
+### Fixed
+
+- With `include_sampled_edges=True` and a binding `max_fetch_iterations`, a PPR anchor's relation edges no longer pick
+  up edges from a co-seeded ABLP positive whose node type differs from the anchor's (that positive runs its own walk).
+  Original edges are now extracted per seed-type walk and typed channel, and `ppr_is_expanded` keeps a node's channel
+  bit only if that walk and channel fetched the node's neighbor row and the row has at least one selected neighbor.
+  Without a fetch cap this also clears the bit for pushed nodes with no selected neighbors (for example degree-0 nodes).
+  Seeds of the same node type (an anchor and a same-type positive, or the anchors of one batch) share one walk and its
+  neighbor cache, so their relation edges and PPR scores can still depend on each other under a binding
+  `max_fetch_iterations` by @mkolodner-sc
 
 ## [0.4.0] - Nov 19, 2026
 
