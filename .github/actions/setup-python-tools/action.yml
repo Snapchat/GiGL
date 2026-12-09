@@ -45,7 +45,7 @@ runs:
 
       # Step 2: Install the Python pinned in .python-version.
       # uv installs a portable python-build-standalone CPython, the same build the images use, so this works on
-      # any runner OS. actions/setup-python has a separate build per Ubuntu release and can lack a patch version.
+      # any Linux runner. actions/setup-python has a separate build per Ubuntu release and can lack a patch version.
       # --default adds `python` and `python3` executables, and the bin dir goes on PATH so that later steps get them.
       # Do not set UV_PYTHON here: the Makefile keeps an existing UV_PYTHON and would ignore PYTHON_MINOR.
       - name: Install Python
