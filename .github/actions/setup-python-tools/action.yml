@@ -37,16 +37,22 @@ runs:
     using: "composite"
     # needs: comment-link-to-workflow  # Ensure that a comment is posted with workflow id
     steps:
-      # Step 1: Set up Python environment
-      - name: "Set up Python"
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version-file: ".python-version"
-
+      # Step 1: Install uv
       - name: Install uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: "0.12.9" # Matches the version in requirements/install_py_deps.sh
+
+      # Step 2: Install the Python pinned in .python-version.
+      # uv installs a portable python-build-standalone CPython, the same build the images use, so this works on
+      # any runner OS. actions/setup-python has a separate build per Ubuntu release and can lack a patch version.
+      # --default adds `python` and `python3` executables, and the bin dir goes on PATH so that later steps get them.
+      # Do not set UV_PYTHON here: the Makefile keeps an existing UV_PYTHON and would ignore PYTHON_MINOR.
+      - name: Install Python
+        shell: bash
+        run: |
+          uv python install --default
+          uv python dir --bin >> "${GITHUB_PATH}"
 
       # Step 3: Set up Gcloud AUTH using Workload Identity Federation
       # See following for context: https://cloud.google.com/blog/products/identity-security/enabling-keyless-authentication-from-github-actions
