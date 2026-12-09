@@ -1,5 +1,5 @@
 #include <gtest/gtest.h>
-#include "sampling/feature_lookup.h"
+#include "features/feature_lookup.h"
 
 #include <atomic>
 #include <cstdint>

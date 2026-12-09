@@ -47,6 +47,13 @@ std::shared_ptr<const RegisteredFeatureRows> findRows(int64_t lookupId, const st
     return it->second;
 }
 
+// The gather reads raw bytes at offsets computed from the tensor's shape, so it needs a dense CPU tensor of this rank.
+void checkDenseCpuTensor(const torch::Tensor& tensor, int64_t dim, const char* name) {
+    TORCH_CHECK(tensor.device().is_cpu(), "registerFeatureRows: ", name, " must be on the CPU");
+    TORCH_CHECK(tensor.dim() == dim, "registerFeatureRows: ", name, " must be ", dim, "-D");
+    TORCH_CHECK(tensor.is_contiguous(), "registerFeatureRows: ", name, " must be contiguous");
+}
+
 } // namespace
 
 RegisteredFeatureRows makeFeatureRows(const std::vector<torch::Tensor>& values,
@@ -63,9 +70,7 @@ RegisteredFeatureRows makeFeatureRows(const std::vector<torch::Tensor>& values,
     rows.paddingOffset = 0;
     for (size_t i = 0; i < values.size(); ++i) {
         const torch::Tensor& value = values[i];
-        TORCH_CHECK(value.device().is_cpu(), "registerFeatureRows: values must be on the CPU");
-        TORCH_CHECK(value.dim() == 2, "registerFeatureRows: values must be 2-D");
-        TORCH_CHECK(value.is_contiguous(), "registerFeatureRows: values must be contiguous");
+        checkDenseCpuTensor(value, 2, "values");
         // The gather copies stored bytes, so a lazily negated or conjugated view would be served unresolved.
         const bool hasLazyFlag = value.is_neg() || value.is_conj();
         TORCH_CHECK(!hasLazyFlag, "registerFeatureRows: values must not be a negated or conjugated view");
@@ -82,9 +87,7 @@ RegisteredFeatureRows makeFeatureRows(const std::vector<torch::Tensor>& values,
         TORCH_CHECK(idToRow.has_value() != idOffsets[i].has_value(),
                     "registerFeatureRows: a store must have exactly one of an id-to-row mapping and an id offset");
         if (idToRow.has_value()) {
-            TORCH_CHECK(idToRow->device().is_cpu(), "registerFeatureRows: id_to_rows must be on the CPU");
-            TORCH_CHECK(idToRow->dim() == 1, "registerFeatureRows: id_to_rows must be 1-D");
-            TORCH_CHECK(idToRow->is_contiguous(), "registerFeatureRows: id_to_rows must be contiguous");
+            checkDenseCpuTensor(*idToRow, 1, "id_to_rows");
             TORCH_CHECK(idToRow->scalar_type() == torch::kInt64, "registerFeatureRows: id_to_rows must be int64");
             columns.idToRow = *idToRow;
         }
