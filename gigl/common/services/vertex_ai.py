@@ -333,6 +333,7 @@ class VertexAIService:
         NOTE:
             We use the job_name, timeout, and enable_web_access from the compute pool job config.
             These fields, if set on the storage pool job config, will be ignored.
+            Each pool uses the ``environment_variables`` of its own job config.
 
         Args:
             compute_pool_job_config (VertexAiJobConfig): The configuration for the compute pool job.
@@ -346,15 +347,11 @@ class VertexAIService:
         storage_disk_spec = _create_disk_spec(storage_pool_job_config)
         compute_disk_spec = _create_disk_spec(compute_pool_job_config)
 
-        env_vars: list[env_var.EnvVar] = (
-            compute_pool_job_config.environment_variables or []
-        )
-
         storage_container_spec = _create_container_spec(
-            storage_pool_job_config, env_vars
+            storage_pool_job_config, storage_pool_job_config.environment_variables
         )
         compute_container_spec = _create_container_spec(
-            compute_pool_job_config, env_vars
+            compute_pool_job_config, compute_pool_job_config.environment_variables
         )
 
         worker_pool_specs: list[Union[WorkerPoolSpec, dict]] = []

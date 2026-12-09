@@ -250,6 +250,21 @@ class VertexAiResourceConfig(google.protobuf.message.Message):
 
     DESCRIPTOR: google.protobuf.descriptor.Descriptor
 
+    class EnvironmentVariablesEntry(google.protobuf.message.Message):
+        DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+        KEY_FIELD_NUMBER: builtins.int
+        VALUE_FIELD_NUMBER: builtins.int
+        key: builtins.str
+        value: builtins.str
+        def __init__(
+            self,
+            *,
+            key: builtins.str = ...,
+            value: builtins.str = ...,
+        ) -> None: ...
+        def ClearField(self, field_name: typing_extensions.Literal["key", b"key", "value", b"value"]) -> None: ...
+
     MACHINE_TYPE_FIELD_NUMBER: builtins.int
     GPU_TYPE_FIELD_NUMBER: builtins.int
     GPU_LIMIT_FIELD_NUMBER: builtins.int
@@ -259,6 +274,7 @@ class VertexAiResourceConfig(google.protobuf.message.Message):
     SCHEDULING_STRATEGY_FIELD_NUMBER: builtins.int
     BOOT_DISK_SIZE_GB_FIELD_NUMBER: builtins.int
     RESERVATION_AFFINITY_FIELD_NUMBER: builtins.int
+    ENVIRONMENT_VARIABLES_FIELD_NUMBER: builtins.int
     machine_type: builtins.str
     """Machine type for job"""
     gpu_type: builtins.str
@@ -294,6 +310,13 @@ class VertexAiResourceConfig(google.protobuf.message.Message):
         """Compute Engine reservation affinity for the job.
         See https://docs.cloud.google.com/vertex-ai/docs/training/use-reservations
         """
+    @property
+    def environment_variables(self) -> google.protobuf.internal.containers.ScalarMap[builtins.str, builtins.str]:
+        """Extra environment variables to set on every replica of the job.
+        Keys must be valid env var names: [A-Za-z_][A-Za-z0-9_]*.
+        If a key matches an env var that GiGL sets itself (e.g. TF_CPP_MIN_LOG_LEVEL), the value here overrides it.
+        For a graph store config, set this on each of compute_pool and graph_store_pool.
+        """
     def __init__(
         self,
         *,
@@ -306,9 +329,10 @@ class VertexAiResourceConfig(google.protobuf.message.Message):
         scheduling_strategy: builtins.str = ...,
         boot_disk_size_gb: builtins.int = ...,
         reservation_affinity: global___VertexAiReservationAffinity | None = ...,
+        environment_variables: collections.abc.Mapping[builtins.str, builtins.str] | None = ...,
     ) -> None: ...
     def HasField(self, field_name: typing_extensions.Literal["reservation_affinity", b"reservation_affinity"]) -> builtins.bool: ...
-    def ClearField(self, field_name: typing_extensions.Literal["boot_disk_size_gb", b"boot_disk_size_gb", "gcp_region_override", b"gcp_region_override", "gpu_limit", b"gpu_limit", "gpu_type", b"gpu_type", "machine_type", b"machine_type", "num_replicas", b"num_replicas", "reservation_affinity", b"reservation_affinity", "scheduling_strategy", b"scheduling_strategy", "timeout", b"timeout"]) -> None: ...
+    def ClearField(self, field_name: typing_extensions.Literal["boot_disk_size_gb", b"boot_disk_size_gb", "environment_variables", b"environment_variables", "gcp_region_override", b"gcp_region_override", "gpu_limit", b"gpu_limit", "gpu_type", b"gpu_type", "machine_type", b"machine_type", "num_replicas", b"num_replicas", "reservation_affinity", b"reservation_affinity", "scheduling_strategy", b"scheduling_strategy", "timeout", b"timeout"]) -> None: ...
 
 global___VertexAiResourceConfig = VertexAiResourceConfig
 

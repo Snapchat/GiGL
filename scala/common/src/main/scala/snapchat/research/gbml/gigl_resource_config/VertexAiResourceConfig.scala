@@ -36,6 +36,11 @@ package snapchat.research.gbml.gigl_resource_config
   * @param reservationAffinity
   *   Compute Engine reservation affinity for the job.
   *   See https://docs.cloud.google.com/vertex-ai/docs/training/use-reservations
+  * @param environmentVariables
+  *   Extra environment variables to set on every replica of the job.
+  *   Keys must be valid env var names: [A-Za-z_][A-Za-z0-9_]*.
+  *   If a key matches an env var that GiGL sets itself (e.g. TF_CPP_MIN_LOG_LEVEL), the value here overrides it.
+  *   For a graph store config, set this on each of compute_pool and graph_store_pool.
   */
 @SerialVersionUID(0L)
 final case class VertexAiResourceConfig(
@@ -48,6 +53,7 @@ final case class VertexAiResourceConfig(
     schedulingStrategy: _root_.scala.Predef.String = "",
     bootDiskSizeGb: _root_.scala.Int = 0,
     reservationAffinity: _root_.scala.Option[snapchat.research.gbml.gigl_resource_config.VertexAiReservationAffinity] = _root_.scala.None,
+    environmentVariables: _root_.scala.collection.immutable.Map[_root_.scala.Predef.String, _root_.scala.Predef.String] = _root_.scala.collection.immutable.Map.empty,
     unknownFields: _root_.scalapb.UnknownFieldSet = _root_.scalapb.UnknownFieldSet.empty
     ) extends scalapb.GeneratedMessage with scalapb.lenses.Updatable[VertexAiResourceConfig] {
     @transient
@@ -114,6 +120,10 @@ final case class VertexAiResourceConfig(
         val __value = reservationAffinity.get
         __size += 1 + _root_.com.google.protobuf.CodedOutputStream.computeUInt32SizeNoTag(__value.serializedSize) + __value.serializedSize
       };
+      environmentVariables.foreach { __item =>
+        val __value = snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig._typemapper_environmentVariables.toBase(__item)
+        __size += 1 + _root_.com.google.protobuf.CodedOutputStream.computeUInt32SizeNoTag(__value.serializedSize) + __value.serializedSize
+      }
       __size += unknownFields.serializedSize
       __size
     }
@@ -181,6 +191,12 @@ final case class VertexAiResourceConfig(
         _output__.writeUInt32NoTag(__m.serializedSize)
         __m.writeTo(_output__)
       };
+      environmentVariables.foreach { __v =>
+        val __m = snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig._typemapper_environmentVariables.toBase(__v)
+        _output__.writeTag(10, 2)
+        _output__.writeUInt32NoTag(__m.serializedSize)
+        __m.writeTo(_output__)
+      };
       unknownFields.writeTo(_output__)
     }
     def withMachineType(__v: _root_.scala.Predef.String): VertexAiResourceConfig = copy(machineType = __v)
@@ -194,6 +210,10 @@ final case class VertexAiResourceConfig(
     def getReservationAffinity: snapchat.research.gbml.gigl_resource_config.VertexAiReservationAffinity = reservationAffinity.getOrElse(snapchat.research.gbml.gigl_resource_config.VertexAiReservationAffinity.defaultInstance)
     def clearReservationAffinity: VertexAiResourceConfig = copy(reservationAffinity = _root_.scala.None)
     def withReservationAffinity(__v: snapchat.research.gbml.gigl_resource_config.VertexAiReservationAffinity): VertexAiResourceConfig = copy(reservationAffinity = Option(__v))
+    def clearEnvironmentVariables = copy(environmentVariables = _root_.scala.collection.immutable.Map.empty)
+    def addEnvironmentVariables(__vs: (_root_.scala.Predef.String, _root_.scala.Predef.String) *): VertexAiResourceConfig = addAllEnvironmentVariables(__vs)
+    def addAllEnvironmentVariables(__vs: Iterable[(_root_.scala.Predef.String, _root_.scala.Predef.String)]): VertexAiResourceConfig = copy(environmentVariables = environmentVariables ++ __vs)
+    def withEnvironmentVariables(__v: _root_.scala.collection.immutable.Map[_root_.scala.Predef.String, _root_.scala.Predef.String]): VertexAiResourceConfig = copy(environmentVariables = __v)
     def withUnknownFields(__v: _root_.scalapb.UnknownFieldSet) = copy(unknownFields = __v)
     def discardUnknownFields = copy(unknownFields = _root_.scalapb.UnknownFieldSet.empty)
     def getFieldByNumber(__fieldNumber: _root_.scala.Int): _root_.scala.Any = {
@@ -231,6 +251,7 @@ final case class VertexAiResourceConfig(
           if (__t != 0) __t else null
         }
         case 9 => reservationAffinity.orNull
+        case 10 => environmentVariables.iterator.map(snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig._typemapper_environmentVariables.toBase(_)).toSeq
       }
     }
     def getField(__field: _root_.scalapb.descriptors.FieldDescriptor): _root_.scalapb.descriptors.PValue = {
@@ -245,6 +266,7 @@ final case class VertexAiResourceConfig(
         case 7 => _root_.scalapb.descriptors.PString(schedulingStrategy)
         case 8 => _root_.scalapb.descriptors.PInt(bootDiskSizeGb)
         case 9 => reservationAffinity.map(_.toPMessage).getOrElse(_root_.scalapb.descriptors.PEmpty)
+        case 10 => _root_.scalapb.descriptors.PRepeated(environmentVariables.iterator.map(snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig._typemapper_environmentVariables.toBase(_).toPMessage).toVector)
       }
     }
     def toProtoString: _root_.scala.Predef.String = _root_.scalapb.TextFormat.printToUnicodeString(this)
@@ -264,6 +286,7 @@ object VertexAiResourceConfig extends scalapb.GeneratedMessageCompanion[snapchat
     var __schedulingStrategy: _root_.scala.Predef.String = ""
     var __bootDiskSizeGb: _root_.scala.Int = 0
     var __reservationAffinity: _root_.scala.Option[snapchat.research.gbml.gigl_resource_config.VertexAiReservationAffinity] = _root_.scala.None
+    val __environmentVariables: _root_.scala.collection.mutable.Builder[(_root_.scala.Predef.String, _root_.scala.Predef.String), _root_.scala.collection.immutable.Map[_root_.scala.Predef.String, _root_.scala.Predef.String]] = _root_.scala.collection.immutable.Map.newBuilder[_root_.scala.Predef.String, _root_.scala.Predef.String]
     var `_unknownFields__`: _root_.scalapb.UnknownFieldSet.Builder = null
     var _done__ = false
     while (!_done__) {
@@ -288,6 +311,8 @@ object VertexAiResourceConfig extends scalapb.GeneratedMessageCompanion[snapchat
           __bootDiskSizeGb = _input__.readUInt32()
         case 74 =>
           __reservationAffinity = Option(__reservationAffinity.fold(_root_.scalapb.LiteParser.readMessage[snapchat.research.gbml.gigl_resource_config.VertexAiReservationAffinity](_input__))(_root_.scalapb.LiteParser.readMessage(_input__, _)))
+        case 82 =>
+          __environmentVariables += snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig._typemapper_environmentVariables.toCustom(_root_.scalapb.LiteParser.readMessage[snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry](_input__))
         case tag =>
           if (_unknownFields__ == null) {
             _unknownFields__ = new _root_.scalapb.UnknownFieldSet.Builder()
@@ -305,6 +330,7 @@ object VertexAiResourceConfig extends scalapb.GeneratedMessageCompanion[snapchat
         schedulingStrategy = __schedulingStrategy,
         bootDiskSizeGb = __bootDiskSizeGb,
         reservationAffinity = __reservationAffinity,
+        environmentVariables = __environmentVariables.result(),
         unknownFields = if (_unknownFields__ == null) _root_.scalapb.UnknownFieldSet.empty else _unknownFields__.result()
     )
   }
@@ -320,7 +346,8 @@ object VertexAiResourceConfig extends scalapb.GeneratedMessageCompanion[snapchat
         gcpRegionOverride = __fieldsMap.get(scalaDescriptor.findFieldByNumber(6).get).map(_.as[_root_.scala.Predef.String]).getOrElse(""),
         schedulingStrategy = __fieldsMap.get(scalaDescriptor.findFieldByNumber(7).get).map(_.as[_root_.scala.Predef.String]).getOrElse(""),
         bootDiskSizeGb = __fieldsMap.get(scalaDescriptor.findFieldByNumber(8).get).map(_.as[_root_.scala.Int]).getOrElse(0),
-        reservationAffinity = __fieldsMap.get(scalaDescriptor.findFieldByNumber(9).get).flatMap(_.as[_root_.scala.Option[snapchat.research.gbml.gigl_resource_config.VertexAiReservationAffinity]])
+        reservationAffinity = __fieldsMap.get(scalaDescriptor.findFieldByNumber(9).get).flatMap(_.as[_root_.scala.Option[snapchat.research.gbml.gigl_resource_config.VertexAiReservationAffinity]]),
+        environmentVariables = __fieldsMap.get(scalaDescriptor.findFieldByNumber(10).get).map(_.as[_root_.scala.Seq[snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry]]).getOrElse(_root_.scala.Seq.empty).iterator.map(snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig._typemapper_environmentVariables.toCustom(_)).toMap
       )
     case _ => throw new RuntimeException("Expected PMessage")
   }
@@ -330,10 +357,14 @@ object VertexAiResourceConfig extends scalapb.GeneratedMessageCompanion[snapchat
     var __out: _root_.scalapb.GeneratedMessageCompanion[_] = null
     (__number: @_root_.scala.unchecked) match {
       case 9 => __out = snapchat.research.gbml.gigl_resource_config.VertexAiReservationAffinity
+      case 10 => __out = snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry
     }
     __out
   }
-  lazy val nestedMessagesCompanions: Seq[_root_.scalapb.GeneratedMessageCompanion[_ <: _root_.scalapb.GeneratedMessage]] = Seq.empty
+  lazy val nestedMessagesCompanions: Seq[_root_.scalapb.GeneratedMessageCompanion[_ <: _root_.scalapb.GeneratedMessage]] =
+    Seq[_root_.scalapb.GeneratedMessageCompanion[_ <: _root_.scalapb.GeneratedMessage]](
+      _root_.snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry
+    )
   def enumCompanionForFieldNumber(__fieldNumber: _root_.scala.Int): _root_.scalapb.GeneratedEnumCompanion[_] = throw new MatchError(__fieldNumber)
   lazy val defaultInstance = snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig(
     machineType = "",
@@ -344,8 +375,153 @@ object VertexAiResourceConfig extends scalapb.GeneratedMessageCompanion[snapchat
     gcpRegionOverride = "",
     schedulingStrategy = "",
     bootDiskSizeGb = 0,
-    reservationAffinity = _root_.scala.None
+    reservationAffinity = _root_.scala.None,
+    environmentVariables = _root_.scala.collection.immutable.Map.empty
   )
+  @SerialVersionUID(0L)
+  final case class EnvironmentVariablesEntry(
+      key: _root_.scala.Predef.String = "",
+      value: _root_.scala.Predef.String = "",
+      unknownFields: _root_.scalapb.UnknownFieldSet = _root_.scalapb.UnknownFieldSet.empty
+      ) extends scalapb.GeneratedMessage with scalapb.lenses.Updatable[EnvironmentVariablesEntry] {
+      @transient
+      private[this] var __serializedSizeMemoized: _root_.scala.Int = 0
+      private[this] def __computeSerializedSize(): _root_.scala.Int = {
+        var __size = 0
+
+        {
+          val __value = key
+          if (!__value.isEmpty) {
+            __size += _root_.com.google.protobuf.CodedOutputStream.computeStringSize(1, __value)
+          }
+        };
+
+        {
+          val __value = value
+          if (!__value.isEmpty) {
+            __size += _root_.com.google.protobuf.CodedOutputStream.computeStringSize(2, __value)
+          }
+        };
+        __size += unknownFields.serializedSize
+        __size
+      }
+      override def serializedSize: _root_.scala.Int = {
+        var __size = __serializedSizeMemoized
+        if (__size == 0) {
+          __size = __computeSerializedSize() + 1
+          __serializedSizeMemoized = __size
+        }
+        __size - 1
+
+      }
+      def writeTo(`_output__`: _root_.com.google.protobuf.CodedOutputStream): _root_.scala.Unit = {
+        {
+          val __v = key
+          if (!__v.isEmpty) {
+            _output__.writeString(1, __v)
+          }
+        };
+        {
+          val __v = value
+          if (!__v.isEmpty) {
+            _output__.writeString(2, __v)
+          }
+        };
+        unknownFields.writeTo(_output__)
+      }
+      def withKey(__v: _root_.scala.Predef.String): EnvironmentVariablesEntry = copy(key = __v)
+      def withValue(__v: _root_.scala.Predef.String): EnvironmentVariablesEntry = copy(value = __v)
+      def withUnknownFields(__v: _root_.scalapb.UnknownFieldSet) = copy(unknownFields = __v)
+      def discardUnknownFields = copy(unknownFields = _root_.scalapb.UnknownFieldSet.empty)
+      def getFieldByNumber(__fieldNumber: _root_.scala.Int): _root_.scala.Any = {
+        (__fieldNumber: @_root_.scala.unchecked) match {
+          case 1 => {
+            val __t = key
+            if (__t != "") __t else null
+          }
+          case 2 => {
+            val __t = value
+            if (__t != "") __t else null
+          }
+        }
+      }
+      def getField(__field: _root_.scalapb.descriptors.FieldDescriptor): _root_.scalapb.descriptors.PValue = {
+        _root_.scala.Predef.require(__field.containingMessage eq companion.scalaDescriptor)
+        (__field.number: @_root_.scala.unchecked) match {
+          case 1 => _root_.scalapb.descriptors.PString(key)
+          case 2 => _root_.scalapb.descriptors.PString(value)
+        }
+      }
+      def toProtoString: _root_.scala.Predef.String = _root_.scalapb.TextFormat.printToUnicodeString(this)
+      def companion: snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry.type = snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry
+      // @@protoc_insertion_point(GeneratedMessage[snapchat.research.gbml.VertexAiResourceConfig.EnvironmentVariablesEntry])
+  }
+
+  object EnvironmentVariablesEntry extends scalapb.GeneratedMessageCompanion[snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry] {
+    implicit def messageCompanion: scalapb.GeneratedMessageCompanion[snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry] = this
+    def parseFrom(`_input__`: _root_.com.google.protobuf.CodedInputStream): snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry = {
+      var __key: _root_.scala.Predef.String = ""
+      var __value: _root_.scala.Predef.String = ""
+      var `_unknownFields__`: _root_.scalapb.UnknownFieldSet.Builder = null
+      var _done__ = false
+      while (!_done__) {
+        val _tag__ = _input__.readTag()
+        _tag__ match {
+          case 0 => _done__ = true
+          case 10 =>
+            __key = _input__.readStringRequireUtf8()
+          case 18 =>
+            __value = _input__.readStringRequireUtf8()
+          case tag =>
+            if (_unknownFields__ == null) {
+              _unknownFields__ = new _root_.scalapb.UnknownFieldSet.Builder()
+            }
+            _unknownFields__.parseField(tag, _input__)
+        }
+      }
+      snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry(
+          key = __key,
+          value = __value,
+          unknownFields = if (_unknownFields__ == null) _root_.scalapb.UnknownFieldSet.empty else _unknownFields__.result()
+      )
+    }
+    implicit def messageReads: _root_.scalapb.descriptors.Reads[snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry] = _root_.scalapb.descriptors.Reads{
+      case _root_.scalapb.descriptors.PMessage(__fieldsMap) =>
+        _root_.scala.Predef.require(__fieldsMap.keys.forall(_.containingMessage eq scalaDescriptor), "FieldDescriptor does not match message type.")
+        snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry(
+          key = __fieldsMap.get(scalaDescriptor.findFieldByNumber(1).get).map(_.as[_root_.scala.Predef.String]).getOrElse(""),
+          value = __fieldsMap.get(scalaDescriptor.findFieldByNumber(2).get).map(_.as[_root_.scala.Predef.String]).getOrElse("")
+        )
+      case _ => throw new RuntimeException("Expected PMessage")
+    }
+    def javaDescriptor: _root_.com.google.protobuf.Descriptors.Descriptor = snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.javaDescriptor.getNestedTypes().get(0)
+    def scalaDescriptor: _root_.scalapb.descriptors.Descriptor = snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.scalaDescriptor.nestedMessages(0)
+    def messageCompanionForFieldNumber(__number: _root_.scala.Int): _root_.scalapb.GeneratedMessageCompanion[_] = throw new MatchError(__number)
+    lazy val nestedMessagesCompanions: Seq[_root_.scalapb.GeneratedMessageCompanion[_ <: _root_.scalapb.GeneratedMessage]] = Seq.empty
+    def enumCompanionForFieldNumber(__fieldNumber: _root_.scala.Int): _root_.scalapb.GeneratedEnumCompanion[_] = throw new MatchError(__fieldNumber)
+    lazy val defaultInstance = snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry(
+      key = "",
+      value = ""
+    )
+    implicit class EnvironmentVariablesEntryLens[UpperPB](_l: _root_.scalapb.lenses.Lens[UpperPB, snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry]) extends _root_.scalapb.lenses.ObjectLens[UpperPB, snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry](_l) {
+      def key: _root_.scalapb.lenses.Lens[UpperPB, _root_.scala.Predef.String] = field(_.key)((c_, f_) => c_.copy(key = f_))
+      def value: _root_.scalapb.lenses.Lens[UpperPB, _root_.scala.Predef.String] = field(_.value)((c_, f_) => c_.copy(value = f_))
+    }
+    final val KEY_FIELD_NUMBER = 1
+    final val VALUE_FIELD_NUMBER = 2
+    @transient
+    implicit val keyValueMapper: _root_.scalapb.TypeMapper[snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry, (_root_.scala.Predef.String, _root_.scala.Predef.String)] =
+      _root_.scalapb.TypeMapper[snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry, (_root_.scala.Predef.String, _root_.scala.Predef.String)](__m => (__m.key, __m.value))(__p => snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry(__p._1, __p._2))
+    def of(
+      key: _root_.scala.Predef.String,
+      value: _root_.scala.Predef.String
+    ): _root_.snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry = _root_.snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry(
+      key,
+      value
+    )
+    // @@protoc_insertion_point(GeneratedMessageCompanion[snapchat.research.gbml.VertexAiResourceConfig.EnvironmentVariablesEntry])
+  }
+
   implicit class VertexAiResourceConfigLens[UpperPB](_l: _root_.scalapb.lenses.Lens[UpperPB, snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig]) extends _root_.scalapb.lenses.ObjectLens[UpperPB, snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig](_l) {
     def machineType: _root_.scalapb.lenses.Lens[UpperPB, _root_.scala.Predef.String] = field(_.machineType)((c_, f_) => c_.copy(machineType = f_))
     def gpuType: _root_.scalapb.lenses.Lens[UpperPB, _root_.scala.Predef.String] = field(_.gpuType)((c_, f_) => c_.copy(gpuType = f_))
@@ -357,6 +533,7 @@ object VertexAiResourceConfig extends scalapb.GeneratedMessageCompanion[snapchat
     def bootDiskSizeGb: _root_.scalapb.lenses.Lens[UpperPB, _root_.scala.Int] = field(_.bootDiskSizeGb)((c_, f_) => c_.copy(bootDiskSizeGb = f_))
     def reservationAffinity: _root_.scalapb.lenses.Lens[UpperPB, snapchat.research.gbml.gigl_resource_config.VertexAiReservationAffinity] = field(_.getReservationAffinity)((c_, f_) => c_.copy(reservationAffinity = Option(f_)))
     def optionalReservationAffinity: _root_.scalapb.lenses.Lens[UpperPB, _root_.scala.Option[snapchat.research.gbml.gigl_resource_config.VertexAiReservationAffinity]] = field(_.reservationAffinity)((c_, f_) => c_.copy(reservationAffinity = f_))
+    def environmentVariables: _root_.scalapb.lenses.Lens[UpperPB, _root_.scala.collection.immutable.Map[_root_.scala.Predef.String, _root_.scala.Predef.String]] = field(_.environmentVariables)((c_, f_) => c_.copy(environmentVariables = f_))
   }
   final val MACHINE_TYPE_FIELD_NUMBER = 1
   final val GPU_TYPE_FIELD_NUMBER = 2
@@ -367,6 +544,9 @@ object VertexAiResourceConfig extends scalapb.GeneratedMessageCompanion[snapchat
   final val SCHEDULING_STRATEGY_FIELD_NUMBER = 7
   final val BOOT_DISK_SIZE_GB_FIELD_NUMBER = 8
   final val RESERVATION_AFFINITY_FIELD_NUMBER = 9
+  final val ENVIRONMENT_VARIABLES_FIELD_NUMBER = 10
+  @transient
+  private[gigl_resource_config] val _typemapper_environmentVariables: _root_.scalapb.TypeMapper[snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry, (_root_.scala.Predef.String, _root_.scala.Predef.String)] = implicitly[_root_.scalapb.TypeMapper[snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig.EnvironmentVariablesEntry, (_root_.scala.Predef.String, _root_.scala.Predef.String)]]
   def of(
     machineType: _root_.scala.Predef.String,
     gpuType: _root_.scala.Predef.String,
@@ -376,7 +556,8 @@ object VertexAiResourceConfig extends scalapb.GeneratedMessageCompanion[snapchat
     gcpRegionOverride: _root_.scala.Predef.String,
     schedulingStrategy: _root_.scala.Predef.String,
     bootDiskSizeGb: _root_.scala.Int,
-    reservationAffinity: _root_.scala.Option[snapchat.research.gbml.gigl_resource_config.VertexAiReservationAffinity]
+    reservationAffinity: _root_.scala.Option[snapchat.research.gbml.gigl_resource_config.VertexAiReservationAffinity],
+    environmentVariables: _root_.scala.collection.immutable.Map[_root_.scala.Predef.String, _root_.scala.Predef.String]
   ): _root_.snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig = _root_.snapchat.research.gbml.gigl_resource_config.VertexAiResourceConfig(
     machineType,
     gpuType,
@@ -386,7 +567,8 @@ object VertexAiResourceConfig extends scalapb.GeneratedMessageCompanion[snapchat
     gcpRegionOverride,
     schedulingStrategy,
     bootDiskSizeGb,
-    reservationAffinity
+    reservationAffinity,
+    environmentVariables
   )
   // @@protoc_insertion_point(GeneratedMessageCompanion[snapchat.research.gbml.VertexAiResourceConfig])
 }

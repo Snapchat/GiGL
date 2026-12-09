@@ -130,6 +130,12 @@ message VertexAiResourceConfig {
   // Compute Engine reservation affinity for the job.
   // See https://docs.cloud.google.com/vertex-ai/docs/training/use-reservations
   VertexAiReservationAffinity reservation_affinity = 9;
+
+  // Extra environment variables to set on every replica of the job.
+  // Keys must be valid env var names: [A-Za-z_][A-Za-z0-9_]*.
+  // If a key matches an env var that GiGL sets itself (e.g. TF_CPP_MIN_LOG_LEVEL), the value here overrides it.
+  // For a graph store config, set this on each of compute_pool and graph_store_pool.
+  map<string, string> environment_variables = 10;
  }
 
  // Configuration for KFP job resources
