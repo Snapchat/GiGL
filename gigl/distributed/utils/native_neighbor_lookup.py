@@ -50,7 +50,8 @@ Registration keeps references to the dataset's tensors; nothing is copied. Entri
 fails, so they live as long as the process.
 
 Sampled neighbors are identical to GLT's whenever a neighbor list is no longer than the requested fan-out. A longer
-list is sampled uniformly with replacement on both paths, but from different random generators.
+list is sampled with replacement on both paths, by edge weight when the sampler samples by weight and uniformly
+otherwise, but from different random generators.
 """
 
 from typing import Callable, Final, Optional, Union, cast
@@ -148,7 +149,7 @@ def _load_lookup_function() -> torch.jit.ScriptFunction:
     return _compiled_lookup_function
 
 
-def _unsupported_reason(graph: Graph) -> Optional[str]:
+def _unsupported_reason(graph: Graph, with_weight: bool) -> Optional[str]:
     if graph.mode != "CPU":
         return f"graph mode is {graph.mode}, not CPU"
     topo = graph.topo
@@ -158,6 +159,13 @@ def _unsupported_reason(graph: Graph) -> Optional[str]:
         return f"indices are {topo.indices.dtype}, not int32 or int64"
     if not (topo.indptr.is_contiguous() and topo.indices.is_contiguous()):
         return "the CSR is not contiguous"
+    if with_weight:
+        if topo.edge_weights is None:
+            return "weighted sampling is on but the graph has no edge weights"
+        if topo.edge_weights.dtype != torch.float32:
+            return f"edge weights are {topo.edge_weights.dtype}, not float32"
+        if not topo.edge_weights.is_contiguous():
+            return "the edge weights are not contiguous"
     return None
 
 
@@ -178,7 +186,8 @@ def register_partition_csr(
         sampler_id (int): The sampler's RPC sampling callee id, identical on every rank.
         local_graph (Union[Graph, dict[EdgeType, Graph]]): The partition's graph, or one graph per edge type.
         with_edge (bool): Whether replies carry edge ids; if not, they carry ``None``.
-        with_weight (bool): Whether the sampler samples by edge weight, which the C++ lookup does not do.
+        with_weight (bool): Whether the sampler samples by edge weight. If so, rows longer than the fan-out are drawn by
+            the graph's edge weights; if not, uniformly, even when the graph has edge weights.
         device (torch.device): The sampler's device; the lookup runs on the CPU only.
         seed (Optional[int]): The sampler's random seed, or ``None``. Seeds the lookup's sub-sampling as GLT's sampler seeds its own.
 
@@ -195,12 +204,9 @@ def register_partition_csr(
     reason: Optional[str] = None
     if device.type != "cpu":
         reason = f"the sampler device is {device}, not CPU"
-    # TODO: support weighted sampling in the native lookup.
-    elif with_weight:
-        reason = "weighted sampling is on"
     else:
         for key, graph in graphs.items():
-            graph_reason = _unsupported_reason(graph)
+            graph_reason = _unsupported_reason(graph, with_weight)
             if graph_reason is not None:
                 reason = f"edge type '{key}': {graph_reason}"
                 break
@@ -218,6 +224,7 @@ def register_partition_csr(
                 indptr=topo.indptr,
                 indices=topo.indices,
                 edge_ids=topo.edge_ids,
+                edge_weights=topo.edge_weights if with_weight else None,
                 compressed_id_offset=get_compressed_id_offset(topo),
                 with_edge=with_edge,
             )
