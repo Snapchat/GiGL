@@ -192,3 +192,26 @@ def resolve_native_neighbor_lookup() -> bool:
         ValueError: If the value is not ``on`` or ``off``.
     """
     return _on_off_from_env(NATIVE_NEIGHBOR_LOOKUP_ENV)
+
+
+# Whether each PPR fetch round sends one neighbor RPC per remote partition, carrying the frontier of every edge type,
+# instead of one RPC per edge type and remote partition. Fewer, larger RPCs are faster on graphs with many edge types.
+# Allowed values (case-insensitive): "on" or "off". Unset or empty means "on".
+#   on:  one RPC per remote partition per fetch round.
+#   off: one RPC per edge type and remote partition.
+# The sampling distribution is the same either way. Neighbors, counts and edge ids are identical when
+# ``num_neighbors_per_hop`` is at least every frontier node's degree; below that, both paths draw a random subset,
+# and the draws differ because the server answers a merged request's edge types one after another.
+# Read when each PPR sampler is constructed. May differ between processes: every process serves merged requests.
+PPR_MERGE_EDGE_TYPE_RPCS_ENV: Final[str] = "GIGL_PPR_MERGE_EDGE_TYPE_RPCS"
+
+
+def resolve_ppr_merge_edge_type_rpcs() -> bool:
+    """Whether PPR fetch rounds send one RPC per remote partition, from ``GIGL_PPR_MERGE_EDGE_TYPE_RPCS``.
+
+    See the comment above ``PPR_MERGE_EDGE_TYPE_RPCS_ENV`` for what each value does.
+
+    Raises:
+        ValueError: If the value is not ``on`` or ``off``.
+    """
+    return _on_off_from_env(PPR_MERGE_EDGE_TYPE_RPCS_ENV)
