@@ -14,7 +14,7 @@ ids) is stored as the narrowest integer encoding that holds its values (``Featur
 data when the dataset is built instead of declared in the preprocessor, so existing preprocessed data needs no rerun.
 Columns that preprocessing already quantized are not in the raw matrix and are left alone.
 
-``compress_lossless_columns`` is the pure tensor operation; ``compress_loaded_features`` applies it to the tensors of
+``_compress_lossless_columns`` is the pure tensor operation; ``compress_loaded_features`` applies it to the tensors of
 all node or edge types and makes the codec identical on every rank by merging per-rank column statistics over RPC.
 
 Compression is lossless and bit-exact: a column holding a non-integral value, a value no integer encoding holds, or a
@@ -26,7 +26,7 @@ import time
 from collections import Counter
 from dataclasses import replace
 from enum import Enum
-from typing import Final, Hashable, Mapping, Optional, TypeVar, Union, cast
+from typing import Any, Final, Hashable, Mapping, Optional, TypeVar, Union, cast
 
 import torch
 from graphlearn_torch.distributed.rpc import all_gather
@@ -49,12 +49,18 @@ _UNCOMPRESSED_ENCODING = "float32"
 
 FEATURE_COMPRESSION_ENV: Final[str] = "GIGL_FEATURE_COMPRESSION"
 
+# Under ``AUTO``, a node or edge type is compressed only if its bytes per row shrink by more than this fraction.
+# 0.0 means every type that gets smaller is compressed, the same as ``ON``.
+AUTO_MIN_ROW_SAVING_FRACTION: Final[float] = 0.0
+
 
 class FeatureCompression(str, Enum):
     """How node and edge features are compressed when a dataset is built."""
 
     OFF = "off"
-    # Infer the encoding of every column from the data and compress the ones that shrink.
+    # Infer the encoding of every column from the data and compress every type whose rows get smaller.
+    ON = "on"
+    # Like ON, but compress a type only if its row-byte saving is above AUTO_MIN_ROW_SAVING_FRACTION.
     AUTO = "auto"
 
 
@@ -78,12 +84,13 @@ def resolve_feature_compression() -> FeatureCompression:
         ) from None
 
 
-def compress_lossless_columns(
+def _compress_lossless_columns(
     features: Optional[Float[torch.Tensor, "rows raw_dim"]],
     quantized_features: Optional[UInt8[torch.Tensor, "rows packed_dim"]],
     metadata: Optional[FeatureQuantizationMetadata],
     stats: Optional[ColumnStats],
     name: str,
+    min_row_saving_fraction: float = 0.0,
 ) -> tuple[
     Optional[Float[torch.Tensor, "rows _remaining_dim"]],
     Optional[UInt8[torch.Tensor, "rows _new_packed_dim"]],
@@ -92,7 +99,8 @@ def compress_lossless_columns(
     """Moves the integral columns of one node or edge type from the raw float matrix into the packed sidecar.
 
     The encoding of each raw column comes from ``stats`` (``FeatureCodec.from_stats``), the statistics of the data
-    merged over all partitions. Nothing is changed if no column is moved or moving them would not make rows smaller.
+    merged over all partitions. Nothing is changed if no column is moved, moving them would not make rows smaller, or
+    the fraction of bytes per row saved is not above ``min_row_saving_fraction``.
 
     Peak host memory is the input raw matrix, plus the remaining raw columns, plus the packed sidecar; the encode works in
     row chunks, so it needs no other full-size temporary. The input matrix can be released once the caller drops it.
@@ -104,6 +112,8 @@ def compress_lossless_columns(
         metadata: Quantization metadata describing ``quantized_features``, if any.
         stats: ``ColumnStats`` of the raw matrix, merged over partitions; ``None`` if no partition has a raw matrix.
         name: Name of the node or edge type, for log messages.
+        min_row_saving_fraction: A type is compressed only if ``(bytes_before - bytes_after) / bytes_before`` per row is
+            greater than this. ``0.0`` compresses every type that gets smaller.
 
     Returns:
         The remaining raw matrix (``None`` if empty), the new sidecar and the metadata describing it.
@@ -156,6 +166,22 @@ def compress_lossless_columns(
             lossless_column_encodings=region.column_encodings,
         )
 
+    remaining_positions: list[int] = []
+    for position in range(num_raw_columns):
+        if position not in moved_positions:
+            remaining_positions.append(position)
+    bytes_before = 4 * num_raw_columns
+    if metadata is not None:
+        bytes_before += metadata.packed_feature_dim
+    bytes_after = 4 * len(remaining_positions) + new_metadata.packed_feature_dim
+    saving_fraction = (bytes_before - bytes_after) / bytes_before
+    if saving_fraction <= min_row_saving_fraction:
+        logger.info(
+            f"{name}: bytes per row {bytes_before} -> {bytes_after} saves {saving_fraction:.1%}, not above "
+            f"{min_row_saving_fraction:.1%}; leaving them as float32"
+        )
+        return features, quantized_features, metadata
+
     num_rows = 0 if features is None else features.shape[0]
     packed = torch.zeros(num_rows, new_metadata.packed_feature_dim, dtype=torch.uint8)
     if quantized_features is not None:
@@ -169,17 +195,9 @@ def compress_lossless_columns(
             packed[start : start + chunk.shape[0], offset:] = region.encode(
                 chunk, validate=False
             )
-    remaining_positions: list[int] = []
-    for position in range(num_raw_columns):
-        if position not in moved_positions:
-            remaining_positions.append(position)
     remaining: Optional[torch.Tensor] = None
     if features is not None and remaining_positions:
         remaining = features[:, remaining_positions]
-    bytes_before = 4 * num_raw_columns
-    if metadata is not None:
-        bytes_before += metadata.packed_feature_dim
-    bytes_after = 4 * len(remaining_positions) + new_metadata.packed_feature_dim
     logger.info(
         f"{name}: bytes per row {bytes_before} -> {bytes_after} "
         f"({len(moved_positions)} of {num_raw_columns} raw columns compressed)"
@@ -235,10 +253,15 @@ def compress_loaded_features(
         Union[FeatureQuantizationMetadata, dict[_Key, FeatureQuantizationMetadata]]
     ],
 ]:
-    """Applies ``compress_lossless_columns`` to every node or edge type of the loaded tensors of this rank.
+    """Applies ``_compress_lossless_columns`` to every node or edge type of the loaded tensors of this rank.
 
-    Every rank must call this (it joins one RPC ``all_gather`` of the column statistics), so that all ranks end up with
-    identical metadata even if a column only fails to fit on one rank's partition or a rank has no rows.
+    Returns the inputs unchanged, before any validation or RPC, if ``GIGL_FEATURE_COMPRESSION`` is ``off``. The variable
+    must be identical on every node of a job, so all ranks skip the ``all_gather`` together.
+
+    Otherwise every rank must call this (it joins one RPC ``all_gather`` of the column statistics), so that all ranks end
+    up with identical metadata even if a column only fails to fit on one rank's partition or a rank has no rows. Under
+    ``ON`` every type that gets smaller is compressed; under ``AUTO`` only a type whose bytes per row shrink by more than
+    ``AUTO_MIN_ROW_SAVING_FRACTION``. The merged statistics decide, so every rank makes the same choice.
 
     Every type with a raw feature matrix on any rank is a candidate. Columns that preprocessing already quantized are
     not in the raw matrix and stay as they are.
@@ -262,8 +285,16 @@ def compress_loaded_features(
         (single values for homogeneous graphs, dicts for heterogeneous graphs, None if empty).
 
     Raises:
-        ValueError: If a homogeneous input is a mapping, or a heterogeneous input is a single value.
+        ValueError: If ``GIGL_FEATURE_COMPRESSION`` holds an unknown value, a homogeneous input is a mapping, or a
+            heterogeneous input is a single value.
     """
+    feature_compression = resolve_feature_compression()
+    if feature_compression == FeatureCompression.OFF:
+        # Unchanged inputs: a Mapping the caller passed in is returned as is.
+        return cast(Any, (features, quantized_features, metadata))
+    min_row_saving_fraction = 0.0
+    if feature_compression == FeatureCompression.AUTO:
+        min_row_saving_fraction = AUTO_MIN_ROW_SAVING_FRACTION
     start_time = time.time()
     for name, value in (
         ("features", features),
@@ -307,12 +338,13 @@ def compress_loaded_features(
     new_quantized = dict(quantized_by_type)
     new_metadata = dict(metadata_by_type)
     for key in types_to_compress:
-        remaining, packed, updated = compress_lossless_columns(
+        remaining, packed, updated = _compress_lossless_columns(
             features_by_type.get(key),
             quantized_by_type.get(key),
             metadata_by_type.get(key),
             merged_by_type[key],
             str(key),
+            min_row_saving_fraction,
         )
         _set_or_drop(new_features, key, remaining)
         _set_or_drop(new_quantized, key, packed)

@@ -22,9 +22,7 @@ from gigl.common.data.parquet_loader import ParquetDataLoader
 from gigl.common.data.tf_record_loader import TFRecordDataLoader
 from gigl.common.logger import Logger
 from gigl.common.utils.feature_quantization.lossless_compression import (
-    FeatureCompression,
     compress_loaded_features,
-    resolve_feature_compression,
 )
 from gigl.src.common.types.graph_data import EdgeType, NodeType
 from gigl.types.graph import (
@@ -655,10 +653,7 @@ def load_torch_tensors(
         weight_edge_feat_name=weight_edge_feat_name,
     )
 
-    should_compress = (
-        rpc_is_initialized()
-        and resolve_feature_compression() == FeatureCompression.AUTO
-    )
+    should_compress = rpc_is_initialized()
     node_is_homogeneous = isinstance(
         serialized_graph_metadata.node_entity_info, SerializedTFRecordInfo
     )

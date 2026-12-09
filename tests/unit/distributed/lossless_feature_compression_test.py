@@ -23,7 +23,7 @@ from gigl.common.utils.feature_quantization.lossless import ColumnStats
 from gigl.common.utils.feature_quantization.lossless_compression import (
     FEATURE_COMPRESSION_ENV,
     FeatureCompression,
-    compress_lossless_columns,
+    _compress_lossless_columns,
 )
 from gigl.common.utils.feature_quantization.numpy_ops import quantize_ndarray
 from gigl.common.utils.feature_quantization.torch_ops import dequantize_torch_tensor
@@ -91,7 +91,7 @@ def _compress(
     metadata: Optional[FeatureQuantizationMetadata] = None,
 ):
     stats = ColumnStats.from_features(features)
-    return compress_lossless_columns(features, quantized, metadata, stats, "test")
+    return _compress_lossless_columns(features, quantized, metadata, stats, "test")
 
 
 def _write_tfrecord(
@@ -747,12 +747,33 @@ class BuildDatasetLosslessCompressionTest(TestCase):
 
     @parameterized.expand(
         [
-            param("parallel_load", should_load_tensors_in_parallel=True),
-            param("sequential_load", should_load_tensors_in_parallel=False),
+            param(
+                "parallel_load_auto",
+                should_load_tensors_in_parallel=True,
+                feature_compression=FeatureCompression.AUTO,
+            ),
+            param(
+                "sequential_load_auto",
+                should_load_tensors_in_parallel=False,
+                feature_compression=FeatureCompression.AUTO,
+            ),
+            param(
+                "parallel_load_on",
+                should_load_tensors_in_parallel=True,
+                feature_compression=FeatureCompression.ON,
+            ),
+            param(
+                "sequential_load_on",
+                should_load_tensors_in_parallel=False,
+                feature_compression=FeatureCompression.ON,
+            ),
         ]
     )
     def test_homogeneous_binary_node_features_are_stored_as_bits_and_decode_exactly(
-        self, _, should_load_tensors_in_parallel: bool
+        self,
+        _,
+        should_load_tensors_in_parallel: bool,
+        feature_compression: FeatureCompression,
     ) -> None:
         info = CORA_NODE_CLASSIFICATION_MOCKED_DATASET_INFO
         reference = self._build(
@@ -768,7 +789,7 @@ class BuildDatasetLosslessCompressionTest(TestCase):
 
         dataset = self._build(
             info,
-            feature_compression=FeatureCompression.AUTO,
+            feature_compression=feature_compression,
             should_load_tensors_in_parallel=should_load_tensors_in_parallel,
         )
 
