@@ -40,7 +40,7 @@ from gigl.distributed.sampler import (
     EDGE_PACKED_FEATURES_METADATA_KEY,
     NODE_PACKED_FEATURES_METADATA_KEY,
 )
-from gigl.distributed.utils import get_free_port
+from gigl.distributed.utils import get_free_ports
 from gigl.distributed.utils import native_feature_lookup as native_feature_lookup_module
 from gigl.distributed.utils.degree import compute_and_broadcast_degree_tensor
 from gigl.distributed.utils.fused_feature import FusedDistFeature, FusedFeatureStore
@@ -48,7 +48,6 @@ from gigl.distributed.utils.native_feature_lookup import (
     _type_key,
     register_type_rows,
     unregister_lookup,
-    unsupported_store_reason,
 )
 from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
 from gigl.types.graph import (
@@ -527,7 +526,7 @@ def _run(config: _Config) -> dict[int, Any]:
     output = mp.Manager().dict()
     mp.spawn(
         _sample_on_partition,
-        args=(get_free_port(), get_free_port(), config, output),
+        args=(*get_free_ports(num_ports=2), config, output),
         nprocs=_NUM_PARTITIONS,
     )
     return dict(output)
@@ -765,12 +764,12 @@ class NativeFeatureLookupParityTest(TestCase):
             param(
                 "noncontiguous_edge_store",
                 rank_one_fault="noncontiguous_edge_store",
-                expected_reason="edge features: .*the feature tensor is not contiguous",
+                expected_reason="edge features: .*registration raised RuntimeError: .*must be contiguous",
             ),
             param(
                 "raising_node_registration",
                 rank_one_fault="raising_node_registration",
-                expected_reason="node features: registration raised ValueError",
+                expected_reason="node features: .*registration raised ValueError",
             ),
         ]
     )
@@ -871,12 +870,7 @@ def _register_store(
     store: FusedFeatureStore,
 ) -> None:
     columns, row_bytes = store.served_columns()
-    register_type_rows(
-        lookup_id,
-        input_type,
-        [(column_store, offset) for column_store, offset, _ in columns],
-        row_bytes,
-    )
+    register_type_rows(lookup_id, input_type, columns, row_bytes)
 
 
 def _native_rows(
@@ -940,9 +934,6 @@ class NativeLookupKernelTest(TestCase):
         store, store_ids = _build_store(
             raw_dtype, raw_columns, packed, label_columns, mapping_kind
         )
-        columns, _ = store.served_columns()
-        for column_store, _, layout_dtype in columns:
-            self.assertIsNone(unsupported_store_reason(column_store, layout_dtype))
         lookup_id = self._new_lookup_id()
         _register_store(lookup_id, None, store)
         generator = torch.Generator().manual_seed(9)
@@ -992,71 +983,18 @@ class TypeKeyTest(TestCase):
         self.assertNotEqual(_type_key(None), _type_key("homogeneous"))
 
 
-class UnsupportedStoreReasonTest(TestCase):
-    def _store(
-        self,
-        tensor: torch.Tensor,
-        id2index: Any = None,
-        dtype: torch.dtype = torch.float32,
-    ) -> Feature:
-        return Feature(tensor, id2index=id2index, with_gpu=False, dtype=dtype)
-
-    def test_supported_stores_have_no_reason(self) -> None:
-        raw = torch.randn(10, 3)
-        self.assertIsNone(
-            unsupported_store_reason(self._store(raw, OffsetId2Index(5)), torch.float32)
+class RegisterTypeRowsTest(TestCase):
+    def test_a_store_whose_dtype_differs_from_the_layout_raises(self) -> None:
+        # int32 labels are half the width the int64 layout expects, so the C++ checks alone would serve half rows.
+        node_labels = Feature(
+            torch.arange(20, dtype=torch.int32).reshape(10, 2),
+            id2index=torch.arange(10),
+            with_gpu=False,
+            dtype=torch.int32,
         )
-        self.assertIsNone(
-            unsupported_store_reason(
-                self._store(raw, id2idx(torch.randperm(10))), torch.float32
-            )
-        )
-        # A 0-D integer tensor offset is as good as an int.
-        self.assertIsNone(
-            unsupported_store_reason(
-                self._store(raw, OffsetId2Index(torch.tensor(5))), torch.float32
-            )
-        )
-
-    def test_a_store_without_an_id_to_index_mapping_is_unsupported(self) -> None:
-        reason = unsupported_store_reason(
-            self._store(torch.randn(10, 3)), torch.float32
-        )
-        self.assertIn("no id-to-index mapping", reason or "")
-
-    def test_a_non_contiguous_tensor_is_unsupported(self) -> None:
-        raw = torch.randn(10, 3).t().contiguous().t()
-        self.assertFalse(raw.is_contiguous())
-        store = self._store(raw)
-        # Feature copies into shared memory, which may make it contiguous; keep the tensor under test.
-        store.feature_tensor = raw
-        self.assertIn(
-            "contiguous", unsupported_store_reason(store, torch.float32) or ""
-        )
-
-    def test_a_layout_dtype_that_differs_from_the_tensor_is_unsupported(self) -> None:
-        node_labels = self._store(
-            torch.arange(20, dtype=torch.int32).reshape(10, 2), dtype=torch.int32
-        )
-        reason = unsupported_store_reason(node_labels, torch.int64)
-        self.assertIsNotNone(reason)
-        self.assertIn("int32", reason or "")
-
-    def test_a_non_integer_range_offset_is_unsupported(self) -> None:
-        raw = torch.randn(10, 3)
-        for offset in (5.5, torch.tensor(5.5), torch.tensor([5, 6]), True):
-            with self.subTest(offset=offset):
-                self.assertIsNotNone(
-                    unsupported_store_reason(
-                        self._store(raw, OffsetId2Index(offset)), torch.float32
-                    )
-                )
-
-    def test_an_id_to_index_tensor_that_is_not_int64_is_unsupported(self) -> None:
-        raw = torch.randn(10, 3)
-        store = self._store(raw, torch.arange(10))
-        store.id2index = torch.arange(10, dtype=torch.int32)
-        self.assertIsNotNone(unsupported_store_reason(store, torch.float32))
+        with self.assertRaises(ValueError):
+            register_type_rows(8302, None, [(node_labels, 0, torch.int64)], 16)
+        self.assertFalse(_is_registered(8302, None))
 
 
 class RegisterNativeLookupTest(TestCase):

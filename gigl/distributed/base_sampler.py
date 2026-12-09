@@ -988,7 +988,7 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
 
         Example:
             With 3 ranks, if rank 1's edge feature tensor is not contiguous, all 3 ranks raise a ``RuntimeError`` that
-            names rank 1 and "the feature tensor is not contiguous".
+            names rank 1 and the C++ error "values must be contiguous".
 
         Raises:
             RuntimeError: If any rank cannot register a feature lookup that some rank has, or if another rank's

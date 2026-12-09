@@ -137,81 +137,28 @@ def _load_lookup_function() -> torch.jit.ScriptFunction:
     return _compiled_lookup_function
 
 
-def _id_offset(id_to_index: OffsetId2Index) -> Optional[int]:
-    """The integer offset of a range id-to-index mapping, or ``None`` when it is not an integer.
-
-    ``RangePartitionBook`` stores the first id of the partition's range, a Python int; a 0-D integer tensor is also
-    accepted.
-    """
-    offset = id_to_index.offset
-    if isinstance(offset, torch.Tensor):
-        if offset.dim() != 0 or offset.is_floating_point() or offset.is_complex():
-            return None
-        return int(offset.item())
-    if isinstance(offset, int) and not isinstance(offset, bool):
-        return offset
-    return None
-
-
-def unsupported_store_reason(
-    store: Feature, layout_dtype: torch.dtype
-) -> Optional[str]:
-    """Why the native lookup cannot serve ``store``, or ``None`` if it can.
-
-    Args:
-        store (Feature): One store of a ``FusedFeatureStore``, after ``lazy_init_with_ipc_handle``.
-        layout_dtype (torch.dtype): The dtype the served row layout assumes for the store.
-
-    Returns:
-        Optional[str]: The reason, or ``None``.
-    """
-    values = store.feature_tensor
-    if not isinstance(values, torch.Tensor):
-        return "the feature tensor is not materialized"
-    if values.device.type != "cpu":
-        return f"the feature tensor is on {values.device}, not the CPU"
-    if values.dim() != 2:
-        return f"the feature tensor is {values.dim()}-D, not 2-D"
-    if not values.is_contiguous():
-        return "the feature tensor is not contiguous"
-    if values.dtype != layout_dtype:
-        return f"the feature tensor is {values.dtype}, not {layout_dtype}"
-    id_to_index = store.id2index
-    if id_to_index is None:
-        return "the store has no id-to-index mapping"
-    if isinstance(id_to_index, OffsetId2Index):
-        if _id_offset(id_to_index) is None:
-            return f"the range id-to-index offset is {id_to_index.offset!r}, not an integer"
-        return None
-    if not isinstance(id_to_index, torch.Tensor):
-        return f"the id-to-index mapping is a {type(id_to_index).__name__}, not a tensor or OffsetId2Index"
-    if id_to_index.device.type != "cpu":
-        return f"the id-to-index mapping is on {id_to_index.device}, not the CPU"
-    if id_to_index.dim() != 1 or not id_to_index.is_contiguous():
-        return "the id-to-index mapping is not a contiguous 1-D tensor"
-    if id_to_index.dtype != torch.int64:
-        return f"the id-to-index mapping is {id_to_index.dtype}, not int64"
-    return None
-
-
 def register_type_rows(
     lookup_id: int,
     input_type: Optional[Union[NodeType, EdgeType]],
-    columns: list[tuple[Feature, int]],
+    columns: list[tuple[Feature, int, torch.dtype]],
     served_row_bytes: int,
 ) -> None:
     """Registers the stores of one entity type for native requests addressed to ``lookup_id``.
 
     Also compiles the function that serves those requests in this process.
 
+    The C++ registration checks each tensor and the layout.
+    Only the dtype check is here, because the C++ side sees bytes, not dtypes.
+
     Args:
         lookup_id (int): The feature lookup's RPC callee id, identical on every rank.
         input_type (Optional[Union[NodeType, EdgeType]]): The entity type, or ``None`` for homogeneous data.
-        columns (list[tuple[Feature, int]]): Each store, with ``unsupported_store_reason`` ``None``, and the byte
-            offset of its columns in a served row.
+        columns (list[tuple[Feature, int, torch.dtype]]): Each store, the byte offset of its columns in a served row
+            and the dtype the served layout reads it as, as ``FusedFeatureStore.served_columns`` returns them.
         served_row_bytes (int): The width of a served row.
 
     Raises:
+        ValueError: If a store's dtype is not the dtype the served layout reads it as.
         RuntimeError: If the C++ registration rejects the stores or their layout.
     """
     _load_lookup_function()
@@ -219,11 +166,16 @@ def register_type_rows(
     id_to_rows: list[Optional[torch.Tensor]] = []
     id_offsets: list[Optional[int]] = []
     byte_offsets: list[int] = []
-    for store, byte_offset in columns:
+    for store, byte_offset, layout_dtype in columns:
         values.append(store.feature_tensor)
+        # A different dtype of the same width fits the layout, so the C++ checks would serve the wrong values.
+        if store.feature_tensor.dtype != layout_dtype:
+            raise ValueError(
+                f"the feature tensor is {store.feature_tensor.dtype}, not {layout_dtype}"
+            )
         if isinstance(store.id2index, OffsetId2Index):
             id_to_rows.append(None)
-            id_offsets.append(_id_offset(store.id2index))
+            id_offsets.append(int(store.id2index.offset))
         else:
             id_to_rows.append(store.id2index)
             id_offsets.append(None)

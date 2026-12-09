@@ -33,7 +33,6 @@ from gigl.distributed.utils.native_feature_lookup import (
     lookup_remote,
     register_type_rows,
     unregister_lookup,
-    unsupported_store_reason,
 )
 from gigl.distributed.utils.partition_routing import group_by_partition
 
@@ -348,27 +347,18 @@ class FusedDistFeature(DistFeature):
             Optional[str]: ``None`` if every entity type was registered, else why this rank cannot serve native
             feature requests.
         """
-        # Reading a malformed store's layout can raise too, so the checks are inside the try.
+        # Reading a malformed store's layout can raise too, so it is inside the try.
+        input_type: Optional[Union[NodeType, EdgeType]] = None
         try:
-            stores = self._stores_by_type()
-            for input_type, store in stores.items():
-                columns, _ = store.served_columns()
-                for column_store, _, layout_dtype in columns:
-                    reason = unsupported_store_reason(column_store, layout_dtype)
-                    if reason is not None:
-                        return f"type {input_type!r}: {reason}"
-            for input_type, store in stores.items():
+            for input_type, store in self._stores_by_type().items():
                 columns, served_row_bytes = store.served_columns()
-                offsets: list[tuple[Feature, int]] = []
-                for column_store, byte_offset, _ in columns:
-                    offsets.append((column_store, byte_offset))
                 register_type_rows(
-                    self.rpc_callee_id, input_type, offsets, served_row_bytes
+                    self.rpc_callee_id, input_type, columns, served_row_bytes
                 )
         except Exception as e:
             # The reason reaches the sampler's all-ranks check, which raises it on every rank.
             unregister_lookup(self.rpc_callee_id)
-            return f"registration raised {type(e).__name__}: {e}"
+            return f"type {input_type!r}: registration raised {type(e).__name__}: {e}"
         return None
 
     def _group_remote_ids_by_partition(
