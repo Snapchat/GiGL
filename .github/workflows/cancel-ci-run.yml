@@ -1,0 +1,59 @@
+name: Cancel CI run after a job fails
+
+# Started by .github/actions/request-run-cancel when a merge queue job in on-pr-merge.yml fails.
+# A job that runs `gh run cancel` on its own run is still running when the cancel arrives, so GitHub
+# cancels it too and its `failure` result becomes `cancelled`. This workflow waits until the failed job
+# is complete and then cancels the run, so the failed job keeps its red X.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "GitHub Actions run id to cancel"
+        required: true
+      run_attempt:
+        description: "Attempt of the run that has the failed job"
+        required: true
+      job_name:
+        description: "Name of the failed job to wait for"
+        required: true
+
+permissions:
+  # Needed to read the jobs of the run and to cancel it.
+  actions: write
+
+jobs:
+  cancel-run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+    - name: Wait for the failed job to complete, then cancel the run
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        RUN_ID: ${{ inputs.run_id }}
+        RUN_ATTEMPT: ${{ inputs.run_attempt }}
+        JOB_NAME: ${{ inputs.job_name }}
+      run: |
+        # The failed job usually completes a few seconds after the dispatch.
+        # After 10 minutes, cancel the run anyway, so that the other jobs do not keep using capacity.
+        # JOB_NAME is the job key (github.job). It matches the API job name only while the job has no
+        # `name:` field and no matrix. If it does not match, the loop waits the full 10 minutes.
+        for _ in $(seq 1 60); do
+          # The step runs with `bash -e`. Without `|| status=""`, one failed API call ends the script
+          # before the cancel, and the other jobs then run to the end.
+          status="$(gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs" \
+            --paginate \
+            --jq ".jobs[] | select(.name == \"${JOB_NAME}\") | .status")" || status=""
+          if [[ "${status}" == "completed" ]]; then
+            break
+          fi
+          sleep 10
+        done
+        # Two failed jobs can both request a cancel, and the merge queue can also cancel the run
+        # (on-merge-group-destroyed.yml). Do nothing if the run is already complete.
+        run_status="$(gh run view "${RUN_ID}" --json status --jq .status)" || run_status=""
+        if [[ "${run_status}" == "completed" ]]; then
+          echo "Run ${RUN_ID} is already complete."
+          exit 0
+        fi
+        gh run cancel "${RUN_ID}"

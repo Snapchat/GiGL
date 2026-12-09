@@ -959,8 +959,8 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         It is never on the per-batch path.
 
         Example:
-            With 4 ranks, if rank 2 uses weighted sampling, all 4 ranks raise a ``RuntimeError`` that names rank 2 and
-            "weighted sampling is on".
+            With 4 ranks, if rank 2's sampler device is ``cuda:0``, all 4 ranks raise a ``RuntimeError`` that names rank 2
+            and "the sampler device is cuda:0, not CPU".
 
         Raises:
             RuntimeError: If any rank cannot register its CSR, or if a process in the group has
