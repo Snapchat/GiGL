@@ -8,10 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
-- Add `excluded_edge_types` to `build_dataset`, which leaves heterogeneous edge types out of the dataset: their TFRecords
-  are never read, so they cost no memory, no sampler walks them, and node degrees (including those PPR uses for its
-  requeue threshold) do not count them. Their node types are still loaded. Supervision and label edge types cannot be
-  excluded by @mkolodner-sc
+- Add `excluded_edge_types` to `build_dataset`, which leaves heterogeneous edge types out of the dataset: their
+  TFRecords are never read, so they cost no memory, no sampler walks them, and node degrees (including those PPR uses
+  for its requeue threshold) do not count them. Their node types are still loaded. Supervision and label edge types
+  cannot be excluded by @mkolodner-sc
 
 ### Changed
 
