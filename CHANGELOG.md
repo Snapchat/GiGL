@@ -13,8 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   restores one RPC per edge type. The sampling distribution is unchanged, and neighbors, counts and edge ids are
   identical when `num_neighbors_per_hop` covers every frontier node's degree; below that, the random draws differ. With
   the native neighbor lookup on, a request is a TorchScript RPC that runs the C++ lookup once per edge type; with
-  `GIGL_NATIVE_NEIGHBOR_LOOKUP=off` it is a Python callee that delegates to GLT's. Single-edge-type hops (k-hop sampling, and PPR with merging off) send the same request with one edge type, so
-  every remote one-hop lookup uses one code path by @mkolodner-sc
+  `GIGL_NATIVE_NEIGHBOR_LOOKUP=off` it is a Python callee that delegates to GLT's. Single-edge-type hops (k-hop
+  sampling, and PPR with merging off) send the same request with one edge type, so every remote one-hop lookup uses one
+  code path by @mkolodner-sc
 
 ### Changed
 
