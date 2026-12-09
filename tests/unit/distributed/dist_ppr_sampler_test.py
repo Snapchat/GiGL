@@ -46,6 +46,7 @@ from gigl.distributed.utils.dist_typed_sampler import TypedPPRChannelKey
 from gigl.types.graph import (
     DEFAULT_HOMOGENEOUS_EDGE_TYPE,
     DEFAULT_HOMOGENEOUS_NODE_TYPE,
+    PPR_RELATION,
 )
 from tests.test_assets.distributed.test_dataset import (
     STORY,
@@ -239,7 +240,7 @@ def _extract_hetero_ppr_scores(
     """
     ntype_to_sampler_ppr: dict[str, dict[int, float]] = {}
     for ntype in node_types:
-        ppr_edge_type = (seed_type, "ppr", ntype)
+        ppr_edge_type = (seed_type, PPR_RELATION, ntype)
         assert ppr_edge_type in datum.edge_types, (
             f"Missing PPR edge type {ppr_edge_type} on HeteroData"
         )
@@ -342,7 +343,7 @@ def _assert_typed_ppr_edge_attrs(
     """Assert typed PPR edge attributes have the expected channel layout."""
     expected_width = 2 + (3 * num_channels)
     for node_type in node_types:
-        ppr_edge_type = (seed_type, "ppr", node_type)
+        ppr_edge_type = (seed_type, PPR_RELATION, node_type)
         assert ppr_edge_type in datum.edge_types, (
             f"Missing PPR edge type {ppr_edge_type} on HeteroData"
         )
@@ -563,7 +564,7 @@ def _run_ppr_hetero_loader_correctness_check(
         )
 
         for edge_type in datum.edge_types:
-            assert edge_type[1] == "ppr", (
+            assert edge_type[1] == PPR_RELATION, (
                 f"Non-PPR edge type {edge_type} found in PPR sampler output"
             )
 
@@ -613,7 +614,7 @@ def _run_typed_ppr_loader_shape_check(_: int) -> None:
             num_channels=2,
         )
         for edge_type in datum.edge_types:
-            assert edge_type[1] == "ppr", (
+            assert edge_type[1] == PPR_RELATION, (
                 f"Non-PPR edge type {edge_type} found in PPR sampler output"
             )
         batches_checked += 1
@@ -645,7 +646,9 @@ def _run_typed_ppr_loader_shape_check(_: int) -> None:
         node_types=[USER, STORY],
         num_channels=2,
     )
-    empty_story_edge_attr = empty_story_datum[(str(USER), "ppr", STORY)].edge_attr
+    empty_story_edge_attr = empty_story_datum[
+        (str(USER), PPR_RELATION, STORY)
+    ].edge_attr
     assert tuple(empty_story_edge_attr.shape) == (0, 8)
 
     shutdown_rpc()
@@ -740,7 +743,7 @@ def _run_ppr_ablp_loader_correctness_check(
         # against NetworkX) because the supervision seeds vary per batch depending
         # on the label edges, making deterministic reference computation complex.
         for ntype in [USER, STORY]:
-            ppr_edge_type = (STORY, "ppr", ntype)
+            ppr_edge_type = (STORY, PPR_RELATION, ntype)
             assert ppr_edge_type in datum.edge_types, (
                 f"Missing PPR edge type {ppr_edge_type} on HeteroData"
             )
@@ -761,7 +764,7 @@ def _run_ppr_ablp_loader_correctness_check(
             assert (ppr_edge_index[1] < datum[ntype].node.size(0)).all()
 
         for edge_type in datum.edge_types:
-            assert edge_type[1] == "ppr", (
+            assert edge_type[1] == PPR_RELATION, (
                 f"Non-PPR edge type {edge_type} found in PPR sampler output"
             )
 
@@ -857,7 +860,7 @@ def _run_ppr_destination_only_node_type(_: int) -> None:
     assert isinstance(datum, HeteroData)
 
     # STORY must appear in the PPR output even though it has no outgoing edges.
-    ppr_edge_type = (USER, "ppr", STORY)
+    ppr_edge_type = (USER, PPR_RELATION, STORY)
     assert ppr_edge_type in datum.edge_types, (
         f"Missing PPR edge type {ppr_edge_type} — destination-only STORY was dropped"
     )
@@ -898,7 +901,7 @@ def _run_ppr_loader_preserves_original_edges_for_selected_nodes(_: int) -> None:
     datum = next(iter(loader))
     assert isinstance(datum, HeteroData)
 
-    ppr_edge_type = (USER, "ppr", STORY)
+    ppr_edge_type = (USER, PPR_RELATION, STORY)
     original_output_edge_type = reverse_edge_type(USER_TO_STORY)
     assert ppr_edge_type in datum.edge_types
     # Original edges are emitted through GLT's regular sampled-edge path, so

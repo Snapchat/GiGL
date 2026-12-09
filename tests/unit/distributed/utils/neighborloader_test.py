@@ -27,6 +27,7 @@ from gigl.distributed.utils.neighborloader import (
 )
 from gigl.types.graph import (
     DEFAULT_HOMOGENEOUS_EDGE_TYPE,
+    PPR_RELATION,
     FeatureInfo,
     FeatureQuantizationMetadata,
     message_passing_to_positive_label,
@@ -452,8 +453,8 @@ class LoaderUtilsTest(TestCase):
         self.assertTrue(_I2U_EDGE_TYPE in stripped_data.num_sampled_edges)
 
     def test_strip_non_ppr_edge_types(self):
-        _PPR_U2I = ("user", "ppr", "item")
-        _PPR_U2U = ("user", "ppr", "user")
+        _PPR_U2I = ("user", PPR_RELATION, "item")
+        _PPR_U2U = ("user", PPR_RELATION, "user")
         _REV_EDGE_TYPE = ("item", "rev_to", "user")
 
         data = HeteroData()

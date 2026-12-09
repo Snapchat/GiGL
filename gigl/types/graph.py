@@ -2,7 +2,7 @@ import gc
 from collections import abc
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
-from typing import Literal, Optional, TypeVar, Union, overload
+from typing import Final, Literal, Optional, TypeVar, Union, overload
 
 import torch
 from graphlearn_torch.partition import PartitionBook
@@ -23,6 +23,10 @@ DEFAULT_HOMOGENEOUS_EDGE_TYPE = EdgeType(
     relation=Relation("to"),
     dst_node_type=DEFAULT_HOMOGENEOUS_NODE_TYPE,
 )
+
+# The relation of the edges a PPR sampler emits, ``(seed_type, PPR_RELATION, neighbor_type)``: one edge per seed and
+# PPR-selected neighbor, carrying the PPR weight. The graph transformer reads its PPR sequences from these edges.
+PPR_RELATION: Final[Relation] = Relation("ppr")
 
 _POSITIVE_LABEL_TAG = "_gigl_positive"
 _NEGATIVE_LABEL_TAG = "_gigl_negative"

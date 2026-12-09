@@ -5,9 +5,6 @@ from dataclasses import dataclass
 from typing import Optional, Union, cast
 
 import torch
-
-# TODO: Once gigl_core has a stable Python interface, re-export PPRForwardPush
-# under a gigl.core namespace rather than importing directly from the C++ extension.
 from gigl_core import (
     NeighborFetchTensors,
     PPRExtractTensors,
@@ -35,7 +32,14 @@ from gigl.distributed.utils.dist_typed_sampler import (
     compute_typed_channel_target_counts,
     parse_typed_channel_ratio_groups,
 )
-from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE, is_label_edge_type
+
+# TODO: Once gigl_core has a stable Python interface, re-export PPRForwardPush
+# under a gigl.core namespace rather than importing directly from the C++ extension.
+from gigl.types.graph import (
+    DEFAULT_HOMOGENEOUS_NODE_TYPE,
+    PPR_RELATION,
+    is_label_edge_type,
+)
 
 logger = Logger()
 
@@ -1252,7 +1256,7 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                 )
 
                 for node_type, flat_ids in node_type_to_flat_ids.items():
-                    ppr_edge_type: EdgeType = (seed_type, "ppr", node_type)
+                    ppr_edge_type: EdgeType = (seed_type, PPR_RELATION, node_type)
                     valid_counts = node_type_to_valid_counts[node_type]
                     ppr_edge_type_to_flat_weights[ppr_edge_type] = (
                         node_type_to_flat_weights[node_type]

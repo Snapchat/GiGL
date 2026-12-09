@@ -17,6 +17,7 @@ from gigl.nn.graph_transformer import (
     GraphTransformerEncoderLayer,
 )
 from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
+from gigl.types.graph import PPR_RELATION
 from tests.test_assets.test_case import TestCase
 
 
@@ -366,7 +367,7 @@ class TestGraphTransformerEncoder(TestCase):
         # The encoder must pass the PPR expansion provenance and channel masks
         # to the transform, or the relation filter silently no-ops.
         user = self._user_node_type
-        ppr_edge_type = (user, "ppr", user)
+        ppr_edge_type = (user, PPR_RELATION, user)
         data = HeteroData()
         data[user].x = torch.randn(3, self._node_type_to_feat_dim_map[user])
         data[user].batch_size = 1
@@ -549,8 +550,8 @@ def _create_user_graph_with_ppr_edges() -> HeteroData:
     data["user"].x = torch.tensor(
         [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]
     )
-    data["user", "ppr", "user"].edge_index = torch.tensor([[0, 0, 1], [1, 2, 2]])
-    data["user", "ppr", "user"].edge_attr = torch.tensor([0.9, 0.4, 0.7])
+    data["user", PPR_RELATION, "user"].edge_index = torch.tensor([[0, 0, 1], [1, 2, 2]])
+    data["user", PPR_RELATION, "user"].edge_attr = torch.tensor([0.9, 0.4, 0.7])
     hop_distance = torch.tensor([[0.0, 1.0, 2.0], [1.0, 0.0, 1.0], [2.0, 1.0, 0.0]])
     data.hop_distance = hop_distance.to_sparse_csr()
 
@@ -1134,7 +1135,7 @@ class TestGraphTransformerEncoderPEModes(TestCase):
     ) -> None:
         encoder = self._create_encoder(
             edge_type_to_feat_dim_map={
-                EdgeType(self._node_type, Relation("ppr"), self._node_type): 0
+                EdgeType(self._node_type, PPR_RELATION, self._node_type): 0
             },
             sequence_construction_method="ppr",
             anchor_based_attention_bias_attr_names=["hop_distance", "ppr_weight"],
@@ -1257,7 +1258,7 @@ class TestGraphTransformerEncoderPEModes(TestCase):
 
         encoder = self._create_encoder(
             edge_type_to_feat_dim_map={
-                EdgeType(self._node_type, Relation("ppr"), self._node_type): 0
+                EdgeType(self._node_type, PPR_RELATION, self._node_type): 0
             },
             sequence_construction_method="ppr",
         )
@@ -1279,7 +1280,7 @@ class TestGraphTransformerEncoderPEModes(TestCase):
         data = _create_user_graph_with_ppr_edges()
         encoder = self._create_encoder(
             edge_type_to_feat_dim_map={
-                EdgeType(self._node_type, Relation("ppr"), self._node_type): 0
+                EdgeType(self._node_type, PPR_RELATION, self._node_type): 0
             },
             sequence_construction_method="ppr",
             sequence_positional_encoding_type="sinusoidal",
@@ -1324,7 +1325,7 @@ class TestGraphTransformerEncoderPEModes(TestCase):
         self,
     ) -> None:
         data = _create_user_graph_with_ppr_edges()
-        ppr_edge_type = EdgeType(self._node_type, Relation("ppr"), self._node_type)
+        ppr_edge_type = EdgeType(self._node_type, PPR_RELATION, self._node_type)
 
         base_encoder = self._create_encoder(
             edge_type_to_feat_dim_map={ppr_edge_type: 0},
@@ -2007,7 +2008,7 @@ class TestGraphTransformerEncoderPEModes(TestCase):
 
     def test_relation_attention_supports_ppr_sequence_construction(self) -> None:
         data = _create_user_graph_with_ppr_edges()
-        ppr_edge_type = EdgeType(self._node_type, Relation("ppr"), self._node_type)
+        ppr_edge_type = EdgeType(self._node_type, PPR_RELATION, self._node_type)
 
         base_encoder = self._create_encoder(
             edge_type_to_feat_dim_map={ppr_edge_type: 0},
@@ -2039,7 +2040,7 @@ class TestGraphTransformerEncoderPEModes(TestCase):
 
     def test_relation_attention_hgt_supports_ppr_sequence_construction(self) -> None:
         data = _create_user_graph_with_ppr_edges()
-        ppr_edge_type = EdgeType(self._node_type, Relation("ppr"), self._node_type)
+        ppr_edge_type = EdgeType(self._node_type, PPR_RELATION, self._node_type)
 
         base_encoder = self._create_encoder(
             edge_type_to_feat_dim_map={ppr_edge_type: 0},
@@ -2073,7 +2074,7 @@ class TestGraphTransformerEncoderPEModes(TestCase):
         self,
     ) -> None:
         data = _create_user_graph_with_ppr_edges()
-        ppr_edge_type = EdgeType(self._node_type, Relation("ppr"), self._node_type)
+        ppr_edge_type = EdgeType(self._node_type, PPR_RELATION, self._node_type)
 
         base_encoder = self._create_encoder(
             edge_type_to_feat_dim_map={ppr_edge_type: 0},
