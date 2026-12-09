@@ -454,6 +454,84 @@ class TestVertexAILauncher(TestCase):
             component=component,
         )
 
+    @patch("gigl.src.common.vertex_ai_launcher.VertexAIService")
+    def test_launch_single_pool_merges_user_environment_variables(
+        self, mock_vertex_ai_service_class
+    ):
+        """Test user env vars are added, and replace a GiGL env var of the same name."""
+        vertex_ai_config = gigl_resource_config_pb2.VertexAiResourceConfig(
+            machine_type="n1-standard-8",
+            num_replicas=1,
+            environment_variables={"MY_FLAG": "1", "TF_CPP_MIN_LOG_LEVEL": "0"},
+        )
+        mock_service_instance = Mock()
+        mock_vertex_ai_service_class.return_value = mock_service_instance
+
+        launch_single_pool_job(
+            vertex_ai_resource_config=vertex_ai_config,
+            job_name="test-user-env-vars",
+            task_config_uri=Uri("gs://bucket/task_config.yaml"),
+            resource_config_uri=Uri("gs://bucket/resource_config.yaml"),
+            process_command="python -m gigl.src.training.v2.glt_trainer",
+            process_runtime_args={},
+            resource_config_wrapper=GiglResourceConfigWrapper(
+                resource_config=_create_gigl_resource_config_with_single_pool_inference()
+            ),
+            cpu_docker_uri=None,
+            cuda_docker_uri=None,
+            component=GiGLComponents.Trainer,
+            vertex_ai_region="us-central1",
+        )
+
+        job_config = mock_service_instance.launch_job.call_args.kwargs["job_config"]
+        names = [variable.name for variable in job_config.environment_variables]
+        env_vars = _env_vars_to_dict(job_config.environment_variables)
+        self.assertEqual(env_vars["MY_FLAG"], "1")
+        self.assertIn(GIGL_TASK_CONFIG_URI_ENV_KEY, env_vars)
+        self.assertEqual(env_vars["TF_CPP_MIN_LOG_LEVEL"], "0")
+        self.assertEqual(names.count("TF_CPP_MIN_LOG_LEVEL"), 1)
+
+    @patch("gigl.src.common.vertex_ai_launcher.VertexAIService")
+    def test_launch_graph_store_user_environment_variables_are_per_pool(
+        self, mock_vertex_ai_service_class
+    ):
+        """Test each graph store pool gets only its own user env vars."""
+        gigl_resource_config_proto = _create_gigl_resource_config_with_graph_store()
+        graph_store_config = gigl_resource_config_proto.trainer_resource_config.vertex_ai_graph_store_trainer_config
+        graph_store_config.compute_pool.environment_variables["COMPUTE_ONLY"] = "c"
+        graph_store_config.graph_store_pool.environment_variables["STORAGE_ONLY"] = "s"
+        mock_service_instance = Mock()
+        mock_vertex_ai_service_class.return_value = mock_service_instance
+
+        launch_graph_store_enabled_job(
+            vertex_ai_graph_store_config=graph_store_config,
+            job_name="test-graph-store-env",
+            task_config_uri=Uri("gs://bucket/task_config.yaml"),
+            resource_config_uri=Uri("gs://bucket/resource_config.yaml"),
+            compute_commmand="python -m gigl.src.training.v2.glt_trainer",
+            compute_runtime_args={},
+            resource_config_wrapper=GiglResourceConfigWrapper(
+                resource_config=gigl_resource_config_proto
+            ),
+            storage_command="python -m gigl.distributed.graph_store.storage_main",
+            storage_args={},
+            cpu_docker_uri="gcr.io/project/cpu-image:tag",
+            cuda_docker_uri="gcr.io/project/cuda-image:tag",
+            component=GiGLComponents.Trainer,
+        )
+
+        call_kwargs = mock_service_instance.launch_graph_store_job.call_args.kwargs
+        compute_env = _env_vars_to_dict(
+            call_kwargs["compute_pool_job_config"].environment_variables
+        )
+        storage_env = _env_vars_to_dict(
+            call_kwargs["storage_pool_job_config"].environment_variables
+        )
+        self.assertEqual(compute_env["COMPUTE_ONLY"], "c")
+        self.assertNotIn("STORAGE_ONLY", compute_env)
+        self.assertEqual(storage_env["STORAGE_ONLY"], "s")
+        self.assertNotIn("COMPUTE_ONLY", storage_env)
+
 
 if __name__ == "__main__":
     absltest.main()

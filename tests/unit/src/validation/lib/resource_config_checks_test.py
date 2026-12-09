@@ -790,6 +790,27 @@ class TestInferencerGraphStoreStorageCommand(TestCase):
         check_if_inferencer_graph_store_storage_command_valid(gbml_config)
 
 
+class TestEnvironmentVariablesValidation(TestCase):
+    """Validate VertexAiResourceConfig.environment_variables handling."""
+
+    def test_valid_names_pass(self):
+        config = _create_valid_vertex_ai_trainer_config()
+        environment_variables = config.trainer_resource_config.vertex_ai_trainer_config.environment_variables
+        environment_variables["MY_FLAG"] = "1"
+        environment_variables["_x1"] = "2"
+        check_if_trainer_resource_config_valid(config)
+
+    def test_invalid_names_fail(self):
+        for bad_name in ["", "1BAD", "BAD-KEY", "BAD KEY"]:
+            with self.subTest(bad_name=bad_name):
+                config = _create_valid_vertex_ai_trainer_config()
+                config.trainer_resource_config.vertex_ai_trainer_config.environment_variables[
+                    bad_name
+                ] = "1"
+                with self.assertRaises(AssertionError):
+                    check_if_trainer_resource_config_valid(config)
+
+
 class TestReservationAffinityValidation(TestCase):
     """Validate VertexAiResourceConfig.reservation_affinity handling."""
 
