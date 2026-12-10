@@ -11,6 +11,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace gigl {
@@ -98,6 +99,7 @@ struct Run {
 struct Group {
     LosslessEncoding encoding;
     int64_t byteOffset;
+    int64_t numBytes;
     int64_t numColumns;
     std::vector<Run> runs;
     // Feature column of every position, for groups whose runs are short.
@@ -124,7 +126,7 @@ Group makeGroup(LosslessEncoding encoding,
     if (code < 0 || code > static_cast<int64_t>(LosslessEncoding::Bit)) {
         throw std::invalid_argument("unknown lossless encoding code " + std::to_string(code));
     }
-    Group group{encoding, byteOffset, 0, {}, {}, false};
+    Group group{encoding, byteOffset, 0, 0, {}, {}, false};
     group.runs.reserve(runs.size());
     for (const auto& [column, position, length] : runs) {
         if (column < 0 || position < 0 || length < 0 || length > columnLimit - column ||
@@ -148,6 +150,7 @@ Group makeGroup(LosslessEncoding encoding,
         (elementBytes > 1 && byteOffset % elementBytes != 0)) {
         throw std::invalid_argument("a lossless group's bytes are out of range or misaligned");
     }
+    group.numBytes = elementBytes == 0 ? (group.numColumns + 7) / 8 : group.numColumns * elementBytes;
     return group;
 }
 
@@ -307,6 +310,22 @@ void losslessEncode(const torch::Tensor& features,
     for (const auto& [encoding, byteOffset, runs] : groups) {
         parsedGroups.push_back(makeGroup(encoding, byteOffset, runs, features.size(1), out.size(1) - outByteOffset));
     }
+    // The groups must tile the region from byte 0 with no gap or overlap. The kernel then zeroes the bytes after the
+    // last group, so it writes every byte of out[:, outByteOffset:] and out needs no zero fill beforehand.
+    std::vector<std::pair<int64_t, int64_t>> byteRanges;
+    byteRanges.reserve(parsedGroups.size());
+    for (const Group& group : parsedGroups) {
+        byteRanges.emplace_back(group.byteOffset, group.numBytes);
+    }
+    std::sort(byteRanges.begin(), byteRanges.end());
+    int64_t usedBytes = 0;
+    for (const auto& [byteOffset, numBytes] : byteRanges) {
+        if (byteOffset != usedBytes) {
+            throw std::invalid_argument("lossless groups must cover their bytes from 0 with no gap or overlap");
+        }
+        usedBytes += numBytes;
+    }
+    const int64_t paddingBytes = out.size(1) - outByteOffset - usedBytes;
     std::optional<Group> remainingGroup;
     uint8_t* remainingData = nullptr;
     int64_t remainingStride = 0;
@@ -360,6 +379,9 @@ void losslessEncode(const torch::Tensor& features,
                         encodeBits(source, groupBytes, group);
                         break;
                 }
+            }
+            if (paddingBytes > 0) {
+                std::memset(rowBytes + usedBytes, 0, paddingBytes);
             }
             if (remainingGroup.has_value()) {
                 encodeRuns<float, 0>(source, remainingData + row * remainingStride, *remainingGroup);

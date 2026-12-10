@@ -357,3 +357,38 @@ TEST(LosslessEncodeTest, RejectsRunsWhoseBoundsOverflow) {
                      std::invalid_argument);
     }
 }
+
+TEST(LosslessEncodeTest, WritesEveryByteFromTheOffsetSoOutNeedsNoZeroFill) {
+    // int16 at bytes 0-1 and one bit column at byte 2 of the region; region bytes 3-7 are padding.
+    const torch::Tensor features = matrix({{-2.0F, 300.0F}, {1.0F, 0.0F}});
+    const std::vector<LosslessGroup> groups{group(LosslessEncoding::Int16, /*byteOffset=*/0, {0, 0, 1}),
+                                            group(LosslessEncoding::Bit, /*byteOffset=*/2, {1, 0, 1})};
+    torch::Tensor out = torch::full({2, 12}, 0xAB, torch::kUInt8);
+    losslessEncode(features, out, /*outByteOffset=*/4, groups, /*remainingOut=*/std::nullopt, /*remainingRuns=*/{});
+
+    const std::vector<uint8_t> expected{
+        0xab, 0xab, 0xab, 0xab, 0xfe, 0xff, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, // row 0
+        0xab, 0xab, 0xab, 0xab, 0x2c, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // row 1
+    };
+    const torch::Tensor contiguous = out.contiguous();
+    EXPECT_EQ(std::vector<uint8_t>(contiguous.data_ptr<uint8_t>(), contiguous.data_ptr<uint8_t>() + 24), expected);
+}
+
+TEST(LosslessEncodeTest, RejectsGroupsWithAGapOrAnOverlap) {
+    const torch::Tensor features = torch::zeros({4, 2}, torch::kFloat32);
+    torch::Tensor out = torch::zeros({4, 8}, torch::kUInt8);
+    for (const std::vector<LosslessGroup>& groups :
+         {std::vector<LosslessGroup>{group(LosslessEncoding::Int8, /*byteOffset=*/1, {0, 0, 1})},
+          std::vector<LosslessGroup>{group(LosslessEncoding::Int8, /*byteOffset=*/0, {0, 0, 1}),
+                                     group(LosslessEncoding::Int8, /*byteOffset=*/2, {1, 0, 1})},
+          std::vector<LosslessGroup>{group(LosslessEncoding::Int16, /*byteOffset=*/0, {0, 0, 1}),
+                                     group(LosslessEncoding::Int8, /*byteOffset=*/1, {1, 0, 1})}}) {
+        EXPECT_THROW(losslessEncode(features,
+                                    out,
+                                    /*outByteOffset=*/0,
+                                    groups,
+                                    /*remainingOut=*/std::nullopt,
+                                    /*remainingRuns=*/{}),
+                     std::invalid_argument);
+    }
+}

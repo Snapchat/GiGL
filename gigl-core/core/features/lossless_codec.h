@@ -73,6 +73,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> losslessC
 // Writes each group's columns of float32 features [N, D] into the uint8 rows out [N, W] at outByteOffset plus
 // the group's byte offset, and, when remainingOut is given, copies the float32 columns named by remainingRuns
 // into remainingOut [N, R] (a run's positions are columns of remainingOut).
+// The groups must cover the bytes from outByteOffset with no gap or overlap; the bytes after the last group are set
+// to zero. So every byte of out[:, outByteOffset:] is written, and out can come from torch::empty.
 // Values must already be known to fit their encoding (no range check: an out-of-range value is undefined).
 void losslessEncode(const torch::Tensor& features,
                     const torch::Tensor& out,

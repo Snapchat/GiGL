@@ -188,9 +188,14 @@ def _compress_lossless_columns(
         return features, quantized_features, metadata
 
     num_rows = 0 if features is None else features.shape[0]
-    packed = torch.zeros(num_rows, new_metadata.packed_feature_dim, dtype=torch.uint8)
+    # The encode writes every byte from the lossless byte offset on, so only the bytes before it need writing here: the
+    # quantized region and its padding. A zero fill of the whole matrix would cost one more pass over it.
+    packed = torch.empty(num_rows, new_metadata.packed_feature_dim, dtype=torch.uint8)
+    quantized_dim = 0
     if quantized_features is not None:
-        packed[:, : quantized_features.shape[1]] = quantized_features
+        quantized_dim = quantized_features.shape[1]
+        packed[:, :quantized_dim] = quantized_features
+    packed[:, quantized_dim : new_metadata.lossless_byte_offset] = 0
     remaining: Optional[torch.Tensor] = None
     if features is not None:
         # One pass over the rows writes both the packed columns and the remaining raw columns. The stats the codec
