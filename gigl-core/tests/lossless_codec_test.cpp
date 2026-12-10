@@ -15,18 +15,24 @@ using gigl::losslessColumnStats;
 using gigl::losslessEncode;
 using gigl::LosslessEncoding;
 using gigl::LosslessGroup;
+using gigl::LosslessRun;
 
 namespace {
 
 constexpr float kInfinity = std::numeric_limits<float>::infinity();
 constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
 
-torch::Tensor runs(const std::vector<int64_t>& flat) {
-    return torch::tensor(flat, torch::kLong).reshape({-1, 3});
+// Runs from a flat list of (first column, first position, length) triples.
+std::vector<LosslessRun> runs(const std::vector<int64_t>& flat) {
+    std::vector<LosslessRun> result;
+    for (size_t i = 0; i + 2 < flat.size(); i += 3) {
+        result.emplace_back(flat[i], flat[i + 1], flat[i + 2]);
+    }
+    return result;
 }
 
 LosslessGroup group(LosslessEncoding encoding, int64_t byteOffset, const std::vector<int64_t>& flatRuns) {
-    return {static_cast<int64_t>(encoding), byteOffset, runs(flatRuns)};
+    return {encoding, byteOffset, runs(flatRuns)};
 }
 
 // Column-major input, so each test lists one column per line.
@@ -170,8 +176,7 @@ TEST(LosslessEncodeTest, PacksTheModuleDocstringExampleByteForByte) {
                                             group(LosslessEncoding::Uint8Bias1, /*byteOffset=*/7, {2, 0, 1}),
                                             group(LosslessEncoding::Bit, /*byteOffset=*/8, {4, 0, 1})};
     torch::Tensor out = torch::zeros({2, 12}, torch::kUInt8);
-    losslessEncode(
-        features, out, /*outByteOffset=*/0, groups, /*remainingOut=*/std::nullopt, /*remainingRuns=*/std::nullopt);
+    losslessEncode(features, out, /*outByteOffset=*/0, groups, /*remainingOut=*/std::nullopt, /*remainingRuns=*/{});
 
     const std::vector<uint8_t> expected{
         0xa0, 0x86, 0x01, 0x00, 0x2c, 0x01, 0xfd, 0x00, 0x01, 0x00, 0x00, 0x00, // row 0
@@ -223,7 +228,7 @@ TEST(LosslessEncodeTest, StoresEveryEncodingAtItsBoundsWithLongAndShortRuns) {
                    /*outByteOffset=*/0,
                    interleavedGroups,
                    /*remainingOut=*/std::nullopt,
-                   /*remainingRuns=*/std::nullopt);
+                   /*remainingRuns=*/{});
     // Column k = 0 of each group holds the lowest value in row 0 and the highest in row 1.
     auto storedAt = [&](int64_t row, int64_t byteOffset, auto* typeTag) {
         std::remove_pointer_t<decltype(typeTag)> value;
@@ -263,7 +268,7 @@ TEST(LosslessEncodeTest, StoresEveryEncodingAtItsBoundsWithLongAndShortRuns) {
                    /*outByteOffset=*/0,
                    sortedGroups,
                    /*remainingOut=*/std::nullopt,
-                   /*remainingRuns=*/std::nullopt);
+                   /*remainingRuns=*/{});
     EXPECT_TRUE(torch::equal(sortedPacked, packed));
 }
 
@@ -291,7 +296,7 @@ TEST(LosslessEncodeTest, RejectsBadLayoutsAndUnalignedRows) {
                                 /*outByteOffset=*/0,
                                 columnOutOfRange,
                                 /*remainingOut=*/std::nullopt,
-                                /*remainingRuns=*/std::nullopt),
+                                /*remainingRuns=*/{}),
                  std::invalid_argument);
     const std::vector<LosslessGroup> bytesOutOfRange{group(LosslessEncoding::Int32, /*byteOffset=*/0, {0, 0, 2})};
     EXPECT_THROW(losslessEncode(features,
@@ -299,7 +304,7 @@ TEST(LosslessEncodeTest, RejectsBadLayoutsAndUnalignedRows) {
                                 /*outByteOffset=*/0,
                                 bytesOutOfRange,
                                 /*remainingOut=*/std::nullopt,
-                                /*remainingRuns=*/std::nullopt),
+                                /*remainingRuns=*/{}),
                  std::invalid_argument);
     const std::vector<LosslessGroup> misalignedGroup{group(LosslessEncoding::Int16, /*byteOffset=*/1, {0, 0, 1})};
     EXPECT_THROW(losslessEncode(features,
@@ -307,14 +312,48 @@ TEST(LosslessEncodeTest, RejectsBadLayoutsAndUnalignedRows) {
                                 /*outByteOffset=*/0,
                                 misalignedGroup,
                                 /*remainingOut=*/std::nullopt,
-                                /*remainingRuns=*/std::nullopt),
+                                /*remainingRuns=*/{}),
                  std::invalid_argument);
-    const std::vector<LosslessGroup> unknownEncoding{{7, 0, runs({0, 0, 1})}};
+    const std::vector<LosslessGroup> unknownEncoding{{static_cast<LosslessEncoding>(7), 0, runs({0, 0, 1})}};
     EXPECT_THROW(losslessEncode(features,
                                 out,
                                 /*outByteOffset=*/0,
                                 unknownEncoding,
                                 /*remainingOut=*/std::nullopt,
-                                /*remainingRuns=*/std::nullopt),
+                                /*remainingRuns=*/{}),
                  std::invalid_argument);
+}
+
+TEST(LosslessEncodeTest, CopiesALongRunOfRemainingColumns) {
+    // Twelve float32 columns in one run take the run-by-run copy; column 12 is int8.
+    torch::Tensor features = torch::randn({2048, 13}, torch::kFloat32);
+    features.index_put_({torch::indexing::Slice(), 12}, 3.0F);
+    features[5][2] = -0.0F;
+    features[7][4] = kNan;
+    const std::vector<LosslessGroup> groups{group(LosslessEncoding::Int8, /*byteOffset=*/0, {12, 0, 1})};
+    torch::Tensor out = torch::zeros({2048, 4}, torch::kUInt8);
+    torch::Tensor remaining = torch::empty({2048, 12}, torch::kFloat32);
+    losslessEncode(features, out, /*outByteOffset=*/0, groups, remaining, runs({0, 0, 12}));
+
+    const torch::Tensor expectedRemaining = features.index({torch::indexing::Slice(), torch::indexing::Slice(0, 12)});
+    EXPECT_TRUE(torch::equal(remaining.view(torch::kInt32), expectedRemaining.contiguous().view(torch::kInt32)));
+    EXPECT_EQ(out.index({torch::indexing::Slice(), 0}).sum().item<int64_t>(), 3 * 2048);
+}
+
+TEST(LosslessEncodeTest, RejectsRunsWhoseBoundsOverflow) {
+    const torch::Tensor features = torch::zeros({4, 2}, torch::kFloat32);
+    torch::Tensor out = torch::zeros({4, 4}, torch::kUInt8);
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    for (const std::vector<LosslessGroup>& groups :
+         {std::vector<LosslessGroup>{group(LosslessEncoding::Int8, /*byteOffset=*/kMax, {0, 0, 1})},
+          std::vector<LosslessGroup>{group(LosslessEncoding::Int8, /*byteOffset=*/0, {kMax, 0, 1})},
+          std::vector<LosslessGroup>{group(LosslessEncoding::Int8, /*byteOffset=*/0, {0, kMax, 1})}}) {
+        EXPECT_THROW(losslessEncode(features,
+                                    out,
+                                    /*outByteOffset=*/0,
+                                    groups,
+                                    /*remainingOut=*/std::nullopt,
+                                    /*remainingRuns=*/{}),
+                     std::invalid_argument);
+    }
 }

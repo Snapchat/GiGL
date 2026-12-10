@@ -10,6 +10,15 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "Single-pass CPU scan and encode for lossless feature compression.";
+    // The member names are the FeatureCodec encoding names, so Python maps an encoding to its member by name.
+    py::enum_<gigl::LosslessEncoding>(m, "Encoding")
+        .value("float32", gigl::LosslessEncoding::Float32)
+        .value("int32", gigl::LosslessEncoding::Int32)
+        .value("int16", gigl::LosslessEncoding::Int16)
+        .value("int8", gigl::LosslessEncoding::Int8)
+        .value("uint8", gigl::LosslessEncoding::Uint8)
+        .value("uint8_bias1", gigl::LosslessEncoding::Uint8Bias1)
+        .value("bit", gigl::LosslessEncoding::Bit);
     m.def("column_stats", &gigl::losslessColumnStats, py::arg("features"), py::call_guard<py::gil_scoped_release>());
     m.def("encode",
           &gigl::losslessEncode,
@@ -18,6 +27,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("out_byte_offset"),
           py::arg("groups"),
           py::arg("remaining_out") = py::none(),
-          py::arg("remaining_runs") = py::none(),
+          py::arg("remaining_runs") = std::vector<gigl::LosslessRun>{},
           py::call_guard<py::gil_scoped_release>());
 }

@@ -1,3 +1,5 @@
+// Kernels of lossless_codec.h; that file describes how they work and the names they use.
+
 #include "lossless_codec.h"
 
 #include <ATen/Parallel.h>
@@ -45,13 +47,23 @@ void runRowBlocks(int64_t numRows, int64_t numBlocks, const Body& body) {
     };
     std::vector<std::thread> threads;
     threads.reserve(numBlocks - 1);
-    for (int64_t block = 1; block < numBlocks; ++block) {
-        threads.emplace_back(runBlock, block);
+    auto joinAll = [&threads]() {
+        for (std::thread& thread : threads) {
+            thread.join();
+        }
+    };
+    try {
+        for (int64_t block = 1; block < numBlocks; ++block) {
+            threads.emplace_back(runBlock, block);
+        }
+    } catch (...) {
+        // A thread that cannot start (for example at the process's thread limit) throws std::system_error. Join the
+        // started threads first: destroying a joinable std::thread terminates the process.
+        joinAll();
+        throw;
     }
     runBlock(0);
-    for (std::thread& thread : threads) {
-        thread.join();
-    }
+    joinAll();
     if (firstError) {
         std::rethrow_exception(firstError);
     }
@@ -78,9 +90,9 @@ void checkByteMatrix(const torch::Tensor& tensor, const char* name) {
 }
 
 struct Run {
-    int64_t column;   // feature column
-    int64_t position; // position within the group
-    int64_t length;
+    int64_t column;   // first feature column
+    int64_t position; // first position in the group
+    int64_t length;   // number of columns
 };
 
 struct Group {
@@ -88,7 +100,7 @@ struct Group {
     int64_t byteOffset;
     int64_t numColumns;
     std::vector<Run> runs;
-    // Matrix column of every position, for groups whose runs are short.
+    // Feature column of every position, for groups whose runs are short.
     std::vector<int64_t> columns;
     // Whether to copy run by run (vectorized) instead of column by column (one indexed load or store per column).
     // Short runs cost more in loop overhead than the vectorized copy saves.
@@ -98,50 +110,45 @@ struct Group {
 // Mean run length from which a group is copied run by run.
 constexpr int64_t kMinMeanRunLength = 8;
 
-std::vector<Run> toRuns(const torch::Tensor& runs) {
-    if (runs.device().type() != torch::kCPU || runs.scalar_type() != torch::kInt64 || runs.dim() != 2 ||
-        runs.size(1) != 3) {
-        throw std::invalid_argument("runs must be an int64 [numRuns, 3] CPU tensor");
-    }
-    auto contiguous = runs.contiguous();
-    const int64_t* data = contiguous.data_ptr<int64_t>();
-    std::vector<Run> result;
-    for (int64_t i = 0; i < runs.size(0); ++i) {
-        result.push_back(Run{data[3 * i], data[3 * i + 1], data[3 * i + 2]});
-    }
-    return result;
-}
+// Bytes per column of each encoding, indexed by LosslessEncoding; 0 for Bit, which packs eight columns per byte.
+constexpr int64_t kElementBytes[] = {4, 4, 2, 1, 1, 1, 0};
 
-std::vector<Group> toGroups(const std::vector<LosslessGroup>& groups, int64_t columnLimit, int64_t byteLimit) {
-    std::vector<Group> result;
-    for (const auto& [encoding, byteOffset, runs] : groups) {
-        if (encoding < 0 || encoding > static_cast<int64_t>(LosslessEncoding::Bit)) {
-            throw std::invalid_argument("unknown lossless encoding code " + std::to_string(encoding));
-        }
-        Group group{static_cast<LosslessEncoding>(encoding), byteOffset, 0, toRuns(runs), {}, false};
-        for (const Run& run : group.runs) {
-            if (run.column < 0 || run.length < 0 || run.position < 0 || run.column + run.length > columnLimit) {
-                throw std::invalid_argument("a lossless column run is out of range");
-            }
-            group.numColumns = std::max(group.numColumns, run.position + run.length);
-        }
-        group.columns.assign(group.numColumns, 0);
-        for (const Run& run : group.runs) {
-            for (int64_t k = 0; k < run.length; ++k) {
-                group.columns[run.position + k] = run.column + k;
-            }
-        }
-        group.byRuns = group.numColumns >= kMinMeanRunLength * static_cast<int64_t>(group.runs.size());
-        static constexpr int64_t kElementBytes[] = {4, 4, 2, 1, 1, 1, 0};
-        int64_t elementBytes = kElementBytes[encoding];
-        int64_t groupBytes = elementBytes == 0 ? (group.numColumns + 7) / 8 : group.numColumns * elementBytes;
-        if (byteOffset < 0 || byteOffset + groupBytes > byteLimit ||
-            (elementBytes > 1 && byteOffset % elementBytes != 0)) {
-            throw std::invalid_argument("a lossless group's bytes are out of range or misaligned");
-        }
-        result.push_back(std::move(group));
+// Checks one group against the feature width (columnLimit) and the bytes of a row it may write (byteLimit), and
+// builds its column list. Limits are compared by subtraction, so a huge value cannot overflow past a check.
+Group makeGroup(LosslessEncoding encoding,
+                int64_t byteOffset,
+                const std::vector<LosslessRun>& runs,
+                int64_t columnLimit,
+                int64_t byteLimit) {
+    const auto code = static_cast<int64_t>(encoding);
+    if (code < 0 || code > static_cast<int64_t>(LosslessEncoding::Bit)) {
+        throw std::invalid_argument("unknown lossless encoding code " + std::to_string(code));
     }
-    return result;
+    Group group{encoding, byteOffset, 0, {}, {}, false};
+    group.runs.reserve(runs.size());
+    for (const auto& [column, position, length] : runs) {
+        if (column < 0 || position < 0 || length < 0 || length > columnLimit - column ||
+            length > std::numeric_limits<int64_t>::max() - position) {
+            throw std::invalid_argument("a lossless column run is out of range");
+        }
+        group.runs.push_back(Run{column, position, length});
+        group.numColumns = std::max(group.numColumns, position + length);
+    }
+    group.columns.assign(group.numColumns, 0);
+    for (const Run& run : group.runs) {
+        for (int64_t k = 0; k < run.length; ++k) {
+            group.columns[run.position + k] = run.column + k;
+        }
+    }
+    group.byRuns = group.numColumns >= kMinMeanRunLength * static_cast<int64_t>(group.runs.size());
+    const int64_t elementBytes = kElementBytes[code];
+    if (byteOffset < 0 || byteOffset > byteLimit ||
+        (elementBytes > 0 && group.numColumns > (byteLimit - byteOffset) / elementBytes) ||
+        (elementBytes == 0 && (group.numColumns + 7) / 8 > byteLimit - byteOffset) ||
+        (elementBytes > 1 && byteOffset % elementBytes != 0)) {
+        throw std::invalid_argument("a lossless group's bytes are out of range or misaligned");
+    }
+    return group;
 }
 
 template<typename Stored, int bias>
@@ -289,30 +296,34 @@ void losslessEncode(const torch::Tensor& features,
                     int64_t outByteOffset,
                     const std::vector<LosslessGroup>& groups,
                     const std::optional<torch::Tensor>& remainingOut,
-                    const std::optional<torch::Tensor>& remainingRuns) {
+                    const std::vector<LosslessRun>& remainingRuns) {
     checkFloatMatrix(features, "features");
     checkByteMatrix(out, "out");
     if (out.size(0) != features.size(0) || outByteOffset < 0 || outByteOffset % 4 != 0) {
         throw std::invalid_argument("out must have the rows of features and a 4-byte aligned offset");
     }
-    const std::vector<Group> parsedGroups = toGroups(groups, features.size(1), out.size(1) - outByteOffset);
-    std::vector<Run> parsedRemaining;
-    float* remainingData = nullptr;
+    std::vector<Group> parsedGroups;
+    parsedGroups.reserve(groups.size());
+    for (const auto& [encoding, byteOffset, runs] : groups) {
+        parsedGroups.push_back(makeGroup(encoding, byteOffset, runs, features.size(1), out.size(1) - outByteOffset));
+    }
+    std::optional<Group> remainingGroup;
+    uint8_t* remainingData = nullptr;
     int64_t remainingStride = 0;
     if (remainingOut.has_value()) {
         checkFloatMatrix(*remainingOut, "remaining_out");
-        if (!remainingRuns.has_value() || remainingOut->size(0) != features.size(0)) {
-            throw std::invalid_argument("remaining_out needs remaining_runs and the rows of features");
+        if (remainingOut->size(0) != features.size(0)) {
+            throw std::invalid_argument("remaining_out must have the rows of features");
         }
-        parsedRemaining = toRuns(*remainingRuns);
-        for (const Run& run : parsedRemaining) {
-            if (run.column < 0 || run.position < 0 || run.length < 0 || run.column + run.length > features.size(1) ||
-                run.position + run.length > remainingOut->size(1)) {
-                throw std::invalid_argument("a remaining column run is out of range");
-            }
-        }
-        remainingData = remainingOut->data_ptr<float>();
-        remainingStride = remainingOut->stride(0);
+        remainingGroup = makeGroup(LosslessEncoding::Float32,
+                                   /*byteOffset=*/0,
+                                   remainingRuns,
+                                   features.size(1),
+                                   remainingOut->size(1) * static_cast<int64_t>(sizeof(float)));
+        remainingData = reinterpret_cast<uint8_t*>(remainingOut->data_ptr<float>());
+        remainingStride = remainingOut->stride(0) * static_cast<int64_t>(sizeof(float));
+    } else if (!remainingRuns.empty()) {
+        throw std::invalid_argument("remaining_runs needs remaining_out");
     }
     const float* featureData = features.data_ptr<float>();
     const int64_t featureStride = features.stride(0);
@@ -350,11 +361,8 @@ void losslessEncode(const torch::Tensor& features,
                         break;
                 }
             }
-            if (remainingData != nullptr) {
-                float* remainingRow = remainingData + row * remainingStride;
-                for (const Run& run : parsedRemaining) {
-                    std::memcpy(remainingRow + run.position, source + run.column, sizeof(float) * run.length);
-                }
+            if (remainingGroup.has_value()) {
+                encodeRuns<float, 0>(source, remainingData + row * remainingStride, *remainingGroup);
             }
         }
     });

@@ -263,11 +263,12 @@ class FeatureCodecTest(TestCase):
             stats.has_negative_zero.tolist(), [False, True, False, False, False]
         )
 
-    def test_stats_find_a_negative_zero_in_a_late_chunk_of_a_column_slice(
+    def test_stats_find_a_negative_zero_in_the_last_row_block_of_a_column_slice(
         self,
     ) -> None:
+        # Enough rows for several row blocks of the native scan (at least 1024 rows each).
         width = 64
-        rows = 3 * chunk_rows(width, 4) + 5
+        rows = 3 * 4096 + 5
         features = torch.ones(rows, width + 2)
         features[rows - 1, 11] = -0.0
         stats = ColumnStats.from_features(features[:, 1:-1])

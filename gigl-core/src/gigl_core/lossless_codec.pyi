@@ -1,6 +1,18 @@
+import enum
 from typing import Optional, Sequence
 
 import torch
+
+class Encoding(enum.Enum):
+    """How a group of the packed row stores its columns. Each member name is a ``FeatureCodec`` encoding name."""
+
+    float32 = 0
+    int32 = 1
+    int16 = 2
+    int8 = 3
+    uint8 = 4
+    uint8_bias1 = 5
+    bit = 6
 
 def column_stats(
     features: torch.Tensor,
@@ -15,12 +27,16 @@ def encode(
     features: torch.Tensor,
     out: torch.Tensor,
     out_byte_offset: int,
-    groups: Sequence[tuple[int, int, torch.Tensor]],
+    groups: Sequence[tuple[Encoding, int, Sequence[tuple[int, int, int]]]],
     remaining_out: Optional[torch.Tensor] = None,
-    remaining_runs: Optional[torch.Tensor] = None,
+    remaining_runs: Sequence[tuple[int, int, int]] = (),
 ) -> None:
     """Writes the packed columns of float32 ``features`` into uint8 ``out`` at ``out_byte_offset``, in one pass.
 
-    ``groups`` is ``FeatureCodec.native_groups``. When ``remaining_out`` is given, also copies the float32 columns
-    named by ``remaining_runs`` (a ``column_runs`` tensor) into it. Values are not range-checked.
+    ``groups`` is ``FeatureCodec.native_groups``: one ``(encoding, byte offset, runs)`` per group, where a run is
+    ``(first feature column, first position in the group, length)``.
+
+    When ``remaining_out`` is given, also copies the float32 columns named by ``remaining_runs`` (``column_runs``) into it.
+
+    Values are not range-checked.
     """

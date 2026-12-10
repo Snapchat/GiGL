@@ -26,7 +26,7 @@ import time
 from collections import Counter
 from dataclasses import replace
 from enum import Enum
-from typing import Final, Hashable, Mapping, Optional, TypeVar, Union, cast
+from typing import Final, Hashable, Mapping, Optional, Sequence, TypeVar, Union, cast
 
 import torch
 from gigl_core import lossless_codec as native_lossless_codec
@@ -195,9 +195,11 @@ def _compress_lossless_columns(
     if features is not None:
         # One pass over the rows writes both the packed columns and the remaining raw columns. The stats the codec
         # was built from already prove every value fits, so there is no encode-time check.
-        remaining_runs: Optional[torch.Tensor] = None
+        remaining_runs: Sequence[tuple[int, int, int]] = ()
         if remaining_positions:
-            remaining = torch.empty(num_rows, len(remaining_positions))
+            remaining = torch.empty(
+                num_rows, len(remaining_positions), dtype=torch.float32
+            )
             remaining_runs = column_runs(remaining_positions)
         native_lossless_codec.encode(
             features,

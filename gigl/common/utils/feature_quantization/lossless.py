@@ -111,17 +111,6 @@ _INTEGER_ENCODINGS_NARROWEST_FIRST: Final[tuple[str, ...]] = (
     "int16",
     "int32",
 )
-# Encoding codes of the native kernels (gigl-core/core/features/lossless_codec.h). ``bfloat16`` has none,
-# so ``FeatureCodec.native_groups`` raises for a codec with a ``bfloat16`` column.
-_NATIVE_ENCODING_CODES: Final[dict[str, int]] = {
-    "float32": 0,
-    "int32": 1,
-    "int16": 2,
-    "int8": 3,
-    "uint8": 4,
-    "uint8_bias1": 5,
-    "bit": 6,
-}
 # A chunk and its temporaries should fit in CPU cache. A 65536-row chunk of a 512-column float32
 # matrix is 128 MiB, which made every scan step stream through main memory; a sweep showed
 # about 2x faster scans at 1 thread with chunks of this size.
@@ -145,32 +134,10 @@ def narrowest_integer_encoding(low: float, high: float) -> Optional[str]:
     return None
 
 
-def column_runs(columns: Sequence[int]) -> torch.Tensor:
-    """Runs of consecutive ``columns`` as the native kernels take them.
-
-    Example:
-        >>> column_runs([4, 5, 6, 9]).tolist()
-        [[4, 0, 3], [9, 3, 1]]
-
-    Args:
-        columns: Matrix column of each position.
-
-    Returns:
-        An int64 ``[num_runs, 3]`` tensor of (first column, first position in ``columns``, length).
-    """
-    runs: list[list[int]] = []
-    for position, column in enumerate(columns):
-        if runs and runs[-1][0] + runs[-1][2] == column:
-            runs[-1][2] += 1
-        else:
-            runs.append([column, position, 1])
-    return torch.tensor(runs, dtype=torch.long).reshape(-1, 3)
-
-
 class _ColumnRun(NamedTuple):
     """Columns that are next to each other both in the original matrix and in their group.
 
-    Decode copies a run as one slice, not one column at a time.
+    Decode copies a run as one slice, not one column at a time, and the native kernels take runs as they are.
     """
 
     # Original column index of the first column of the run.
@@ -181,13 +148,38 @@ class _ColumnRun(NamedTuple):
     length: int
 
 
+def column_runs(columns: Sequence[int]) -> tuple[_ColumnRun, ...]:
+    """Splits ``columns`` into runs of consecutive matrix columns.
+
+    Positions always go up by one, so a column extends the last run if it comes right after that run's last column.
+
+    Example:
+        >>> [tuple(run) for run in column_runs([4, 5, 6, 9])]
+        [(4, 0, 3), (9, 3, 1)]
+
+    Args:
+        columns: Matrix column of each position.
+
+    Returns:
+        The runs, in position order.
+    """
+    runs: list[_ColumnRun] = []
+    for position, column in enumerate(columns):
+        if runs and runs[-1].first_column + runs[-1].length == column:
+            runs[-1] = runs[-1]._replace(length=runs[-1].length + 1)
+        else:
+            runs.append(
+                _ColumnRun(first_column=column, first_position=position, length=1)
+            )
+    return tuple(runs)
+
+
 @dataclass(frozen=True)
 class ColumnStats:
-    """Per-column facts about a float ``[N, D]`` matrix that decide which columns can be packed.
+    """Per-column facts about a float32 ``[N, D]`` matrix that decide which columns can be packed.
 
     Attributes:
-        minimum: ``[D]`` column minimums in float64, so a float64 input keeps its exact values (NaN if the column
-            holds a NaN).
+        minimum: ``[D]`` column minimums in float64 (NaN if the column holds a NaN).
         maximum: ``[D]`` column maximums in float64 (NaN if the column holds a NaN).
         integral: ``[D]`` bool, True where every value is a whole number (False for fractional
             values and NaN).
@@ -325,27 +317,13 @@ class FeatureCodec:
             if not columns:
                 continue
             encoding_spec = _ENCODINGS[encoding]
-            # Split the group's columns into runs. Positions within a group always go up by one, so a column
-            # extends the last run if it comes right after that run's last original column.
-            # For example, group columns (2, 3, 4, 7) give two runs: original columns 2-4 at group
-            # positions 0-2, and original column 7 at group position 3.
-            runs: list[_ColumnRun] = []
-            for position, column in enumerate(columns):
-                if runs and runs[-1].first_column + runs[-1].length == column:
-                    runs[-1] = runs[-1]._replace(length=runs[-1].length + 1)
-                else:
-                    runs.append(
-                        _ColumnRun(
-                            first_column=column, first_position=position, length=1
-                        )
-                    )
             group = _Group(
                 encoding,
                 encoding_spec.dtype,
                 encoding_spec.bias,
                 offset,
                 columns,
-                tuple(runs),
+                column_runs(columns),
             )
             groups.append(group)
             offset += group.num_bytes
@@ -353,29 +331,28 @@ class FeatureCodec:
 
     def native_groups(
         self, columns: Sequence[int]
-    ) -> list[tuple[int, int, torch.Tensor]]:
+    ) -> list[tuple[_native.Encoding, int, tuple[_ColumnRun, ...]]]:
         """The layout as the native encode kernel takes it.
 
         Args:
             columns: The feature matrix column that every codec column is read from.
 
         Returns:
-            One ``(encoding code, byte offset, runs)`` per group, where ``runs`` is an int64 ``[num_runs, 3]`` tensor
-            of (matrix column, position in group, length) over runs of consecutive matrix columns.
+            One ``(encoding, byte offset, runs)`` per group, where ``runs`` are the runs of the group's matrix columns.
 
         Raises:
-            ValueError: If a group is ``bfloat16``, which the native kernel does not support.
+            ValueError: If a group's encoding has no ``gigl_core.lossless_codec.Encoding`` member (``bfloat16``).
         """
-        native: list[tuple[int, int, torch.Tensor]] = []
+        native: list[tuple[_native.Encoding, int, tuple[_ColumnRun, ...]]] = []
         for group in self._groups:
-            if group.encoding not in _NATIVE_ENCODING_CODES:
+            if group.encoding not in _native.Encoding.__members__:
                 raise ValueError(
                     f"The native encode kernel does not support the {group.encoding} encoding"
                 )
             matrix_columns = tuple(columns[column] for column in group.columns)
             native.append(
                 (
-                    _NATIVE_ENCODING_CODES[group.encoding],
+                    _native.Encoding.__members__[group.encoding],
                     group.byte_offset,
                     column_runs(matrix_columns),
                 )
