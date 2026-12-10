@@ -112,7 +112,7 @@ _INTEGER_ENCODINGS_NARROWEST_FIRST: Final[tuple[str, ...]] = (
     "int32",
 )
 # Encoding codes of the native kernels (gigl-core/core/features/lossless_codec.h). ``bfloat16`` has none,
-# so a codec with a ``bfloat16`` column always uses the torch implementation.
+# so ``FeatureCodec.native_groups`` raises for a codec with a ``bfloat16`` column.
 _NATIVE_ENCODING_CODES: Final[dict[str, int]] = {
     "float32": 0,
     "int32": 1,
