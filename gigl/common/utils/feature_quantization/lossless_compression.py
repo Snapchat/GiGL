@@ -26,7 +26,7 @@ import time
 from collections import Counter
 from dataclasses import replace
 from enum import Enum
-from typing import Any, Final, Hashable, Mapping, Optional, TypeVar, Union, cast
+from typing import Final, Hashable, Mapping, Optional, TypeVar, Union, cast
 
 import torch
 from gigl_core import lossless_codec as native_lossless_codec
@@ -248,10 +248,10 @@ def _set_or_drop(
 
 
 def compress_loaded_features(
-    features: Optional[Union[torch.Tensor, Mapping[_Key, torch.Tensor]]],
-    quantized_features: Optional[Union[torch.Tensor, Mapping[_Key, torch.Tensor]]],
+    features: Optional[Union[torch.Tensor, dict[_Key, torch.Tensor]]],
+    quantized_features: Optional[Union[torch.Tensor, dict[_Key, torch.Tensor]]],
     metadata: Optional[
-        Union[FeatureQuantizationMetadata, Mapping[_Key, FeatureQuantizationMetadata]]
+        Union[FeatureQuantizationMetadata, dict[_Key, FeatureQuantizationMetadata]]
     ],
     is_homogeneous: bool,
     default_key: _Key,
@@ -299,8 +299,7 @@ def compress_loaded_features(
     """
     feature_compression = resolve_feature_compression()
     if feature_compression == FeatureCompression.OFF:
-        # Unchanged inputs: a Mapping the caller passed in is returned as is.
-        return cast(Any, (features, quantized_features, metadata))
+        return features, quantized_features, metadata
     min_row_saving_fraction = 0.0
     if feature_compression == FeatureCompression.AUTO:
         min_row_saving_fraction = AUTO_MIN_ROW_SAVING_FRACTION
