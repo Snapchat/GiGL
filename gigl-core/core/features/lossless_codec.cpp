@@ -1,8 +1,28 @@
 // Kernels of lossless_codec.h; that file describes how they work and the names they use.
+//
+// Call tree of this file (helpers are in the anonymous namespace):
+//
+//   losslessColumnStats
+//     checkFloatMatrix                  input checks
+//     numRowBlocks, runRowBlocks        one thread per row block
+//       scanRow                         folds one row into the block's per-column accumulators
+//     (merge of the block accumulators, then the float64 / bool outputs)
+//
+//   losslessEncode
+//     checkFloatMatrix, checkByteMatrix input checks
+//     makeGroup                         per group, and once for the remaining columns: checks the runs and bytes,
+//                                       builds Group::columns, and picks run-by-run or column-by-column copy
+//     (check that the groups tile the region, to know where the padding starts)
+//     numRowBlocks, runRowBlocks        one thread per row block; for each row:
+//       encodeRuns<Stored, bias>        every non-bit group, and the remaining float32 columns
+//       encodeBits                      the bit group
+//       (memset of the padding bytes)
 
 #include "lossless_codec.h"
 
 #include <ATen/Parallel.h>
+#include <c10/util/ArrayRef.h>
+#include <c10/util/bit_cast.h>
 
 #include <algorithm>
 #include <cmath>
@@ -17,6 +37,9 @@
 namespace gigl {
 
 namespace {
+
+// The kernels read float32 tensors as float and rely on IEEE 754 binary32 bit patterns (-0.0, NaN, the 2**23 bound).
+static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559, "float must be IEEE 754 binary32");
 
 // Rows per block below which another thread costs more than it saves.
 constexpr int64_t kMinRowsPerBlock = 1024;
@@ -155,7 +178,7 @@ Group makeGroup(LosslessEncoding encoding,
 }
 
 template<typename Stored, int bias>
-inline void encodeRuns(const float* __restrict source, uint8_t* __restrict groupBytes, const Group& group) {
+inline void encodeRuns(c10::ArrayRef<float> source, uint8_t* __restrict groupBytes, const Group& group) {
     auto* destination = reinterpret_cast<Stored*>(groupBytes);
     if (!group.byRuns) {
         const int64_t* columns = group.columns.data();
@@ -169,7 +192,7 @@ inline void encodeRuns(const float* __restrict source, uint8_t* __restrict group
         return;
     }
     for (const Run& run : group.runs) {
-        const float* from = source + run.column;
+        const c10::ArrayRef<float> from = source.slice(run.column, run.length);
         Stored* to = destination + run.position;
         for (int64_t k = 0; k < run.length; ++k) {
             // No addition without a bias: -0.0 + 0.0 is +0.0, and float32 columns must keep their bits.
@@ -182,7 +205,7 @@ inline void encodeRuns(const float* __restrict source, uint8_t* __restrict group
     }
 }
 
-inline void encodeBits(const float* __restrict source, uint8_t* __restrict groupBytes, const Group& group) {
+inline void encodeBits(c10::ArrayRef<float> source, uint8_t* __restrict groupBytes, const Group& group) {
     const int64_t* columns = group.columns.data();
     for (int64_t byte = 0; byte * 8 < group.numColumns; ++byte) {
         uint8_t packed = 0;
@@ -194,19 +217,18 @@ inline void encodeBits(const float* __restrict source, uint8_t* __restrict group
     }
 }
 
-// Folds one row into the per-column accumulators of a block. The accumulators are function parameters so that
-// __restrict applies and the loop vectorizes without runtime alias checks.
-inline void scanRow(const float* __restrict values,
+// Folds one row into the per-column accumulators of a block. The accumulators are written through __restrict function
+// parameters, so the loop vectorizes without runtime alias checks.
+inline void scanRow(c10::ArrayRef<float> values,
                     float* __restrict minimum,
                     float* __restrict maximum,
                     int32_t* __restrict notIntegral,
                     int32_t* __restrict negativeZero,
-                    int32_t* __restrict hasNan,
-                    int64_t width) {
+                    int32_t* __restrict hasNan) {
+    const auto width = static_cast<int64_t>(values.size());
     for (int64_t column = 0; column < width; ++column) {
         const float value = values[column];
-        uint32_t bits;
-        std::memcpy(&bits, &value, sizeof(bits));
+        const auto bits = c10::bit_cast<uint32_t>(value);
         minimum[column] = value < minimum[column] ? value : minimum[column];
         maximum[column] = value > maximum[column] ? value : maximum[column];
         // value == floor(value) without floor (which needs SSE4.1): a magnitude of at least 2**23 is
@@ -216,8 +238,7 @@ inline void scanRow(const float* __restrict values,
         const float magnitude = std::fabs(value);
         // value if its magnitude is below 2**23, else 0, as a bit mask (a ternary here stops vectorization).
         const uint32_t smallBits = bits & (0U - static_cast<uint32_t>(magnitude < kAllWholeMagnitude));
-        float small;
-        std::memcpy(&small, &smallBits, sizeof(small));
+        const auto small = c10::bit_cast<float>(smallBits);
         const int32_t whole = static_cast<int32_t>(magnitude >= kAllWholeMagnitude) |
                               static_cast<int32_t>(static_cast<float>(static_cast<int32_t>(small)) == value);
         notIntegral[column] |= whole ^ 1;
@@ -254,13 +275,12 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> losslessC
         negativeZero[block].assign(width, 0);
         hasNan[block].assign(width, 0);
         for (int64_t row = rowBegin; row < rowEnd; ++row) {
-            scanRow(data + row * rowStride,
+            scanRow(c10::ArrayRef<float>(data + row * rowStride, width),
                     minimum[block].data(),
                     maximum[block].data(),
                     notIntegral[block].data(),
                     negativeZero[block].data(),
-                    hasNan[block].data(),
-                    width);
+                    hasNan[block].data());
         }
     });
 
@@ -352,7 +372,7 @@ void losslessEncode(const torch::Tensor& features,
     const int64_t numRows = features.size(0);
     runRowBlocks(numRows, numRowBlocks(numRows), [&](int64_t /*block*/, int64_t rowBegin, int64_t rowEnd) {
         for (int64_t row = rowBegin; row < rowEnd; ++row) {
-            const float* source = featureData + row * featureStride;
+            const c10::ArrayRef<float> source(featureData + row * featureStride, features.size(1));
             uint8_t* rowBytes = outData + row * outStride;
             for (const Group& group : parsedGroups) {
                 uint8_t* groupBytes = rowBytes + group.byteOffset;
