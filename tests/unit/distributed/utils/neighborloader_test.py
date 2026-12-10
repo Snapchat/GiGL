@@ -6,6 +6,7 @@ from parameterized import param, parameterized
 from torch_geometric.data import Data, HeteroData
 from torch_geometric.typing import EdgeType
 
+from gigl.common.utils.feature_quantization.lossless import FeatureCodec
 from gigl.distributed.sampler import (
     EDGE_PACKED_FEATURES_METADATA_KEY,
     NEGATIVE_LABEL_METADATA_KEY,
@@ -216,6 +217,32 @@ class LoaderUtilsTest(TestCase):
                     )
                 },
             )
+
+    def test_materialize_quantized_node_features_decodes_lossless_columns_in_place(
+        self,
+    ) -> None:
+        # Logical columns 0 and 2 are ids stored losslessly; column 1 stays raw.
+        codec = FeatureCodec(("int16", "bit"))
+        lossless = torch.tensor([[-300.0, 1.0], [7.0, 0.0]])
+        data = Data(x=torch.tensor([[0.5], [-2.5]]))
+        metadata = {NODE_PACKED_FEATURES_METADATA_KEY: codec.encode(lossless)}
+
+        materialized_data, remaining_metadata = materialize_quantized_node_features(
+            data=data,
+            metadata=metadata,
+            node_quantization_metadata=FeatureQuantizationMetadata(
+                bits=None,
+                feature_dim=3,
+                lossless_feature_indices=(0, 2),
+                lossless_column_encodings=codec.column_encodings,
+            ),
+        )
+
+        self.assert_tensor_equality(
+            materialized_data.x,
+            torch.tensor([[-300.0, 0.5, 1.0], [7.0, -2.5, 0.0]]),
+        )
+        self.assertEqual(remaining_metadata, {})
 
     def test_materialize_quantized_node_features_rejects_raw_width_mismatch(
         self,

@@ -1,9 +1,14 @@
+import unittest
+
 import numpy as np
 import torch
 
 from gigl.common.utils.feature_quantization.lossless import FeatureCodec
 from gigl.common.utils.feature_quantization.numpy_ops import quantize_ndarray
-from gigl.common.utils.feature_quantization.torch_ops import dequantize_torch_tensor
+from gigl.common.utils.feature_quantization.torch_ops import (
+    dequantize_torch_tensor,
+    materialize_lossless_on_cpu,
+)
 from gigl.types.graph import FeatureQuantizationMetadata
 from tests.test_assets.test_case import TestCase
 
@@ -341,4 +346,134 @@ class TorchFeatureQuantizationOpsTest(TestCase):
                 packed.reshape(3, 0, metadata.packed_feature_dim), metadata=metadata
             ).shape,
             (3, 0, 2),
+        )
+
+
+def _lossless_metadata_and_rows(
+    num_rows: int,
+) -> tuple[FeatureQuantizationMetadata, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Six logical columns: ids at 0, 2, 3 and 5 stored losslessly, real values at 1 and 4 left raw.
+
+    Returns the metadata, the packed lossless rows, the raw matrix and the expected ``[N, 6]`` features.
+    """
+    generator = torch.Generator().manual_seed(num_rows)
+    features = torch.stack(
+        [
+            torch.randint(-1, 255, (num_rows,), generator=generator).float(),
+            torch.randn(num_rows, generator=generator),
+            torch.randint(0, 2, (num_rows,), generator=generator).float(),
+            torch.randint(-32768, 32768, (num_rows,), generator=generator).float(),
+            torch.randn(num_rows, generator=generator),
+            torch.randint(-(2**20), 2**20, (num_rows,), generator=generator).float(),
+        ],
+        dim=1,
+    )
+    if num_rows:
+        # Raw columns are copied bit for bit, including -0.0 and NaN.
+        features[0, 1] = -0.0
+        features[-1, 4] = float("nan")
+    lossless_columns = (0, 2, 3, 5)
+    codec = FeatureCodec(("uint8_bias1", "bit", "int16", "int32"))
+    metadata = FeatureQuantizationMetadata(
+        bits=None,
+        feature_dim=6,
+        lossless_feature_indices=lossless_columns,
+        lossless_column_encodings=codec.column_encodings,
+    )
+    packed = codec.encode(features[:, list(lossless_columns)])
+    raw = features[:, [1, 4]].contiguous()
+    return metadata, packed, raw, features
+
+
+def _materialize_by_decode_and_scatter(
+    packed: torch.Tensor, raw: torch.Tensor, metadata: FeatureQuantizationMetadata
+) -> torch.Tensor:
+    decoded = dequantize_torch_tensor(packed, metadata=metadata)
+    materialized = torch.empty(packed.size(0), metadata.feature_dim)
+    indices = metadata.scatter_index_tensors(materialized.device)
+    materialized[:, indices.quantized] = decoded
+    materialized[:, indices.raw] = raw
+    return materialized
+
+
+class MaterializeLosslessOnCpuTest(TestCase):
+    def test_matches_decode_and_scatter_bit_for_bit(self) -> None:
+        for num_rows in (1, 7, 3000):
+            metadata, packed, raw, features = _lossless_metadata_and_rows(num_rows)
+
+            materialized = materialize_lossless_on_cpu(packed, raw, metadata)
+
+            assert materialized is not None
+            expected = _materialize_by_decode_and_scatter(packed, raw, metadata)
+            self.assertTrue(
+                torch.equal(materialized.view(torch.int32), expected.view(torch.int32))
+            )
+            self.assertTrue(
+                torch.equal(materialized.view(torch.int32), features.view(torch.int32))
+            )
+
+    def test_zero_rows_give_an_empty_matrix(self) -> None:
+        metadata, packed, raw, _ = _lossless_metadata_and_rows(0)
+
+        materialized = materialize_lossless_on_cpu(packed, raw, metadata)
+
+        assert materialized is not None
+        self.assertEqual(materialized.shape, (0, 6))
+
+    def test_rows_that_start_off_a_four_byte_boundary_are_copied_first(self) -> None:
+        metadata, packed, raw, features = _lossless_metadata_and_rows(50)
+        buffer = torch.zeros(packed.numel() + 1, dtype=torch.uint8)
+        shifted = buffer[1:].view(packed.shape)
+        shifted.copy_(packed)
+        self.assertEqual(shifted.data_ptr() % 4, 1)
+
+        materialized = materialize_lossless_on_cpu(shifted, raw, metadata)
+
+        assert materialized is not None
+        self.assertTrue(
+            torch.equal(materialized.view(torch.int32), features.view(torch.int32))
+        )
+
+    def test_returns_none_when_the_native_path_does_not_apply(self) -> None:
+        metadata, packed, raw, _ = _lossless_metadata_and_rows(4)
+        self.assertIsNone(materialize_lossless_on_cpu(packed, raw.double(), metadata))
+
+        quantized_and_lossless = FeatureQuantizationMetadata(
+            bits=2,
+            feature_dim=3,
+            quantized_feature_indices=(0,),
+            clip_min=0.0,
+            clip_max=3.0,
+            lossless_feature_indices=(1,),
+            lossless_column_encodings=("int8",),
+        )
+        self.assertIsNone(
+            materialize_lossless_on_cpu(
+                torch.zeros(
+                    4, quantized_and_lossless.packed_feature_dim, dtype=torch.uint8
+                ),
+                torch.zeros(4, 1),
+                quantized_and_lossless,
+            )
+        )
+
+        bfloat16_metadata = FeatureQuantizationMetadata(
+            bits=None,
+            feature_dim=1,
+            lossless_feature_indices=(0,),
+            lossless_column_encodings=("bfloat16",),
+        )
+        self.assertIsNone(
+            materialize_lossless_on_cpu(
+                torch.zeros(4, bfloat16_metadata.packed_feature_dim, dtype=torch.uint8),
+                torch.zeros(4, 0),
+                bfloat16_metadata,
+            )
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "Requires a CUDA device")
+    def test_returns_none_for_cuda_tensors(self) -> None:
+        metadata, packed, raw, _ = _lossless_metadata_and_rows(4)
+        self.assertIsNone(
+            materialize_lossless_on_cpu(packed.cuda(), raw.cuda(), metadata)
         )

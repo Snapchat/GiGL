@@ -15,7 +15,10 @@ from torch_geometric.data.storage import EdgeStorage, NodeStorage
 from torch_geometric.typing import EdgeType, NodeType
 
 from gigl.common.logger import Logger
-from gigl.common.utils.feature_quantization.torch_ops import dequantize_torch_tensor
+from gigl.common.utils.feature_quantization.torch_ops import (
+    dequantize_torch_tensor,
+    materialize_lossless_on_cpu,
+)
 from gigl.distributed.sampler import (
     EDGE_PACKED_FEATURES_METADATA_KEY,
     NODE_PACKED_FEATURES_METADATA_KEY,
@@ -363,10 +366,21 @@ def _materialize_quantized_features(
         ValueError: If the raw feature columns have an unexpected dimension.
             Sidecar-only types arrive with a zero-column raw matrix.
     """
+    raw_features = getattr(store, feature_attribute)
+    if raw_features.size(1) != quantization_metadata.raw_feature_dim:
+        raise ValueError(
+            f"Expected {quantization_metadata.raw_feature_dim} raw features before dequantization, got {raw_features.size(1)}"
+        )
+    # On the CPU, decode straight into the final matrix instead of decoding and then scattering columns.
+    fused = materialize_lossless_on_cpu(
+        packed_features, raw_features, quantization_metadata
+    )
+    if fused is not None:
+        setattr(store, feature_attribute, fused)
+        return
     dequantized = dequantize_torch_tensor(
         packed_features, metadata=quantization_metadata
     )
-    raw_features = getattr(store, feature_attribute)
     materialized_features = dequantized.new_empty(
         (dequantized.size(0), quantization_metadata.feature_dim)
     )
@@ -374,11 +388,6 @@ def _materialize_quantized_features(
         quantization_metadata.scatter_index_tensors(materialized_features.device)
     )
     materialized_features[:, scatter_idx.quantized] = dequantized
-
-    if raw_features.size(1) != quantization_metadata.raw_feature_dim:
-        raise ValueError(
-            f"Expected {quantization_metadata.raw_feature_dim} raw features before dequantization, got {raw_features.size(1)}"
-        )
     materialized_features[:, scatter_idx.raw] = raw_features
     setattr(store, feature_attribute, materialized_features)
 
