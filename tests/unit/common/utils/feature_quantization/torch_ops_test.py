@@ -321,3 +321,24 @@ class TorchFeatureQuantizationOpsTest(TestCase):
         )
         self.assertEqual(decoded.shape, (4, 0))
         self.assertEqual(decoded.dtype, torch.float32)
+
+    def test_dequantize_torch_tensor_decodes_zero_lossless_rows(self) -> None:
+        codec = FeatureCodec(("int8", "bit"))
+        metadata = FeatureQuantizationMetadata(
+            bits=None,
+            feature_dim=2,
+            lossless_feature_indices=(0, 1),
+            lossless_column_encodings=codec.column_encodings,
+        )
+        packed = torch.zeros(0, metadata.packed_feature_dim, dtype=torch.uint8)
+
+        decoded = dequantize_torch_tensor(packed, metadata=metadata)
+
+        self.assertEqual(decoded.shape, (0, 2))
+        self.assertEqual(decoded.dtype, torch.float32)
+        self.assertEqual(
+            dequantize_torch_tensor(
+                packed.reshape(3, 0, metadata.packed_feature_dim), metadata=metadata
+            ).shape,
+            (3, 0, 2),
+        )

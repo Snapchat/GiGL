@@ -42,7 +42,7 @@ def dequantize_torch_tensor(
         regions.append(
             lossless_codec.decode(
                 lossless_rows.reshape(-1, lossless_rows.size(-1))
-            ).reshape(*leading_shape, -1)
+            ).reshape(*leading_shape, lossless_codec.num_columns)
         )
     if not regions:
         return packed_features.new_zeros(
