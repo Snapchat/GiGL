@@ -693,3 +693,33 @@ def reverse_edge_type(edge_type: _EdgeType) -> _EdgeType:
             edge_type[1],
             edge_type[0],
         )  # ty: ignore[invalid-return-type]
+
+
+def entity_type_key(entity_type: Union[str, tuple[str, str, str]]) -> str:
+    """An unambiguous string key of a node or edge type: each name prefixed by its length.
+
+    A length prefix keeps two different types from sharing a key, whatever characters their names contain.
+
+    Every key contains ``:``, so a key without one cannot equal any type's key.
+
+    Example:
+        >>> entity_type_key("user")
+        '4:user'
+        >>> entity_type_key(("user", "to", "story"))
+        '4:user2:to5:story'
+        >>> entity_type_key(("a-b", "c", "d")) == entity_type_key(("a", "b-c", "d"))
+        False
+
+    Args:
+        entity_type (Union[str, tuple[str, str, str]]): A node type, or an edge type as a GiGL ``EdgeType`` or a
+            plain tuple.
+
+    Returns:
+        str: The key.
+    """
+    names: list[str] = []
+    if isinstance(entity_type, str):
+        names.append(entity_type)
+    else:
+        names.extend(entity_type)
+    return "".join(f"{len(name)}:{name}" for name in names)
