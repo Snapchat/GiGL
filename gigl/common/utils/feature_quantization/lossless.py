@@ -30,6 +30,11 @@ Which columns are stored as narrow integers is inferred from the data: ``ColumnS
 integral, does not fit any integer encoding, or holds a ``-0.0`` stays float32 (``encode`` itself writes ``-0.0`` as ``0``
 in an integer encoding). A codec from ``from_stats`` is therefore lossless and bit-exact for the data it was built from.
 
+On the CPU, the scan, ``encode(validate=False)`` and ``decode`` of float32 data run in single-pass native kernels
+(``gigl_core.lossless_codec``, parallel over row blocks with ``torch.get_num_threads()`` threads). Every other case,
+including tensors on a GPU, ``bfloat16`` columns and ``encode(validate=True)``, uses the torch implementation. Both give
+bit-identical results.
+
 Example:
     Declare the codec of a node type with five columns: an ``int16`` id, an ``int8`` id, a
     ``uint8_bias1`` id, an ``int32`` id and a 0/1 ``bit`` column.
@@ -67,9 +72,10 @@ Example:
 
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Final, Iterable, NamedTuple, Optional
+from typing import Final, Iterable, NamedTuple, Optional, Sequence
 
 import torch
+from gigl_core import lossless_codec as _native
 from jaxtyping import Bool, Float, Float32, Float64, Shaped, UInt8
 
 
@@ -105,6 +111,17 @@ _INTEGER_ENCODINGS_NARROWEST_FIRST: Final[tuple[str, ...]] = (
     "int16",
     "int32",
 )
+# Encoding codes of the native kernels (gigl-core/core/features/lossless_codec.h). ``bfloat16`` has none,
+# so a codec with a ``bfloat16`` column always uses the torch implementation.
+_NATIVE_ENCODING_CODES: Final[dict[str, int]] = {
+    "float32": 0,
+    "int32": 1,
+    "int16": 2,
+    "int8": 3,
+    "uint8": 4,
+    "uint8_bias1": 5,
+    "bit": 6,
+}
 # A chunk and its temporaries should fit in CPU cache. A 65536-row chunk of a 512-column float32
 # matrix is 128 MiB, which made every scan step stream through main memory; a sweep showed
 # about 2x faster scans at 1 thread with chunks of this size.
@@ -135,6 +152,72 @@ def narrowest_integer_encoding(low: float, high: float) -> Optional[str]:
         if encoding_low <= low and high <= encoding_high:
             return encoding
     return None
+
+
+def is_native_float_matrix(features: torch.Tensor) -> bool:
+    """Whether the native kernels can read ``features`` in place.
+
+    Example:
+        >>> is_native_float_matrix(torch.zeros(2, 3)), is_native_float_matrix(torch.zeros(2, 3).t())
+        (True, False)
+
+    Args:
+        features: Any tensor.
+
+    Returns:
+        True for a float32 ``[N, D]`` CPU matrix with unit column stride; False otherwise, for example on a GPU.
+    """
+    return (
+        features.device.type == "cpu"
+        and features.dtype == torch.float32
+        and features.dim() == 2
+        and (features.shape[1] <= 1 or features.stride(1) == 1)
+    )
+
+
+def aligned_byte_rows(rows: torch.Tensor) -> torch.Tensor:
+    """``rows`` itself, or a contiguous copy if the native kernels cannot read it in place.
+
+    The kernels read 2- and 4-byte groups in place, so they need unit column stride, a row stride that is a multiple of
+    four, and a 4-byte aligned start.
+
+    A view at an odd offset of a shared buffer can break the last one even when ``storage_offset`` is aligned.
+
+    Args:
+        rows: A ``uint8`` ``[N, W]`` matrix of packed rows.
+
+    Returns:
+        ``rows``, or a contiguous copy of it.
+    """
+    if (
+        rows.data_ptr() % 4
+        or (rows.size(0) > 1 and rows.stride(0) % 4)
+        or (rows.size(1) > 1 and rows.stride(1) != 1)
+    ):
+        return rows.clone(memory_format=torch.contiguous_format)
+    return rows
+
+
+def column_runs(columns: Sequence[int]) -> torch.Tensor:
+    """Runs of consecutive ``columns`` as the native kernels take them.
+
+    Example:
+        >>> column_runs([4, 5, 6, 9]).tolist()
+        [[4, 0, 3], [9, 3, 1]]
+
+    Args:
+        columns: Matrix column of each position.
+
+    Returns:
+        An int64 ``[num_runs, 3]`` tensor of (first column, first position in ``columns``, length).
+    """
+    runs: list[list[int]] = []
+    for position, column in enumerate(columns):
+        if runs and runs[-1][0] + runs[-1][2] == column:
+            runs[-1][2] += 1
+        else:
+            runs.append([column, position, 1])
+    return torch.tensor(runs, dtype=torch.long).reshape(-1, 3)
 
 
 class _ColumnRun(NamedTuple):
@@ -183,12 +266,34 @@ class ColumnStats:
     def from_features(
         cls, features: Float[torch.Tensor, "rows features_dim"]
     ) -> "ColumnStats":
-        """Scans ``features`` in row chunks, in its own dtype, so the scan needs no full-size temporaries."""
+        """Scans ``features`` for the per-column statistics.
+
+        A float32 CPU matrix with unit column stride is scanned in one pass by the native kernel
+        (``gigl_core.lossless_codec.column_stats``). Any other matrix, for example one on a GPU or of another float
+        dtype, is scanned by ``_from_features_torch``. Both give identical statistics.
+
+        Raises:
+            ValueError: If ``features`` is not a ``[N, D]`` matrix.
+        """
         if features.dim() != 2:
             raise ValueError(f"Expected a [N, D] matrix, got {tuple(features.shape)}")
+        if is_native_float_matrix(features):
+            return cls(*_native.column_stats(features))
+        return cls._from_features_torch(features)
+
+    @classmethod
+    def _from_features_torch(
+        cls, features: Float[torch.Tensor, "rows features_dim"]
+    ) -> "ColumnStats":
+        """Scans ``features`` with torch ops in row chunks, in its own dtype and on its own device.
+
+        The chunks need no full-size temporaries. The statistics are returned on the CPU, like the native scan's.
+        """
         stats = cls.empty(features.shape[1])
-        minimum, maximum = stats.minimum, stats.maximum
-        integral, has_negative_zero = stats.integral, stats.has_negative_zero
+        minimum = stats.minimum.to(features.device)
+        maximum = stats.maximum.to(features.device)
+        integral = stats.integral.to(features.device)
+        has_negative_zero = stats.has_negative_zero.to(features.device)
         rows_per_chunk = chunk_rows(features.shape[1], features.element_size())
         # -0.0 is the one value whose bit pattern is only the sign bit, which as a signed integer is its minimum.
         sign_bit_dtype = _SIGN_BIT_INTEGER_DTYPES.get(features.dtype)
@@ -204,7 +309,9 @@ class ColumnStats:
                 has_negative_zero |= (
                     chunk.view(sign_bit_dtype) == torch.iinfo(sign_bit_dtype).min
                 ).any(dim=0)
-        return cls(minimum, maximum, integral, has_negative_zero)
+        return cls(
+            minimum.cpu(), maximum.cpu(), integral.cpu(), has_negative_zero.cpu()
+        )
 
     @classmethod
     def merge(cls, stats: Iterable[Optional["ColumnStats"]]) -> "ColumnStats":
@@ -328,6 +435,39 @@ class FeatureCodec:
             offset += group.num_bytes
         return tuple(groups)
 
+    def native_groups(
+        self, columns: Optional[Sequence[int]] = None
+    ) -> Optional[list[tuple[int, int, torch.Tensor]]]:
+        """The layout as the native kernels take it, or ``None`` if a column has no native encoding (``bfloat16``).
+
+        Args:
+            columns: The matrix column of every codec column (``range(num_columns)`` if ``None``): the feature column
+                that encode reads, or the output column that decode writes.
+
+        Returns:
+            One ``(encoding code, byte offset, runs)`` per group, where ``runs`` is an int64 ``[num_runs, 3]`` tensor
+            of (matrix column, position in group, length) over runs of consecutive matrix columns.
+        """
+        native: list[tuple[int, int, torch.Tensor]] = []
+        for group in self._groups:
+            if group.encoding not in _NATIVE_ENCODING_CODES:
+                return None
+            matrix_columns = group.columns
+            if columns is not None:
+                matrix_columns = tuple(columns[column] for column in group.columns)
+            native.append(
+                (
+                    _NATIVE_ENCODING_CODES[group.encoding],
+                    group.byte_offset,
+                    column_runs(matrix_columns),
+                )
+            )
+        return native
+
+    @cached_property
+    def _identity_native_groups(self) -> Optional[list[tuple[int, int, torch.Tensor]]]:
+        return self.native_groups()
+
     @cached_property
     def row_bytes(self) -> int:
         """Bytes per packed row, padded up to a multiple of four."""
@@ -367,6 +507,24 @@ class FeatureCodec:
         out = torch.zeros(
             features.shape[0], self.row_bytes, dtype=torch.uint8, device=features.device
         )
+        native_groups = self._identity_native_groups
+        if (
+            not validate
+            and native_groups is not None
+            and is_native_float_matrix(features)
+        ):
+            _native.encode(features, out, 0, native_groups)
+        else:
+            self._encode_torch(features, out, validate)
+        return out
+
+    def _encode_torch(
+        self,
+        features: Float[torch.Tensor, "n _num_columns"],
+        out: UInt8[torch.Tensor, "n {self.row_bytes}"],
+        validate: bool,
+    ) -> None:
+        """Writes the packed rows of ``features`` into the zeroed ``out`` with torch ops, in row chunks."""
         rows_per_chunk = chunk_rows(features.shape[1], features.element_size())
         for start in range(0, features.shape[0], rows_per_chunk):
             chunk = features[start : start + rows_per_chunk]
@@ -391,7 +549,6 @@ class FeatureCodec:
                     start : start + chunk.shape[0],
                     group.byte_offset : group.byte_offset + group.num_bytes,
                 ] = stored
-        return out
 
     @staticmethod
     def _pack_bits(
@@ -450,6 +607,19 @@ class FeatureCodec:
         out = torch.empty(
             rows.shape[0], self.num_columns, dtype=torch.float32, device=rows.device
         )
+        native_groups = self._identity_native_groups
+        if rows.device.type == "cpu" and native_groups is not None:
+            _native.decode(aligned_byte_rows(rows), out, native_groups)
+        else:
+            self._decode_torch(rows, out)
+        return out
+
+    def _decode_torch(
+        self,
+        rows: UInt8[torch.Tensor, "n {self.row_bytes}"],
+        out: Float32[torch.Tensor, "n {self.num_columns}"],
+    ) -> None:
+        """Writes the float32 columns of ``rows`` into ``out`` with torch ops, one group at a time."""
         for group in self._groups:
             part = rows[:, group.byte_offset : group.byte_offset + group.num_bytes]
             if group.encoding == "bit":
@@ -462,4 +632,3 @@ class FeatureCodec:
                 out[:, first_column : first_column + length] = part[
                     :, first_position : first_position + length
                 ]
-        return out
