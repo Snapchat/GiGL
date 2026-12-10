@@ -14,7 +14,7 @@ permissions:
   # Needed for commenting on PRs
   pull-requests: 'write'
   issues: 'write'
-  # Needed for cancelling the run when a job fails
+  # Needed to dispatch cancel-ci-run.yml (and cancel the run) when a job fails
   actions: 'write'
 
 jobs:
@@ -47,10 +47,7 @@ jobs:
         github_run_id: ${{ github.run_id }}
     - name: Cancel the merge queue run on failure
       if: failure()
-      env:
-        GH_TOKEN: ${{ github.token }}
-        GH_REPO: ${{ github.repository }}
-      run: gh run cancel "${GITHUB_RUN_ID}"
+      uses: ./.github/actions/request-run-cancel
     - name: Cancel GCP resources from this run
       if: cancelled()
       uses: ./.github/actions/cancel-ci-gcp-resources
@@ -88,10 +85,7 @@ jobs:
         github_run_id: ${{ github.run_id }}
     - name: Cancel the merge queue run on failure
       if: failure()
-      env:
-        GH_TOKEN: ${{ github.token }}
-        GH_REPO: ${{ github.repository }}
-      run: gh run cancel "${GITHUB_RUN_ID}"
+      uses: ./.github/actions/request-run-cancel
     - name: Cancel GCP resources from this run
       if: cancelled()
       uses: ./.github/actions/cancel-ci-gcp-resources
@@ -116,10 +110,7 @@ jobs:
       run: make unit_test_cpp
     - name: Cancel the merge queue run on failure
       if: failure()
-      env:
-        GH_TOKEN: ${{ github.token }}
-        GH_REPO: ${{ github.repository }}
-      run: gh run cancel "${GITHUB_RUN_ID}"
+      uses: ./.github/actions/request-run-cancel
 
   ci-integration-test:
     if: github.event_name == 'merge_group'
@@ -143,10 +134,7 @@ jobs:
         github_run_id: ${{ github.run_id }}
     - name: Cancel the merge queue run on failure
       if: failure()
-      env:
-        GH_TOKEN: ${{ github.token }}
-        GH_REPO: ${{ github.repository }}
-      run: gh run cancel "${GITHUB_RUN_ID}"
+      uses: ./.github/actions/request-run-cancel
     - name: Cancel GCP resources from this run
       if: cancelled()
       uses: ./.github/actions/cancel-ci-gcp-resources
@@ -206,10 +194,7 @@ jobs:
         github_run_id: ${{ github.run_id }}
     - name: Cancel the merge queue run on failure
       if: failure()
-      env:
-        GH_TOKEN: ${{ github.token }}
-        GH_REPO: ${{ github.repository }}
-      run: gh run cancel "${GITHUB_RUN_ID}"
+      uses: ./.github/actions/request-run-cancel
     - name: Cancel GCP resources from this run
       if: cancelled()
       uses: ./.github/actions/cancel-ci-gcp-resources
@@ -265,7 +250,4 @@ jobs:
         make lint_test
     - name: Cancel the merge queue run on failure
       if: failure()
-      env:
-        GH_TOKEN: ${{ github.token }}
-        GH_REPO: ${{ github.repository }}
-      run: gh run cancel "${GITHUB_RUN_ID}"
+      uses: ./.github/actions/request-run-cancel

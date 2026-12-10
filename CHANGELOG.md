@@ -6,12 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Add `PPRSamplerOptions.traversal_options` (`PPRTraversalOptions`), which groups options that change how a
+  heterogeneous PPR walk moves, and its first option, `terminal_node_types`. It defaults to empty, which leaves sampling
+  unchanged. A terminal node type receives PPR mass but never propagates it: its nodes still appear as tokens with their
+  features, but their adjacency rows are never fetched, so a hub node type can be a one-hop token without becoming a
+  bridge between the nodes around it. Seed node types, including ABLP supervision node types, cannot be terminal by
+  @mkolodner-sc
+- PPR fetch rounds send one RPC per remote partition, carrying every edge type's frontier, instead of one RPC per edge
+  type and partition; about 1.6x faster end to end on graphs with many edge types. `GIGL_PPR_MERGE_EDGE_TYPE_RPCS=off`
+  restores one RPC per edge type. The sampling distribution is unchanged, and neighbors, counts and edge ids are
+  identical when `num_neighbors_per_hop` covers every frontier node's degree; below that, the random draws differ. With
+  the native neighbor lookup on, a request is a TorchScript RPC that runs the C++ lookup once per edge type; with
+  `GIGL_NATIVE_NEIGHBOR_LOOKUP=off` it is a Python callee that delegates to GLT's. Single-edge-type hops (k-hop
+  sampling, and PPR with merging off) send the same request with one edge type, so every remote one-hop lookup uses one
+  code path by @mkolodner-sc
+
 ### Changed
 
 - The CPU and CUDA images use jemalloc (`LD_PRELOAD` of the distro `libjemalloc2`, `MALLOC_CONF=background_thread:true`)
   instead of glibc malloc, so GLT sampler worker processes return freed memory to the OS rather than growing for the
   whole job. Set `LD_PRELOAD=` (empty) in the container environment to go back to glibc malloc. The Dataflow image is
   unchanged by @kmontemayor2-sc
+
+### Fixed
+
+- With `include_sampled_edges=True` and a binding `max_fetch_iterations`, a PPR anchor's relation edges no longer pick
+  up edges from a co-seeded ABLP positive whose node type differs from the anchor's (that positive runs its own walk).
+  Original edges are now extracted per seed-type walk and typed channel, and `ppr_is_expanded` keeps a node's channel
+  bit only if that walk and channel fetched the node's neighbor row and the row has at least one selected neighbor.
+  Without a fetch cap this also clears the bit for pushed nodes with no selected neighbors (for example degree-0 nodes).
+  Seeds of the same node type (an anchor and a same-type positive, or the anchors of one batch) share one walk and its
+  neighbor cache, so their relation edges and PPR scores can still depend on each other under a binding
+  `max_fetch_iterations` by @mkolodner-sc
 
 ## [0.4.0] - Nov 19, 2026
 
@@ -53,16 +81,33 @@ Some highlights:
   drops from ~7.25x one int64 edge array to ~3x by @dsaini2 in https://github.com/Snapchat/GiGL/pull/768
 - `GraphTransformerEncoder` runs supported configs on CUDA on packed tokens: k-hop sequences come from a fixed-shape
   layout (`gigl/transforms/static_khop.py`) and the layers run on one `[tokens, dim]` buffer with varlen attention
-  (`gigl/nn/packed_attention.py`), so there are no padding FLOPs. Supported configs use `khop` sequences, `anchor_only`
-  readout, relation modes `none`, no attention biases, `hop_distance` as the only anchor-based input, a head dim
-  divisible by 8, `hop_distance <= 4`, `attention_dropout_rate == 0`, and either value of `prioritize_hop_order`.
-  Everything else, CPU, and batches whose k-hop candidate set is too large keep the padded path; those batches are
-  counted and warned about on the 1st, 2nd, 4th, ... occurrence. Both paths give the same embeddings and gradients up to
-  float error, except that train-mode `dropout_rate` draws differ (same distribution). The packed path derives
-  `hop_distance` from the layout and ignores the batch attribute (it equals the directed `AddHeteroHopDistanceEncoding`
-  with the same sampling direction), but a batch that falls back to the padded path needs the attribute and raises
-  without it. A `khop` config now raises a `ValueError` at construction if its `hop_distance` embedding has
-  `hop_distance` or fewer entries by @kmontemayor2-sc
+  (`gigl/nn/packed_attention.py`), so there are no padding FLOPs. Supported configs use `khop` sequences with
+  `hop_distance <= 4`, or `ppr` sequences with `ppr_weight`, `ppr_relation_features` and sinusoidal sequence positions;
+  `anchor_only` or `anchor_neighbor_attention` readout (the default, so default-configured encoders now run packed on
+  CUDA), any `relation_attention_mode` (`none`, `edge_type_bilinear`, `edge_type_hgt`), any `relation_message_mode`, and
+  either value of `prioritize_hop_order`. PPR sequences come from the same builder as the padded path, so both paths see
+  the same tokens and the same `ppr_is_expanded` relation filter. Attention dropout in training runs SDPA per length
+  bucket (sequences sorted by length, buckets of 32/64/128/256 tokens) instead of the varlen kernel; outputs are
+  returned in anchor order. Anchor-relative attributes work as token inputs and as a per-key attention bias. Pairwise
+  attention biases, including the learned non-missing bias, are supported: they are built per length bucket (about a
+  third of the dense grid's cells on realistic batches) and run SDPA per bucket. At inference (no gradient), per-pair
+  biases run the varlen kernel once per length bucket with that bucket's bias, and a per-key-only bias runs the kernel
+  without widening the head dim. An attribute other than `hop_distance`, and every pairwise attention bias, is looked up
+  in its sparse CSR matrix, which reads a value back from the device and has data-dependent shapes; the PPR sequence
+  builder also reads values back. Such configs, and every `ppr` config, do not whole-encoder compile and have no fixed
+  host-sync count. Everything else, CPU, CUDA runs in a dtype other than float16, bfloat16 and float32, and batches
+  whose k-hop candidate set is too large keep the padded path; those batches are counted and warned about on the 1st,
+  2nd, 4th, ... occurrence. Both paths give the same embeddings and gradients up to float error, except that train-mode
+  `dropout_rate` and `attention_dropout_rate` draws differ (same distribution). Both paths read `hop_distance` from the
+  batch attribute. Without the attribute, a `khop` batch on the packed path derives it from the layout (it equals the
+  directed `AddHeteroHopDistanceEncoding` with the same sampling direction), but a batch that falls back to the padded
+  path raises. The relation message modes `edge_type_linear` and `edge_type_attention` aggregate per-relation messages
+  over the layout's edges with a fixed number of host syncs per forward, independent of the number of relations and
+  layers. With relation attention, each layer adds the per-edge relation scores to its own copy of the length-bucketed
+  per-pair bias and runs SDPA per bucket; the last `anchor_only` layer adds them to the per-key bias and runs the
+  kernel. The padded path's relation scoring no longer reads one host value per relation. A `khop` config now raises a
+  `ValueError` at construction if its `hop_distance` embedding has `hop_distance` or fewer entries. A `ppr` batch with
+  no anchors now returns an empty embedding on both the packed and padded paths instead of raising by @kmontemayor2-sc
 - Fetch every node or edge type that has features with one request per partition (`FusedFeatureStore` /
   `FusedDistFeature`), whether it has raw float features, packed quantized features, or both. Types with both stores
   used to need two requests per partition. The samplers register one feature lookup per entity kind instead of up to six
