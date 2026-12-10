@@ -78,7 +78,7 @@ void checkByteMatrix(const torch::Tensor& tensor, const char* name) {
 }
 
 struct Run {
-    int64_t column;   // feature column (encode) or output column (decode)
+    int64_t column;   // feature column
     int64_t position; // position within the group
     int64_t length;
 };
@@ -181,40 +181,6 @@ inline void encodeBits(const float* __restrict source, uint8_t* __restrict group
             packed |= static_cast<uint8_t>(static_cast<uint8_t>(source[columns[byte * 8 + bit]]) << bit);
         }
         groupBytes[byte] = packed;
-    }
-}
-
-template<typename Stored, int bias>
-inline void decodeRuns(const uint8_t* __restrict groupBytes, float* __restrict destination, const Group& group) {
-    const auto* source = reinterpret_cast<const Stored*>(groupBytes);
-    if (!group.byRuns) {
-        const int64_t* columns = group.columns.data();
-        for (int64_t k = 0; k < group.numColumns; ++k) {
-            if constexpr (bias == 0) {
-                destination[columns[k]] = static_cast<float>(source[k]);
-            } else {
-                destination[columns[k]] = static_cast<float>(source[k]) - static_cast<float>(bias);
-            }
-        }
-        return;
-    }
-    for (const Run& run : group.runs) {
-        const Stored* from = source + run.position;
-        float* to = destination + run.column;
-        for (int64_t k = 0; k < run.length; ++k) {
-            if constexpr (bias == 0) {
-                to[k] = static_cast<float>(from[k]);
-            } else {
-                to[k] = static_cast<float>(from[k]) - static_cast<float>(bias);
-            }
-        }
-    }
-}
-
-inline void decodeBits(const uint8_t* __restrict groupBytes, float* __restrict destination, const Group& group) {
-    const int64_t* columns = group.columns.data();
-    for (int64_t position = 0; position < group.numColumns; ++position) {
-        destination[columns[position]] = static_cast<float>((groupBytes[position >> 3] >> (position & 7)) & 1);
     }
 }
 
@@ -388,53 +354,6 @@ void losslessEncode(const torch::Tensor& features,
                 float* remainingRow = remainingData + row * remainingStride;
                 for (const Run& run : parsedRemaining) {
                     std::memcpy(remainingRow + run.position, source + run.column, sizeof(float) * run.length);
-                }
-            }
-        }
-    });
-}
-
-void losslessDecode(const torch::Tensor& rows, const torch::Tensor& out, const std::vector<LosslessGroup>& groups) {
-    checkByteMatrix(rows, "rows");
-    checkFloatMatrix(out, "out");
-    if (out.size(0) != rows.size(0)) {
-        throw std::invalid_argument("out must have the rows of rows");
-    }
-    const std::vector<Group> parsedGroups = toGroups(groups, out.size(1), rows.size(1));
-    const auto* rowData = rows.data_ptr<uint8_t>();
-    const int64_t rowStride = rows.stride(0);
-    auto* outData = out.data_ptr<float>();
-    const int64_t outStride = out.stride(0);
-
-    const int64_t numRows = rows.size(0);
-    runRowBlocks(numRows, numRowBlocks(numRows), [&](int64_t /*block*/, int64_t rowBegin, int64_t rowEnd) {
-        for (int64_t row = rowBegin; row < rowEnd; ++row) {
-            const uint8_t* rowBytes = rowData + row * rowStride;
-            float* destination = outData + row * outStride;
-            for (const Group& group : parsedGroups) {
-                const uint8_t* groupBytes = rowBytes + group.byteOffset;
-                switch (group.encoding) {
-                    case LosslessEncoding::Float32:
-                        decodeRuns<float, 0>(groupBytes, destination, group);
-                        break;
-                    case LosslessEncoding::Int32:
-                        decodeRuns<int32_t, 0>(groupBytes, destination, group);
-                        break;
-                    case LosslessEncoding::Int16:
-                        decodeRuns<int16_t, 0>(groupBytes, destination, group);
-                        break;
-                    case LosslessEncoding::Int8:
-                        decodeRuns<int8_t, 0>(groupBytes, destination, group);
-                        break;
-                    case LosslessEncoding::Uint8:
-                        decodeRuns<uint8_t, 0>(groupBytes, destination, group);
-                        break;
-                    case LosslessEncoding::Uint8Bias1:
-                        decodeRuns<uint8_t, 1>(groupBytes, destination, group);
-                        break;
-                    case LosslessEncoding::Bit:
-                        decodeBits(groupBytes, destination, group);
-                        break;
                 }
             }
         }

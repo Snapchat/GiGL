@@ -37,9 +37,7 @@ from gigl.common.logger import Logger
 from gigl.common.utils.feature_quantization.lossless import (
     ColumnStats,
     FeatureCodec,
-    chunk_rows,
     column_runs,
-    is_native_float_matrix,
 )
 from gigl.types.graph import FeatureQuantizationMetadata
 
@@ -108,8 +106,8 @@ def _compress_lossless_columns(
     Peak host memory is the input raw matrix, plus the remaining raw columns, plus the packed sidecar; the encode needs no
     other full-size temporary. The input matrix can be released once the caller drops it.
 
-    A float32 CPU matrix is encoded by one native pass (``gigl_core.lossless_codec.encode``) that writes the packed
-    columns and the remaining raw columns together. Any other matrix is encoded with torch ops in row chunks.
+    The encode is one native pass (``gigl_core.lossless_codec.encode``) that writes the packed columns and the remaining
+    raw columns together, so ``features`` must be a float32 CPU matrix with unit column stride.
 
     Args:
         features: Raw float matrix ``[N, raw_dim]`` holding every column that is not already quantized; ``None`` if
@@ -125,7 +123,8 @@ def _compress_lossless_columns(
         The remaining raw matrix (``None`` if empty), the new sidecar and the metadata describing it.
 
     Raises:
-        ValueError: If the metadata already has a lossless region, or ``stats`` does not match the raw column count.
+        ValueError: If the metadata already has a lossless region, or ``stats`` does not match the raw column count,
+            or ``features`` is not a float32 CPU matrix with unit column stride.
     """
     if metadata is not None and metadata.lossless_feature_indices:
         raise ValueError("The features already have a lossless region")
@@ -193,12 +192,7 @@ def _compress_lossless_columns(
     if quantized_features is not None:
         packed[:, : quantized_features.shape[1]] = quantized_features
     remaining: Optional[torch.Tensor] = None
-    native_groups = region.native_groups(moved_positions)
-    if (
-        features is not None
-        and native_groups is not None
-        and is_native_float_matrix(features)
-    ):
+    if features is not None:
         # One pass over the rows writes both the packed columns and the remaining raw columns. The stats the codec
         # was built from already prove every value fits, so there is no encode-time check.
         remaining_runs: Optional[torch.Tensor] = None
@@ -209,21 +203,10 @@ def _compress_lossless_columns(
             features,
             packed,
             new_metadata.lossless_byte_offset,
-            native_groups,
+            region.native_groups(moved_positions),
             remaining,
             remaining_runs,
         )
-    elif features is not None:
-        offset = new_metadata.lossless_byte_offset
-        rows_per_chunk = chunk_rows(features.shape[1], features.element_size())
-        for start in range(0, num_rows, rows_per_chunk):
-            chunk = features[start : start + rows_per_chunk][:, moved_positions]
-            # The stats the codec was built from already prove every value fits, so skip the encode-time check.
-            packed[start : start + chunk.shape[0], offset:] = region.encode(
-                chunk, validate=False
-            )
-        if remaining_positions:
-            remaining = features[:, remaining_positions]
     logger.info(
         f"{name}: bytes per row {bytes_before} -> {bytes_after} "
         f"({len(moved_positions)} of {num_raw_columns} raw columns compressed)"
@@ -311,8 +294,8 @@ def compress_loaded_features(
         (single values for homogeneous graphs, dicts for heterogeneous graphs, None if empty).
 
     Raises:
-        ValueError: If ``GIGL_FEATURE_COMPRESSION`` holds an unknown value, a homogeneous input is a mapping, or a
-            heterogeneous input is a single value.
+        ValueError: If ``GIGL_FEATURE_COMPRESSION`` holds an unknown value, a homogeneous input is a mapping, a
+            heterogeneous input is a single value, or a raw matrix is not a float32 CPU matrix with unit column stride.
     """
     feature_compression = resolve_feature_compression()
     if feature_compression == FeatureCompression.OFF:

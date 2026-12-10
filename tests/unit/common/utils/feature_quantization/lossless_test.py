@@ -237,28 +237,7 @@ class FeatureCodecTest(TestCase):
         for part in (features, other_rank):
             self.assertTrue(_same_bits(merged.decode(merged.encode(part)), part))
 
-    def test_float64_columns_are_checked_in_float64(self) -> None:
-        # 2**24 + 1 is a whole number only in float64; as float32 it would round to 2**24.
-        ids = torch.tensor(
-            [[16777217.0, 1.0], [-3.0, 1.0 + 2.0**-40]], dtype=torch.float64
-        )
-        stats = ColumnStats.from_features(ids)
-        self.assertEqual(stats.integral.tolist(), [True, False])
-        self.assertEqual(
-            FeatureCodec.from_stats(stats).column_encodings, ("int32", "float32")
-        )
-
-    @parameterized.expand(
-        [
-            ("float32", torch.float32),
-            ("float64", torch.float64),
-            ("float16", torch.float16),
-            ("bfloat16", torch.bfloat16),
-        ]
-    )
-    def test_stats_report_extremes_integrality_and_negative_zero(
-        self, _: str, dtype: torch.dtype
-    ) -> None:
+    def test_stats_report_extremes_integrality_and_negative_zero(self) -> None:
         # Columns: whole numbers, a -0.0 among zeros, a fraction, a NaN, and only +0.0.
         nan = float("nan")
         features = torch.tensor(
@@ -267,7 +246,7 @@ class FeatureCodecTest(TestCase):
                 [7.0, -0.0, 2.0, nan, 0.0],
                 [2.0, 0.0, -1.0, 4.0, 0.0],
             ],
-            dtype=dtype,
+            dtype=torch.float32,
         )
         stats = ColumnStats.from_features(features)
         for column, (low, high) in {

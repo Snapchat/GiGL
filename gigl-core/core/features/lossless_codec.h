@@ -1,10 +1,9 @@
-// Single-pass CPU kernels for lossless feature compression: the column-statistics scan, the encode
-// into packed uint8 rows, and the decode back to float32.
+// Single-pass CPU kernels for lossless feature compression: the column-statistics scan and the encode
+// into packed uint8 rows.
 //
 // The layout (which columns go to which byte offset as which encoding) is decided in Python by
 // gigl.common.utils.feature_quantization.lossless.FeatureCodec; these kernels only execute it, one pass
 // over the rows, split into row blocks that run on one thread each, up to torch.get_num_threads() threads.
-// Results are bit-identical to the torch implementation in lossless.py.
 
 #pragma once
 
@@ -48,9 +47,5 @@ void losslessEncode(const torch::Tensor& features,
                     const std::vector<LosslessGroup>& groups,
                     const std::optional<torch::Tensor>& remainingOut,
                     const std::optional<torch::Tensor>& remainingRuns);
-
-// Inverse of losslessEncode for one packed region: reads uint8 rows [N, W] and writes float32 into out [N, C].
-// For decode, a run is (output column, position in group, length).
-void losslessDecode(const torch::Tensor& rows, const torch::Tensor& out, const std::vector<LosslessGroup>& groups);
 
 } // namespace gigl

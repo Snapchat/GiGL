@@ -8,10 +8,10 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 using gigl::losslessColumnStats;
-using gigl::losslessDecode;
 using gigl::losslessEncode;
 using gigl::LosslessEncoding;
 using gigl::LosslessGroup;
@@ -47,7 +47,7 @@ uint32_t bitsOf(float value) {
     return bits;
 }
 
-// The definition the kernel must match: ColumnStats._from_features_torch in lossless.py.
+// The definition the kernel must match: plain per-column loop below.
 struct ReferenceStats {
     std::vector<double> minimum;
     std::vector<double> maximum;
@@ -179,13 +179,9 @@ TEST(LosslessEncodeTest, PacksTheModuleDocstringExampleByteForByte) {
     };
     const torch::Tensor contiguous = out.contiguous();
     EXPECT_EQ(std::vector<uint8_t>(contiguous.data_ptr<uint8_t>(), contiguous.data_ptr<uint8_t>() + 24), expected);
-
-    torch::Tensor decoded = torch::empty({2, 5}, torch::kFloat32);
-    losslessDecode(out, decoded, groups);
-    EXPECT_TRUE(torch::equal(decoded, features));
 }
 
-TEST(LosslessEncodeTest, RoundTripsEveryEncodingAtItsBoundsWithLongAndShortRuns) {
+TEST(LosslessEncodeTest, StoresEveryEncodingAtItsBoundsWithLongAndShortRuns) {
     // Column c of the input holds encoding c % 6 (interleaved, so every run has length 1) in the first layout, and
     // the same columns grouped by encoding (one run each) in the second.
     const int64_t numRows = 3000;
@@ -228,11 +224,26 @@ TEST(LosslessEncodeTest, RoundTripsEveryEncodingAtItsBoundsWithLongAndShortRuns)
                    interleavedGroups,
                    /*remainingOut=*/std::nullopt,
                    /*remainingRuns=*/std::nullopt);
-    torch::Tensor decoded = torch::empty_like(interleaved);
-    losslessDecode(packed, decoded, interleavedGroups);
-    torch::Tensor expected = interleaved.clone();
-    expected[2][0] = 0.0F;
-    EXPECT_TRUE(torch::equal(decoded.view(torch::kInt32), expected.view(torch::kInt32)));
+    // Column k = 0 of each group holds the lowest value in row 0 and the highest in row 1.
+    auto storedAt = [&](int64_t row, int64_t byteOffset, auto* typeTag) {
+        std::remove_pointer_t<decltype(typeTag)> value;
+        std::memcpy(&value, packed[row].data_ptr<uint8_t>() + byteOffset, sizeof(value));
+        return static_cast<int64_t>(value);
+    };
+    EXPECT_EQ(storedAt(0, 0, static_cast<int32_t*>(nullptr)), -2147483648LL);
+    EXPECT_EQ(storedAt(1, 0, static_cast<int32_t*>(nullptr)), 2147483520LL);
+    EXPECT_EQ(storedAt(0, 40, static_cast<int16_t*>(nullptr)), -32768);
+    EXPECT_EQ(storedAt(1, 40, static_cast<int16_t*>(nullptr)), 32767);
+    EXPECT_EQ(storedAt(0, 60, static_cast<int8_t*>(nullptr)), -128);
+    EXPECT_EQ(storedAt(1, 60, static_cast<int8_t*>(nullptr)), 127);
+    EXPECT_EQ(storedAt(0, 70, static_cast<uint8_t*>(nullptr)), 0);
+    EXPECT_EQ(storedAt(1, 70, static_cast<uint8_t*>(nullptr)), 255);
+    EXPECT_EQ(storedAt(0, 80, static_cast<uint8_t*>(nullptr)), 0); // -1 plus the bias of 1
+    EXPECT_EQ(storedAt(1, 80, static_cast<uint8_t*>(nullptr)), 255);
+    EXPECT_EQ(storedAt(0, 90, static_cast<uint8_t*>(nullptr)) & 1, 0);
+    EXPECT_EQ(storedAt(1, 90, static_cast<uint8_t*>(nullptr)) & 1, 1);
+    // -0.0 is written as 0 in an integer encoding.
+    EXPECT_EQ(storedAt(2, 0, static_cast<int32_t*>(nullptr)), 0);
 
     // The same data sorted by encoding gives one run per group and must give the same bytes.
     std::vector<int64_t> order;
@@ -306,28 +317,4 @@ TEST(LosslessEncodeTest, RejectsBadLayoutsAndUnalignedRows) {
                                 /*remainingOut=*/std::nullopt,
                                 /*remainingRuns=*/std::nullopt),
                  std::invalid_argument);
-
-    // Rows starting one byte into a buffer cannot be read as int16 or int32 in place.
-    torch::Tensor buffer = torch::zeros({17}, torch::kUInt8);
-    const torch::Tensor shifted = buffer.index({torch::indexing::Slice(1, 17)}).view({4, 4});
-    torch::Tensor decoded = torch::empty({4, 1}, torch::kFloat32);
-    const std::vector<LosslessGroup> oneInt8{group(LosslessEncoding::Int8, /*byteOffset=*/0, {0, 0, 1})};
-    EXPECT_THROW(losslessDecode(shifted, decoded, oneInt8), std::invalid_argument);
-}
-
-TEST(LosslessDecodeTest, WritesToArbitraryOutputColumnsOfAWiderMatrix) {
-    // Two int16 values decoded to columns 3 and 1 of a 4-column output, then a bit to column 0; column 2 untouched.
-    torch::Tensor rows = torch::zeros({1, 8}, torch::kUInt8);
-    rows[0][0] = 0xff; // int16 -1 at position 0
-    rows[0][1] = 0xff;
-    rows[0][2] = 0x05; // int16 5 at position 1
-    rows[0][4] = 0x02; // bit position 1 set
-    torch::Tensor out = torch::full({1, 4}, 9.0F, torch::kFloat32);
-    const std::vector<LosslessGroup> groups{group(LosslessEncoding::Int16, /*byteOffset=*/0, {3, 0, 1, 1, 1, 1}),
-                                            group(LosslessEncoding::Bit, /*byteOffset=*/4, {0, 1, 1})};
-    losslessDecode(rows, out, groups);
-    EXPECT_EQ(out[0][3].item<float>(), -1.0F);
-    EXPECT_EQ(out[0][1].item<float>(), 5.0F);
-    EXPECT_EQ(out[0][0].item<float>(), 1.0F);
-    EXPECT_EQ(out[0][2].item<float>(), 9.0F);
 }
