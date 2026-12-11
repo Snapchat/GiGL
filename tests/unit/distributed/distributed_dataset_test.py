@@ -146,6 +146,31 @@ class DistributedDatasetTestCase(TestCase):
         self.assertEqual(dataset.node_feature_info, expected_node_feature_info)
         self.assertEqual(dataset.edge_feature_info, expected_edge_feature_info)
 
+    def test_build_dataset_leaves_out_excluded_edge_types(self):
+        user = NodeType("user")
+        story = NodeType("story")
+        user_to_story = EdgeType(user, Relation("to"), story)
+        story_to_user = EdgeType(story, Relation("to"), user)
+        port = gigl.distributed.utils.get_free_port()
+        dataset = run_distributed_dataset(
+            rank=0,
+            world_size=self._world_size,
+            mocked_dataset_info=HETEROGENEOUS_TOY_GRAPH_NODE_ANCHOR_MOCKED_DATASET_INFO,
+            should_load_tensors_in_parallel=True,
+            _port=port,
+            excluded_edge_types=[story_to_user],
+        )
+
+        # The excluded edge type is never loaded; both node types and their features are.
+        assert isinstance(dataset.graph, Mapping)
+        self.assertEqual(set(dataset.graph.keys()), {user_to_story})
+        self.assertEqual(
+            dataset.edge_feature_info,
+            {user_to_story: FeatureInfo(dim=2, dtype=torch.float32)},
+        )
+        assert isinstance(dataset.node_ids, Mapping)
+        self.assertEqual(set(dataset.node_ids.keys()), {user, story})
+
     def test_build_and_split_dataset_homogeneous(self):
         port = gigl.distributed.utils.get_free_port()
         mocked_dataset_info = TOY_GRAPH_NODE_ANCHOR_MOCKED_DATASET_INFO
