@@ -14,6 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   features, but their adjacency rows are never fetched, so a hub node type can be a one-hop token without becoming a
   bridge between the nodes around it. Seed node types, including ABLP supervision node types, cannot be terminal by
   @mkolodner-sc
+- `build_dataset` and `build_dataset_from_task_config_uri` take an optional `process_group_timeout`
+  (`datetime.timedelta`) for the gloo process groups dataset building creates. `None` keeps torch's default. RPC
+  timeouts are unaffected by @mkolodner-sc
 - PPR fetch rounds send one RPC per remote partition, carrying every edge type's frontier, instead of one RPC per edge
   type and partition; about 1.6x faster end to end on graphs with many edge types. `GIGL_PPR_MERGE_EDGE_TYPE_RPCS=off`
   restores one RPC per edge type. The sampling distribution is unchanged, and neighbors, counts and edge ids are
