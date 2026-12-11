@@ -53,6 +53,60 @@ def _empty_rows(num_rows: int, sample: torch.Tensor) -> torch.Tensor:
     )
 
 
+def _copy_chunks_into(
+    chunks: list[tuple[torch.Tensor, ...]], destinations: dict[int, torch.Tensor]
+) -> None:
+    """Copies each chunk's tensors into ``destinations`` (keyed by tuple position), in chunk order, and empties ``chunks``.
+
+    ``chunks`` is mutated on purpose: each chunk is released as soon as it is copied, so the
+    destinations never coexist in RAM with every chunk the way ``torch.cat``'s results do.
+    """
+    first_position = next(iter(destinations))
+    chunks.reverse()
+    offset = 0
+    while chunks:
+        chunk = chunks.pop()
+        chunk_rows = chunk[first_position].shape[0]
+        for position, destination in destinations.items():
+            destination[offset : offset + chunk_rows] = chunk[position]
+        offset += chunk_rows
+        del chunk
+
+
+def _assemble_edge_feature_chunks(
+    chunks: list[tuple[torch.Tensor, ...]], tuple_positions: list[int]
+) -> dict[int, torch.Tensor]:
+    """Joins ``tuple_positions`` of the received edge chunks in chunk order, and empties ``chunks``.
+
+    Edge ids are assigned in arrival order, so the rows keep the chunk order.
+
+    Each result is allocated in its final home, a spill file or shared memory, so GLT's
+    ``share_memory_()`` on it later copies nothing.
+
+    Does nothing and returns an empty dict when ``tuple_positions`` is empty.
+
+    Args:
+        chunks: The received chunks. Emptied by this call unless ``tuple_positions`` is empty.
+        tuple_positions: Indices into each chunk tuple of the tensors to join.
+
+    Returns:
+        The joined tensor for each index in ``tuple_positions``, keyed by that index.
+    """
+    if not tuple_positions:
+        return {}
+    num_rows = sum(chunk[tuple_positions[0]].shape[0] for chunk in chunks)
+    destinations: dict[int, torch.Tensor] = {}
+    for position in tuple_positions:
+        sample = chunks[0][position]
+        destinations[position] = allocate_preshared(
+            (num_rows, *sample.shape[1:]), sample.dtype
+        )
+    # sample must go before the chunks are consumed, or it would keep the first chunk's tensor alive.
+    del sample
+    _copy_chunks_into(chunks, destinations)
+    return destinations
+
+
 def _scatter_chunks_into(
     chunks: list[tuple[torch.Tensor, ...]],
     destinations: dict[int, torch.Tensor],
@@ -1498,21 +1552,26 @@ class DistPartitioner:
                 ),
                 dim=0,
             )
-            partitioned_edge_features = (
-                torch.cat([r[feat_idx] for r in res_list])
-                if feat_idx is not None
-                else None
-            )
             partitioned_weights = (
                 torch.cat([r[weight_idx] for r in res_list])
                 if weight_idx is not None
                 else None
             )
-            partitioned_edge_packed_features = (
-                torch.cat([r[packed_feat_idx] for r in res_list])
-                if packed_feat_idx is not None
-                else None
+            # The edge index and weights are joined first, because this frees each chunk as soon as
+            # its features are written.
+            feature_positions: list[int] = []
+            for position in (feat_idx, packed_feat_idx):
+                if position is not None:
+                    feature_positions.append(position)
+            feature_destinations = _assemble_edge_feature_chunks(
+                res_list, feature_positions
             )
+            partitioned_edge_features = None
+            if feat_idx is not None:
+                partitioned_edge_features = feature_destinations[feat_idx]
+            partitioned_edge_packed_features = None
+            if packed_feat_idx is not None:
+                partitioned_edge_packed_features = feature_destinations[packed_feat_idx]
 
         res_list.clear()
         gc.collect()

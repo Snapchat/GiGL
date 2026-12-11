@@ -9,6 +9,8 @@ from parameterized import param, parameterized
 
 from gigl.distributed.dist_partitioner import (
     DistPartitioner,
+    _assemble_edge_feature_chunks,
+    _copy_chunks_into,
 )
 from gigl.utils.share_memory import is_disk_backed
 from tests.test_assets.test_case import TestCase
@@ -134,3 +136,51 @@ class PartitionAssemblyTest(TestCase):
             features, torch.arange(1000).float().unsqueeze(1).repeat(1, 3)
         )
         torch.testing.assert_close(labels, torch.arange(1000).unsqueeze(1))
+
+    def test_copy_chunks_into_keeps_chunk_order(self) -> None:
+        chunks = _received_chunks(num_nodes=1000, num_chunks=7, seed=5)
+        expected = {
+            field: torch.cat([chunk[field] for chunk in chunks]) for field in (0, 2)
+        }
+        destinations = {field: torch.empty_like(expected[field]) for field in (0, 2)}
+
+        _copy_chunks_into(chunks, destinations)
+
+        self.assertEqual(chunks, [])
+        for field, reference in expected.items():
+            torch.testing.assert_close(destinations[field], reference, rtol=0, atol=0)
+
+    @parameterized.expand(
+        [
+            param("in_shared_memory", spill=False),
+            param("on_disk", spill=True),
+        ]
+    )
+    def test_assemble_edge_feature_chunks_keeps_chunk_order(
+        self, _, spill: bool
+    ) -> None:
+        # Edge chunks are (features, packed features) here; only the order the chunks arrive in matters.
+        chunks = _received_chunks(num_nodes=1000, num_chunks=7, seed=6)
+        expected = {
+            field: torch.cat([chunk[field] for chunk in chunks]) for field in (0, 1)
+        }
+
+        # min_bytes=1 puts every tensor at or above the threshold, so allocate_preshared does not
+        # hand back a plain tensor.
+        with self._spill_env(spill):
+            assembled = _assemble_edge_feature_chunks(chunks, [0, 1])
+
+        self.assertEqual(chunks, [])
+        for field, reference in expected.items():
+            self.assertTrue(assembled[field].is_shared())
+            self.assertEqual(is_disk_backed(assembled[field]), spill)
+            torch.testing.assert_close(assembled[field], reference, rtol=0, atol=0)
+        # A second share_memory_() must hand back the same storage: GLT's Feature does this.
+        data_pointer = assembled[0].data_ptr()
+        self.assertEqual(assembled[0].share_memory_().data_ptr(), data_pointer)
+
+    def test_assemble_edge_feature_chunks_without_features_leaves_chunks(self) -> None:
+        chunks = _received_chunks(num_nodes=10, num_chunks=2, seed=7)
+
+        self.assertEqual(_assemble_edge_feature_chunks(chunks, []), {})
+        self.assertEqual(len(chunks), 2)
