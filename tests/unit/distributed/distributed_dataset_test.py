@@ -1,5 +1,7 @@
+import os
 from collections.abc import Mapping
 from typing import Any, Optional, Type, Union
+from unittest import mock
 
 import torch
 from absl.testing import absltest
@@ -42,6 +44,7 @@ from gigl.types.graph import (
     PartitionOutput,
 )
 from gigl.utils.data_splitters import DistNodeSplitter
+from gigl.utils.share_memory import allocate_preshared
 from tests.test_assets.distributed.run_distributed_dataset import (
     run_distributed_dataset,
 )
@@ -535,6 +538,38 @@ class DistributedDatasetTestCase(TestCase):
 
         self.assert_tensor_equality(
             dataset.node_features.feature_tensor, torch.zeros(10, 2)
+        )
+
+    def test_building_dataset_does_not_copy_node_features_that_are_already_shared(
+        self,
+    ) -> None:
+        # With a threshold of 1 byte, allocate_preshared returns a tensor in shared memory, which is
+        # what the partitioner now hands to the dataset.
+        with mock.patch.dict(os.environ, {"GIGL_TENSOR_SPILL_MIN_BYTES": "1"}):
+            node_features = allocate_preshared((10, 2), torch.float32)
+        node_features.copy_(torch.arange(20, dtype=torch.float32).reshape(10, 2))
+        self.assertTrue(node_features.is_shared())
+        partition_output = PartitionOutput(
+            node_partition_book=torch.zeros(10, dtype=torch.int64),
+            edge_partition_book=torch.zeros(20, dtype=torch.int64),
+            partitioned_edge_index=GraphPartitionData(
+                edge_index=torch.ones(20, 2), edge_ids=None
+            ),
+            partitioned_node_features=FeaturePartitionData(
+                feats=node_features, ids=torch.arange(10)
+            ),
+            partitioned_edge_features=None,
+            partitioned_positive_labels=None,
+            partitioned_negative_labels=None,
+            partitioned_node_labels=None,
+        )
+
+        dataset = DistDataset(rank=0, world_size=1, edge_dir="out")
+        dataset.build(partition_output=partition_output)
+
+        assert isinstance(dataset.node_features, Feature)
+        self.assertEqual(
+            dataset.node_features.feature_tensor.data_ptr(), node_features.data_ptr()
         )
 
     def test_building_dataset_preserves_packed_node_features_and_metadata(self) -> None:

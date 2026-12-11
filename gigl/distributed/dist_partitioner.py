@@ -27,7 +27,11 @@ from gigl.types.graph import (
     to_heterogeneous_node,
     to_homogeneous,
 )
-from gigl.utils.share_memory import allocate_disk_backed, is_disk_backed
+from gigl.utils.share_memory import (
+    allocate_disk_backed,
+    allocate_preshared,
+    is_disk_backed,
+)
 
 logger = Logger()
 
@@ -65,6 +69,65 @@ def _copy_chunks_into(
         chunk_rows = chunk[first_position].shape[0]
         for position, destination in destinations.items():
             destination[offset : offset + chunk_rows] = chunk[position]
+        offset += chunk_rows
+        del chunk
+
+
+def _assemble_edge_feature_chunks(
+    chunks: list[tuple[torch.Tensor, ...]], tuple_positions: list[int]
+) -> dict[int, torch.Tensor]:
+    """Joins ``tuple_positions`` of the received edge chunks in chunk order, and empties ``chunks``.
+
+    Edge ids are assigned in arrival order, so the rows keep the chunk order.
+
+    Each result is allocated in its final home, a spill file or shared memory, so GLT's
+    ``share_memory_()`` on it later copies nothing.
+
+    Does nothing and returns an empty dict when ``tuple_positions`` is empty.
+
+    Args:
+        chunks: The received chunks. Emptied by this call unless ``tuple_positions`` is empty.
+        tuple_positions: Indices into each chunk tuple of the tensors to join.
+
+    Returns:
+        The joined tensor for each index in ``tuple_positions``, keyed by that index.
+    """
+    if not tuple_positions:
+        return {}
+    num_rows = sum(chunk[tuple_positions[0]].shape[0] for chunk in chunks)
+    destinations: dict[int, torch.Tensor] = {}
+    for position in tuple_positions:
+        sample = chunks[0][position]
+        destinations[position] = allocate_preshared(
+            (num_rows, *sample.shape[1:]), sample.dtype
+        )
+    # sample must go before the chunks are consumed, or it would keep the first chunk's tensor alive.
+    del sample
+    _copy_chunks_into(chunks, destinations)
+    return destinations
+
+
+def _scatter_chunks_into(
+    chunks: list[tuple[torch.Tensor, ...]],
+    destinations: dict[int, torch.Tensor],
+    destination_rows: torch.Tensor,
+) -> None:
+    """Writes each chunk's rows to their final rows in ``destinations`` (keyed by tuple position), and empties ``chunks``.
+
+    ``destination_rows[i]`` is the row that row ``i`` of the concatenated chunks belongs in.
+
+    ``chunks`` is mutated on purpose: each chunk is released as soon as it is written, so the
+    destinations never coexist in RAM with every chunk the way ``torch.cat``'s results do.
+    """
+    first_position = next(iter(destinations))
+    chunks.reverse()
+    offset = 0
+    while chunks:
+        chunk = chunks.pop()
+        chunk_rows = chunk[first_position].shape[0]
+        rows = destination_rows[offset : offset + chunk_rows]
+        for position, destination in destinations.items():
+            destination.index_copy_(0, rows, chunk[position])
         offset += chunk_rows
         del chunk
 
@@ -827,7 +890,8 @@ class DistPartitioner:
             tensor([0., 1., 2., 3.])
 
         The range-based ``id2index`` maps node id to row by offset, so rows must be sorted by id.
-        If every destination is in RAM, the chunks are joined and then gathered by id.
+        If every destination is in RAM, each chunk's rows are written straight to their final rows, in shared memory
+        for the tensors other than the node ids.
         Otherwise each destination is filled one block of rows at a time, so a spilled tensor
         never needs a second full copy in RAM.
 
@@ -847,15 +911,24 @@ class DistPartitioner:
             destinations[position] = _empty_rows(num_rows, chunks[0][position])
         if not any(is_disk_backed(tensor) for tensor in destinations.values()):
             # The block fill below handles any mix of disk and RAM destinations. This path is only for
-            # the all-RAM case, where freeing each chunk as it is copied peaks lower. The destinations
-            # allocated above are reused: torch.empty does not touch pages, so they cost nothing until written.
-            # chunk_node_ids must go first, or it would keep every chunk's ids alive.
-            del chunk_node_ids
-            _copy_chunks_into(chunks, destinations)
-            order = torch.argsort(destinations[node_id_position])
-            # Gather one tensor at a time so each joined tensor is freed once its sorted copy exists.
+            # the all-RAM case, where each row is written once, straight to its final row. The
+            # destinations allocated above are replaced and never written: torch.empty does not touch pages.
+            # The node ids stay in ordinary RAM, since they are only checked and then dropped. Every other
+            # tensor is allocated in shared memory, so GLT's share_memory_() on it later copies nothing.
             for position in tuple_positions:
-                destinations[position] = destinations[position][order]
+                if position != node_id_position:
+                    destinations[position] = allocate_preshared(
+                        tuple(destinations[position].shape),
+                        destinations[position].dtype,
+                        random_access=True,
+                    )
+            sorted_order = torch.argsort(torch.cat(chunk_node_ids))
+            # chunk_node_ids must go before the chunks are consumed, or it would keep every chunk's ids alive.
+            del chunk_node_ids
+            destination_rows = torch.empty_like(sorted_order)
+            destination_rows[sorted_order] = torch.arange(num_rows)
+            del sorted_order
+            _scatter_chunks_into(chunks, destinations, destination_rows)
             return destinations
         chunk_starts = torch.tensor([0] + chunk_row_counts).cumsum(0)
         order = torch.argsort(torch.cat(chunk_node_ids))
@@ -1479,21 +1552,26 @@ class DistPartitioner:
                 ),
                 dim=0,
             )
-            partitioned_edge_features = (
-                torch.cat([r[feat_idx] for r in res_list])
-                if feat_idx is not None
-                else None
-            )
             partitioned_weights = (
                 torch.cat([r[weight_idx] for r in res_list])
                 if weight_idx is not None
                 else None
             )
-            partitioned_edge_packed_features = (
-                torch.cat([r[packed_feat_idx] for r in res_list])
-                if packed_feat_idx is not None
-                else None
+            # The edge index and weights are joined first, because this frees each chunk as soon as
+            # its features are written.
+            feature_positions: list[int] = []
+            for position in (feat_idx, packed_feat_idx):
+                if position is not None:
+                    feature_positions.append(position)
+            feature_destinations = _assemble_edge_feature_chunks(
+                res_list, feature_positions
             )
+            partitioned_edge_features = None
+            if feat_idx is not None:
+                partitioned_edge_features = feature_destinations[feat_idx]
+            partitioned_edge_packed_features = None
+            if packed_feat_idx is not None:
+                partitioned_edge_packed_features = feature_destinations[packed_feat_idx]
 
         res_list.clear()
         gc.collect()
