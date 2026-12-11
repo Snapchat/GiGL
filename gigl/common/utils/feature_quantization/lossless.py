@@ -30,6 +30,11 @@ Which columns are stored as narrow integers is inferred from the data: ``ColumnS
 integral, does not fit any integer encoding, or holds a ``-0.0`` stays float32 (``encode`` itself writes ``-0.0`` as ``0``
 in an integer encoding). A codec from ``from_stats`` is therefore lossless and bit-exact for the data it was built from.
 
+``ColumnStats.from_features`` scans a float32 CPU matrix in one native pass (``gigl_core.lossless_codec.column_stats``,
+parallel over row blocks with ``torch.get_num_threads()`` threads). The compression path writes the packed rows with the
+native ``encode`` kernel; ``FeatureCodec.encode`` and ``decode`` are the torch implementation, and ``decode`` also runs
+on a GPU.
+
 Example:
     Declare the codec of a node type with five columns: an ``int16`` id, an ``int8`` id, a
     ``uint8_bias1`` id, an ``int32`` id and a 0/1 ``bit`` column.
@@ -67,9 +72,10 @@ Example:
 
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Final, Iterable, NamedTuple, Optional
+from typing import Final, Iterable, NamedTuple, Optional, Sequence
 
 import torch
+from gigl_core import lossless_codec as _native
 from jaxtyping import Bool, Float, Float32, Float64, Shaped, UInt8
 
 
@@ -111,15 +117,6 @@ _INTEGER_ENCODINGS_NARROWEST_FIRST: Final[tuple[str, ...]] = (
 _CHUNK_BYTES: Final[int] = 8 << 20
 
 
-# Signed integer type of the same width as each float type, to read a float's bit pattern.
-_SIGN_BIT_INTEGER_DTYPES: Final[dict[torch.dtype, torch.dtype]] = {
-    torch.float16: torch.int16,
-    torch.bfloat16: torch.int16,
-    torch.float32: torch.int32,
-    torch.float64: torch.int64,
-}
-
-
 def chunk_rows(num_columns: int, element_size: int) -> int:
     """Rows per chunk so that one chunk of the input is about ``_CHUNK_BYTES``."""
     return max(1, _CHUNK_BYTES // max(1, num_columns * element_size))
@@ -140,7 +137,7 @@ def narrowest_integer_encoding(low: float, high: float) -> Optional[str]:
 class _ColumnRun(NamedTuple):
     """Columns that are next to each other both in the original matrix and in their group.
 
-    Decode copies a run as one slice, not one column at a time.
+    Decode copies a run as one slice, not one column at a time, and the native kernels take runs as they are.
     """
 
     # Original column index of the first column of the run.
@@ -151,13 +148,38 @@ class _ColumnRun(NamedTuple):
     length: int
 
 
+def column_runs(columns: Sequence[int]) -> tuple[_ColumnRun, ...]:
+    """Splits ``columns`` into runs of consecutive matrix columns.
+
+    Positions always go up by one, so a column extends the last run if it comes right after that run's last column.
+
+    Example:
+        >>> [tuple(run) for run in column_runs([4, 5, 6, 9])]
+        [(4, 0, 3), (9, 3, 1)]
+
+    Args:
+        columns: Matrix column of each position.
+
+    Returns:
+        The runs, in position order.
+    """
+    runs: list[_ColumnRun] = []
+    for position, column in enumerate(columns):
+        if runs and runs[-1].first_column + runs[-1].length == column:
+            runs[-1] = runs[-1]._replace(length=runs[-1].length + 1)
+        else:
+            runs.append(
+                _ColumnRun(first_column=column, first_position=position, length=1)
+            )
+    return tuple(runs)
+
+
 @dataclass(frozen=True)
 class ColumnStats:
-    """Per-column facts about a float ``[N, D]`` matrix that decide which columns can be packed.
+    """Per-column facts about a float32 ``[N, D]`` matrix that decide which columns can be packed.
 
     Attributes:
-        minimum: ``[D]`` column minimums in float64, so a float64 input keeps its exact values (NaN if the column
-            holds a NaN).
+        minimum: ``[D]`` column minimums in float64 (NaN if the column holds a NaN).
         maximum: ``[D]`` column maximums in float64 (NaN if the column holds a NaN).
         integral: ``[D]`` bool, True where every value is a whole number (False for fractional
             values and NaN).
@@ -183,28 +205,21 @@ class ColumnStats:
     def from_features(
         cls, features: Float[torch.Tensor, "rows features_dim"]
     ) -> "ColumnStats":
-        """Scans ``features`` in row chunks, in its own dtype, so the scan needs no full-size temporaries."""
-        if features.dim() != 2:
-            raise ValueError(f"Expected a [N, D] matrix, got {tuple(features.shape)}")
-        stats = cls.empty(features.shape[1])
-        minimum, maximum = stats.minimum, stats.maximum
-        integral, has_negative_zero = stats.integral, stats.has_negative_zero
-        rows_per_chunk = chunk_rows(features.shape[1], features.element_size())
-        # -0.0 is the one value whose bit pattern is only the sign bit, which as a signed integer is its minimum.
-        sign_bit_dtype = _SIGN_BIT_INTEGER_DTYPES.get(features.dtype)
-        for start in range(0, features.shape[0], rows_per_chunk):
-            chunk = features[start : start + rows_per_chunk]
-            # Separate amin and amax are several times faster than the fused aminmax.
-            minimum = torch.minimum(minimum, chunk.amin(dim=0).to(torch.float64))
-            maximum = torch.maximum(maximum, chunk.amax(dim=0).to(torch.float64))
-            integral &= (chunk == chunk.floor()).all(dim=0)
-            if sign_bit_dtype is None:
-                has_negative_zero |= ((chunk == 0) & torch.signbit(chunk)).any(dim=0)
-            else:
-                has_negative_zero |= (
-                    chunk.view(sign_bit_dtype) == torch.iinfo(sign_bit_dtype).min
-                ).any(dim=0)
-        return cls(minimum, maximum, integral, has_negative_zero)
+        """Scans ``features`` for the per-column statistics, in one pass of the native kernel.
+
+        The kernel is ``gigl_core.lossless_codec.column_stats``. It reads ``features`` in place, so it must be a float32
+        CPU matrix with unit column stride.
+
+        Args:
+            features: A float32 ``[N, D]`` CPU matrix.
+
+        Returns:
+            The statistics of every column.
+
+        Raises:
+            ValueError: If ``features`` is not a float32 ``[N, D]`` CPU matrix with unit column stride.
+        """
+        return cls(*_native.column_stats(features))
 
     @classmethod
     def merge(cls, stats: Iterable[Optional["ColumnStats"]]) -> "ColumnStats":
@@ -302,31 +317,47 @@ class FeatureCodec:
             if not columns:
                 continue
             encoding_spec = _ENCODINGS[encoding]
-            # Split the group's columns into runs. Positions within a group always go up by one, so a column
-            # extends the last run if it comes right after that run's last original column.
-            # For example, group columns (2, 3, 4, 7) give two runs: original columns 2-4 at group
-            # positions 0-2, and original column 7 at group position 3.
-            runs: list[_ColumnRun] = []
-            for position, column in enumerate(columns):
-                if runs and runs[-1].first_column + runs[-1].length == column:
-                    runs[-1] = runs[-1]._replace(length=runs[-1].length + 1)
-                else:
-                    runs.append(
-                        _ColumnRun(
-                            first_column=column, first_position=position, length=1
-                        )
-                    )
             group = _Group(
                 encoding,
                 encoding_spec.dtype,
                 encoding_spec.bias,
                 offset,
                 columns,
-                tuple(runs),
+                column_runs(columns),
             )
             groups.append(group)
             offset += group.num_bytes
         return tuple(groups)
+
+    def native_groups(
+        self, columns: Sequence[int]
+    ) -> list[tuple[_native.Encoding, int, tuple[_ColumnRun, ...]]]:
+        """The layout as the native encode kernel takes it.
+
+        Args:
+            columns: The feature matrix column that every codec column is read from.
+
+        Returns:
+            One ``(encoding, byte offset, runs)`` per group, where ``runs`` are the runs of the group's matrix columns.
+
+        Raises:
+            ValueError: If a group's encoding has no ``gigl_core.lossless_codec.Encoding`` member (``bfloat16``).
+        """
+        native: list[tuple[_native.Encoding, int, tuple[_ColumnRun, ...]]] = []
+        for group in self._groups:
+            if group.encoding not in _native.Encoding.__members__:
+                raise ValueError(
+                    f"The native encode kernel does not support the {group.encoding} encoding"
+                )
+            matrix_columns = tuple(columns[column] for column in group.columns)
+            native.append(
+                (
+                    _native.Encoding.__members__[group.encoding],
+                    group.byte_offset,
+                    column_runs(matrix_columns),
+                )
+            )
+        return native
 
     @cached_property
     def row_bytes(self) -> int:

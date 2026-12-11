@@ -26,9 +26,10 @@ import time
 from collections import Counter
 from dataclasses import replace
 from enum import Enum
-from typing import Final, Hashable, Mapping, Optional, TypeVar, Union, cast
+from typing import Final, Hashable, Mapping, Optional, Sequence, TypeVar, Union, cast
 
 import torch
+from gigl_core import lossless_codec as native_lossless_codec
 from graphlearn_torch.distributed.rpc import all_gather
 from jaxtyping import Float, UInt8
 
@@ -36,7 +37,7 @@ from gigl.common.logger import Logger
 from gigl.common.utils.feature_quantization.lossless import (
     ColumnStats,
     FeatureCodec,
-    chunk_rows,
+    column_runs,
 )
 from gigl.types.graph import FeatureQuantizationMetadata
 
@@ -102,8 +103,11 @@ def _compress_lossless_columns(
     merged over all partitions. Nothing is changed if no column is moved, moving them would not make rows smaller, or
     the fraction of bytes per row saved is not above ``min_row_saving_fraction``.
 
-    Peak host memory is the input raw matrix, plus the remaining raw columns, plus the packed sidecar; the encode works in
-    row chunks, so it needs no other full-size temporary. The input matrix can be released once the caller drops it.
+    Peak host memory is the input raw matrix, plus the remaining raw columns, plus the packed sidecar; the encode needs no
+    other full-size temporary. The input matrix can be released once the caller drops it.
+
+    The encode is one native pass (``gigl_core.lossless_codec.encode``) that writes the packed columns and the remaining
+    raw columns together, so ``features`` must be a float32 CPU matrix with unit column stride.
 
     Args:
         features: Raw float matrix ``[N, raw_dim]`` holding every column that is not already quantized; ``None`` if
@@ -119,7 +123,8 @@ def _compress_lossless_columns(
         The remaining raw matrix (``None`` if empty), the new sidecar and the metadata describing it.
 
     Raises:
-        ValueError: If the metadata already has a lossless region, or ``stats`` does not match the raw column count.
+        ValueError: If the metadata already has a lossless region, or ``stats`` does not match the raw column count,
+            or ``features`` is not a float32 CPU matrix with unit column stride.
     """
     if metadata is not None and metadata.lossless_feature_indices:
         raise ValueError("The features already have a lossless region")
@@ -183,21 +188,32 @@ def _compress_lossless_columns(
         return features, quantized_features, metadata
 
     num_rows = 0 if features is None else features.shape[0]
-    packed = torch.zeros(num_rows, new_metadata.packed_feature_dim, dtype=torch.uint8)
+    # The encode writes every byte from the lossless byte offset on, so only the bytes before it need writing here: the
+    # quantized region and its padding. A zero fill of the whole matrix would cost one more pass over it.
+    packed = torch.empty(num_rows, new_metadata.packed_feature_dim, dtype=torch.uint8)
+    quantized_dim = 0
     if quantized_features is not None:
-        packed[:, : quantized_features.shape[1]] = quantized_features
-    if features is not None:
-        offset = new_metadata.lossless_byte_offset
-        rows_per_chunk = chunk_rows(features.shape[1], features.element_size())
-        for start in range(0, num_rows, rows_per_chunk):
-            chunk = features[start : start + rows_per_chunk][:, moved_positions]
-            # The stats the codec was built from already prove every value fits, so skip the encode-time check.
-            packed[start : start + chunk.shape[0], offset:] = region.encode(
-                chunk, validate=False
-            )
+        quantized_dim = quantized_features.shape[1]
+        packed[:, :quantized_dim] = quantized_features
+    packed[:, quantized_dim : new_metadata.lossless_byte_offset] = 0
     remaining: Optional[torch.Tensor] = None
-    if features is not None and remaining_positions:
-        remaining = features[:, remaining_positions]
+    if features is not None:
+        # One pass over the rows writes both the packed columns and the remaining raw columns. The stats the codec
+        # was built from already prove every value fits, so there is no encode-time check.
+        remaining_runs: Sequence[tuple[int, int, int]] = ()
+        if remaining_positions:
+            remaining = torch.empty(
+                num_rows, len(remaining_positions), dtype=torch.float32
+            )
+            remaining_runs = column_runs(remaining_positions)
+        native_lossless_codec.encode(
+            features,
+            packed,
+            new_metadata.lossless_byte_offset,
+            region.native_groups(moved_positions),
+            remaining,
+            remaining_runs,
+        )
     logger.info(
         f"{name}: bytes per row {bytes_before} -> {bytes_after} "
         f"({len(moved_positions)} of {num_raw_columns} raw columns compressed)"
@@ -285,8 +301,8 @@ def compress_loaded_features(
         (single values for homogeneous graphs, dicts for heterogeneous graphs, None if empty).
 
     Raises:
-        ValueError: If ``GIGL_FEATURE_COMPRESSION`` holds an unknown value, a homogeneous input is a mapping, or a
-            heterogeneous input is a single value.
+        ValueError: If ``GIGL_FEATURE_COMPRESSION`` holds an unknown value, a homogeneous input is a mapping, a
+            heterogeneous input is a single value, or a raw matrix is not a float32 CPU matrix with unit column stride.
     """
     feature_compression = resolve_feature_compression()
     if feature_compression == FeatureCompression.OFF:
