@@ -11,6 +11,7 @@ from gigl.types.graph import (
     FeatureQuantizationIndexTensors,
     FeatureQuantizationMetadata,
     LoadedGraphTensors,
+    entity_type_key,
     is_label_edge_type,
     label_edge_type_to_message_passing_edge_type,
     message_passing_to_negative_label,
@@ -646,6 +647,39 @@ class GraphTypesTyest(TestCase):
 
         # Ensure the result type matches the input type
         self.assertEqual(type(result), type(expected_output))
+
+
+class EntityTypeKeyTest(TestCase):
+    def test_no_two_types_share_a_key(self) -> None:
+        types: list[Union[str, tuple[str, str, str]]] = [
+            "",
+            "a",
+            "a-b",
+            "1:a",
+            "1",
+            "a:1",
+            "1:a1:b1:c",
+            ("a", "b", "c"),
+            ("a-b", "c", "d"),
+            ("a", "b-c", "d"),
+            ("1:a", "b", "c"),
+            ("1", "a:b", "c"),
+            ("", "a", "b"),
+            ("a", "", "b"),
+            ("a", "b", ""),
+            ("", "", ""),
+            ("1", ":a", "b"),
+            ("1:", "a", "b"),
+        ]
+        keys = [entity_type_key(entity_type) for entity_type in types]
+        self.assertEqual(len(set(keys)), len(types))
+        for key in keys:
+            self.assertIn(":", key)
+
+    def test_gigl_edge_type_and_plain_tuple_share_a_key(self) -> None:
+        edge_type = EdgeType(NodeType("user"), Relation("to"), NodeType("story"))
+        self.assertEqual(entity_type_key(edge_type), "4:user2:to5:story")
+        self.assertEqual(entity_type_key(("user", "to", "story")), "4:user2:to5:story")
 
 
 if __name__ == "__main__":

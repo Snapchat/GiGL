@@ -257,7 +257,10 @@ def _sample_on_partition(
         sampler.start_loop()
     barrier()
 
-    sampling_callee_ids = {sampler.rpc_sample_callee_id for sampler in samplers}
+    # GLT's Python neighbor requests go to the multi-edge-type callee, which delegates to the sampling callee.
+    sampling_callee_ids = {
+        sampler.rpc_multi_etype_callee_id for sampler in samplers
+    } | {sampler.rpc_sample_callee_id for sampler in samplers}
     python_requests: list[int] = []
     native_requests: list[int] = []
     local_native_lookups: list[int] = []
@@ -271,9 +274,11 @@ def _sample_on_partition(
         python_requests.append(callee_id)
         return original_python_request(worker_name, callee_id, args=args, kwargs=kwargs)
 
-    def spy_native_request(worker_name, sampler_id, etype, ids, req_num):
+    def spy_native_request(worker_name, sampler_id, etypes, ids_per_edge_type, req_num):
         native_requests.append(sampler_id)
-        return original_native_request(worker_name, sampler_id, etype, ids, req_num)
+        return original_native_request(
+            worker_name, sampler_id, etypes, ids_per_edge_type, req_num
+        )
 
     def spy_local_lookup(sampler_id, etype, ids, req_num):
         local_native_lookups.append(sampler_id)
@@ -797,7 +802,7 @@ class FlagTest(TestCase):
 
     def test_edge_type_keys(self) -> None:
         self.assertEqual(_edge_type_key(None), "homogeneous_edge")
-        self.assertEqual(_edge_type_key(_FOLLOWS), "user-follows-user")
+        self.assertEqual(_edge_type_key(_FOLLOWS), "4:user7:follows4:user")
 
 
 if __name__ == "__main__":
