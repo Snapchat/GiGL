@@ -66,13 +66,13 @@ from graphlearn_torch.typing import EdgeType
 from torch.distributed import rpc
 
 from gigl.common.logger import Logger
-from gigl.src.common.types.graph_data import EdgeType as GiglEdgeType
+from gigl.types.graph import entity_type_key
 from gigl.utils.csr import get_compressed_id_offset
 
 logger = Logger()
 
-# The registry key of a homogeneous graph. It cannot collide with a heterogeneous key, because those are GiGL
-# ``EdgeType`` reprs (``"src-relation-dst"``), which always contain ``-``.
+# The registry key of a homogeneous graph. It cannot collide with a heterogeneous key, because those always contain
+# ``:`` (see ``entity_type_key``).
 _HOMOGENEOUS_EDGE_TYPE_KEY: Final[str] = "homogeneous_edge"
 
 # The fields of ``NeighborOutput``, in order: flat neighbor ids, per-id neighbor counts and edge ids (or ``None``).
@@ -90,15 +90,13 @@ _compiled_lookup_function: Optional[torch.jit.ScriptFunction] = None
 
 
 def _edge_type_key(etype: Optional[EdgeType]) -> str:
-    """The registry key of an edge type: ``"homogeneous_edge"`` for a homogeneous graph, else ``"src-relation-dst"``.
-
-    The key is GiGL's ``EdgeType`` repr. GLT may pass a plain tuple, so it is converted first.
+    """The registry key of an edge type: ``"homogeneous_edge"`` for a homogeneous graph, else ``entity_type_key``'s key.
 
     Example:
         >>> _edge_type_key(None)
         'homogeneous_edge'
         >>> _edge_type_key(("user", "to", "user"))
-        'user-to-user'
+        '4:user2:to4:user'
 
     Args:
         etype (Optional[EdgeType]): The edge type, or ``None`` for a homogeneous graph.
@@ -108,7 +106,7 @@ def _edge_type_key(etype: Optional[EdgeType]) -> str:
     """
     if etype is None:
         return _HOMOGENEOUS_EDGE_TYPE_KEY
-    return repr(GiglEdgeType(*etype))
+    return entity_type_key(etype)
 
 
 def _serve_remote_lookup(

@@ -276,6 +276,7 @@ class _GlobalIdNeighborSampler(NeighborSampler):
 
 
 _NATIVE_NEIGHBOR_LOOKUP_GATHER_TAG: Final[str] = "gigl_native_neighbor_lookup"
+_NATIVE_FEATURE_LOOKUP_GATHER_TAG: Final[str] = "gigl_native_feature_lookup"
 
 
 class BaseDistNeighborSampler(GLTDistNeighborSampler):
@@ -349,6 +350,10 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                     self.rpc_router,
                     self.device,
                 )
+        # GiGL: the native neighbor lookup's switch also serves remote feature requests natively. How registration and
+        # remote reads fit together: gigl/distributed/utils/native_feature_lookup.py.
+        if self._native_neighbor_lookup:
+            self._enable_native_feature_lookup_on_all_ranks()
 
     def _init_glt_sampler(
         self,
@@ -995,6 +1000,74 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                 f"failed ranks and reasons: {'; '.join(failures)}. "
                 f"Set {NATIVE_NEIGHBOR_LOOKUP_ENV}=off to run without it."
             )
+
+    def _enable_native_feature_lookup_on_all_ranks(self) -> None:
+        """Registers this partition's feature stores for native requests, and raises on every rank if any rank cannot.
+
+        Each rank registers its fused node and edge feature lookups, then sends why it could not register each one
+        (``None`` if it could) with one ``all_gather`` over the sampling RPC group. If any rank sent a reason, every
+        rank raises one ``RuntimeError`` that names each failed rank and its reason. There is no fallback to GLT's
+        Python callee; to run without the native lookups, set ``GIGL_NATIVE_NEIGHBOR_LOOKUP=off``.
+
+        A rank never raises before the ``all_gather``, because GLT's ``all_gather`` waits with no timeout and the other
+        ranks would hang.
+        The ``all_gather`` also orders every rank's registration before any rank's first request.
+
+        This runs once per sampler, from ``__init__``, after the fused feature lookups are built, when
+        ``GIGL_NATIVE_NEIGHBOR_LOOKUP`` is on. Like ``_enable_native_neighbor_lookup_on_all_ranks`` it is a collective
+        that every process in the sampling RPC group must call in the same order, and it is never on the per-batch path.
+
+        Example:
+            With 3 ranks, if rank 1's edge feature tensor is not contiguous, all 3 ranks raise a ``RuntimeError`` that
+            names rank 1 and the C++ error "values must be contiguous".
+
+        Raises:
+            RuntimeError: If any rank cannot register a feature lookup that some rank has, or if another rank's
+                collective is not this all-ranks check, as when ranks build samplers in different orders.
+        """
+        features: dict[str, Optional[FusedDistFeature]] = {
+            "node": self.dist_node_feature,
+            "edge": self.dist_edge_feature,
+        }
+        # A kind of lookup this rank does not have is left out.
+        failure_reasons: dict[str, Optional[str]] = {}
+        for kind, feature in features.items():
+            if feature is not None:
+                failure_reasons[kind] = feature.register_native_lookup()
+        # Tagged, so a rank whose collectives are out of order with this one's fails loudly here. A process with the
+        # switch set differently already fails at the native neighbor lookup's check.
+        gathered = all_gather((_NATIVE_FEATURE_LOOKUP_GATHER_TAG, failure_reasons))
+        for worker_name, value in gathered.items():
+            if not (
+                isinstance(value, tuple)
+                and value[0] == _NATIVE_FEATURE_LOOKUP_GATHER_TAG
+            ):
+                raise RuntimeError(
+                    f"Sampler collectives are out of order across ranks; {worker_name} sent {value!r} to the native "
+                    f"feature lookup all-ranks check. Check that {NATIVE_NEIGHBOR_LOOKUP_ENV} is set identically on "
+                    "every process and that every rank builds the same samplers in the same order."
+                )
+        failures: list[str] = []
+        for kind in features:
+            # A kind of lookup that no rank has is not checked.
+            if not any(kind in value[1] for value in gathered.values()):
+                continue
+            for worker_name, value in gathered.items():
+                if kind not in value[1]:
+                    failures.append(
+                        f"{worker_name}: the rank has no {kind} feature lookup"
+                    )
+                elif value[1][kind] is not None:
+                    failures.append(f"{worker_name}: {kind} features: {value[1][kind]}")
+        if failures:
+            raise RuntimeError(
+                f"The native feature lookup cannot be used for sampler {self.rpc_sample_callee_id}; "
+                f"failed ranks and reasons: {'; '.join(failures)}. "
+                f"Set {NATIVE_NEIGHBOR_LOOKUP_ENV}=off to run without it."
+            )
+        for feature in features.values():
+            if feature is not None:
+                feature.native_lookup = True
 
     def _hop_src_ntype(self, etype: Optional[EdgeType]) -> Optional[NodeType]:
         """The node type of a hop's source nodes: the edge type's anchor end for ``edge_dir``, ``None`` if homogeneous."""
