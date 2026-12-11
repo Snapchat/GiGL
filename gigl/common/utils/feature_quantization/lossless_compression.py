@@ -51,7 +51,7 @@ FEATURE_COMPRESSION_ENV: Final[str] = "GIGL_FEATURE_COMPRESSION"
 
 # Under ``AUTO``, a node or edge type is compressed only if its bytes per row shrink by more than this fraction.
 # 0.0 means every type that gets smaller is compressed, the same as ``ON``.
-AUTO_MIN_ROW_SAVING_FRACTION: Final[float] = 0.0
+AUTO_MIN_ROW_SAVING_FRACTION: Final[float] = 0.25
 
 
 class FeatureCompression(str, Enum):
