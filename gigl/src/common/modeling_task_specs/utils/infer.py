@@ -1,5 +1,5 @@
 from collections import defaultdict
-from typing import Protocol, Set, Union, cast, runtime_checkable
+from typing import Protocol, Set, Union, cast
 
 import torch
 import torch.nn as nn
@@ -32,7 +32,6 @@ from gigl.src.training.v1.lib.data_loaders.rooted_node_neighborhood_data_loader 
 # TODO (mkolodner-sc) Move PyG Logic to PyG-specific location
 
 
-@runtime_checkable
 class _HasResultTypes(Protocol):
     """Shape of the `tasks` attribute `infer_task_inputs` reads."""
 
@@ -40,7 +39,6 @@ class _HasResultTypes(Protocol):
     def result_types(self) -> Set[ModelResultType]: ...
 
 
-@runtime_checkable
 class _LinkPredictionModel(Protocol):
     """Structural contract for models `infer_task_inputs` can run.
 
@@ -163,14 +161,17 @@ def infer_task_inputs(
         if isinstance(model, torch.nn.parallel.DistributedDataParallel)
         else model
     )
-    if not isinstance(base_model, _LinkPredictionModel):
+    # Use hasattr, not isinstance against a runtime_checkable Protocol: on Python
+    # 3.12+ that isinstance check uses inspect.getattr_static, which skips
+    # nn.Module.__getattr__ and rejects models that hold `tasks` or `decode` as a
+    # submodule.
+    if not (hasattr(base_model, "decode") and hasattr(base_model, "tasks")):
         raise TypeError(
             "infer_task_inputs requires a model exposing decode() and "
             f"tasks.result_types, got {type(base_model).__name__}"
         )
-    # After the runtime check ty still sees `Module & _LinkPredictionModel` and
-    # resolves attributes through Module.__getattr__ too; cast to the Protocol so
-    # lookups use only its declared members (same pattern as gnn_inferencer.py).
+    # Cast to the Protocol so ty resolves `decode` and `tasks` through its declared
+    # members instead of the Tensor | Module union from nn.Module.__getattr__.
     link_prediction_model = cast(_LinkPredictionModel, base_model)
     decoder = link_prediction_model.decode
     batch_result_types = link_prediction_model.tasks.result_types
