@@ -18,8 +18,8 @@ from gigl.common.utils.feature_quantization.lossless import ColumnStats, Feature
 from gigl.common.utils.feature_quantization.lossless_compression import (
     FEATURE_COMPRESSION_ENV,
     FeatureCompression,
+    _compress_lossless_columns,
     compress_loaded_features,
-    compress_lossless_columns,
     resolve_feature_compression,
 )
 from gigl.common.utils.feature_quantization.numpy_ops import quantize_ndarray
@@ -48,7 +48,7 @@ def _compress(
     metadata: Optional[FeatureQuantizationMetadata] = None,
 ):
     stats = ColumnStats.from_features(features)
-    return compress_lossless_columns(features, quantized, metadata, stats, "user")
+    return _compress_lossless_columns(features, quantized, metadata, stats, "user")
 
 
 def _reconstruct(
@@ -202,13 +202,33 @@ class CompressLosslessColumnsTest(TestCase):
                 quantized_metadata,
             )
 
+    def test_a_type_below_the_saving_threshold_stays_float32_but_compresses_at_zero(
+        self,
+    ) -> None:
+        # Two 1-byte columns, padded to a 4-byte sidecar, out of 8 float32 columns: 32 -> 28 bytes per row, a saving of 12.5%.
+        features = _features(8, {1: (0, 100), 2: (0, 100)})
+        stats = ColumnStats.from_features(features)
+
+        raw, packed, metadata = _compress_lossless_columns(
+            features, None, None, stats, "user", min_row_saving_fraction=0.5
+        )
+
+        self.assertIs(raw, features)
+        self.assertIsNone(packed)
+        self.assertIsNone(metadata)
+        _, packed, metadata = _compress_lossless_columns(
+            features, None, None, stats, "user", min_row_saving_fraction=0.0
+        )
+        self.assertIsNotNone(packed)
+        self.assertIsNotNone(metadata)
+
     def test_a_partition_without_rows_gets_an_empty_sidecar_of_the_merged_layout(
         self,
     ) -> None:
         features = _features(5, {i: (0, 100) for i in range(5)})
         stats = ColumnStats.from_features(features)
 
-        raw, packed, metadata = compress_lossless_columns(
+        raw, packed, metadata = _compress_lossless_columns(
             None, None, None, stats, "user"
         )
 
@@ -217,7 +237,7 @@ class CompressLosslessColumnsTest(TestCase):
         self.assertEqual(packed.shape, (0, metadata.packed_feature_dim))
         self.assertEqual(
             metadata,
-            compress_lossless_columns(features, None, None, stats, "user")[2],
+            _compress_lossless_columns(features, None, None, stats, "user")[2],
         )
 
 
@@ -316,11 +336,35 @@ class FeatureQuantizationMetadataLayoutTest(TestCase):
         self.assertEqual(metadata.raw_feature_indices, (1, 4))
 
 
+class CompressLoadedFeaturesOffTest(TestCase):
+    def test_off_returns_the_inputs_without_joining_the_all_gather(self) -> None:
+        features = _features(5, {i: (0, 100) for i in range(5)})
+
+        with mock.patch.dict(os.environ, {FEATURE_COMPRESSION_ENV: "off"}):
+            with mock.patch(
+                "gigl.common.utils.feature_quantization.lossless_compression.all_gather"
+            ) as mock_all_gather:
+                raw, packed, metadata = compress_loaded_features(
+                    features=features,
+                    quantized_features=None,
+                    metadata=None,
+                    is_homogeneous=True,
+                    default_key=DEFAULT_HOMOGENEOUS_NODE_TYPE,
+                )
+
+        mock_all_gather.assert_not_called()
+        self.assertIs(raw, features)
+        self.assertIsNone(packed)
+        self.assertIsNone(metadata)
+
+
 class ResolveFeatureCompressionTest(TestCase):
     def test_environment_variable_selects_the_mode(self) -> None:
         for raw_value, expected in (
             ("", FeatureCompression.AUTO),
             ("auto", FeatureCompression.AUTO),
+            ("on", FeatureCompression.ON),
+            ("ON", FeatureCompression.ON),
             ("OFF", FeatureCompression.OFF),
             ("Off", FeatureCompression.OFF),
         ):

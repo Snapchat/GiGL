@@ -655,9 +655,9 @@ def load_torch_tensors(
         weight_edge_feat_name=weight_edge_feat_name,
     )
 
+    # Resolved before loading starts, so an invalid value fails fast instead of after the loading processes run.
     should_compress = (
-        rpc_is_initialized()
-        and resolve_feature_compression() == FeatureCompression.AUTO
+        rpc_is_initialized() and resolve_feature_compression() != FeatureCompression.OFF
     )
     node_is_homogeneous = isinstance(
         serialized_graph_metadata.node_entity_info, SerializedTFRecordInfo
