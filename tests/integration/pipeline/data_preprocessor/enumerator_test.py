@@ -88,6 +88,10 @@ _NEGATIVE_EDGE_FEATURE_RECORDS = [
     for (src, dst) in _NEGATIVE_EDGES
 ]
 
+# The order of _PERSON_NODES by FARM_FINGERPRINT(TO_JSON_STRING(node)), which is the hashed enumeration order.
+# It differs from the sorted order of _PERSON_NODES.
+_PERSON_NODES_IN_HASHED_ORDER = ["Bob", "Charlie", "Alice"]
+
 _NODE_NUM_SHARDS = 2
 _EDGE_NUM_SHARDS = 3
 
@@ -275,6 +279,9 @@ class EnumeratorTest(TestCase):
             int_to_orig_node_id_map[node_int_id] = node_original_id
             self.assertLess(node_int_id, len(_PERSON_NODES))
         self.assertEqual(num_rows, len(_PERSON_NODES))
+        # Enumerated ids are exactly 0..N-1, and the map is a bijection.
+        self.assertEqual(set(int_to_orig_node_id_map), set(range(len(_PERSON_NODES))))
+        self.assertEqual(set(int_to_orig_node_id_map.values()), set(_PERSON_NODES))
 
         return int_to_orig_node_id_map
 
@@ -462,12 +469,16 @@ class EnumeratorTest(TestCase):
         applied_task_identifier: str,
         node_data_references: list[BigqueryNodeDataReference],
         edge_data_references: list[BigqueryEdgeDataReference],
-    ) -> None:
+        hashed_node_enumeration: bool = True,
+    ) -> dict[int, str]:
         """Helper method to run enumeration test and validate results.
         Args:
             applied_task_identifier (str): Applied task identifier for the current test
             node_data_references (list[BigqueryNodeDataReference]): List of node data references
             edge_data_references (list[BigqueryEdgeDataReference]): List of edge data references
+            hashed_node_enumeration (bool): Whether the nodes are enumerated in hashed or sorted order
+        Returns:
+            dict[int, str]: The enumerated id to original id map, after validating it.
         """
         enumerator = Enumerator()
         list_enumerator_node_type_metadata: list[EnumeratorNodeTypeMetadata]
@@ -482,6 +493,7 @@ class EnumeratorTest(TestCase):
             node_data_references=node_data_references,
             edge_data_references=edge_data_references,
             gcp_project=get_resource_config().project,
+            hashed_node_enumeration=hashed_node_enumeration,
         )
 
         # Add the created tables to cleanup list
@@ -543,14 +555,45 @@ class EnumeratorTest(TestCase):
             int_to_orig_node_id_map=int_to_orig_node_id_map,
             map_enum_edge_type_metadata=map_enum_edge_type_metadata,
         )
+        return int_to_orig_node_id_map
 
     def test_full_enumeration(self):
-        """Test that full table enumeration works correctly for both node and edge data."""
-        self._run_enumeration_test_and_validate(
+        """Test that full table enumeration, hashed by default, works correctly for both node and edge data."""
+        int_to_orig_node_id_map = self._run_enumeration_test_and_validate(
             applied_task_identifier=f"{self.__applied_task_identifier}_full_table_enumeration",
             node_data_references=self.node_data_references,
             edge_data_references=self.edge_data_references,
         )
+        self.assertEqual(
+            [int_to_orig_node_id_map[i] for i in range(len(_PERSON_NODES))],
+            _PERSON_NODES_IN_HASHED_ORDER,
+        )
+        self.assertNotEqual(_PERSON_NODES_IN_HASHED_ORDER, sorted(_PERSON_NODES))
+
+    def test_full_enumeration_sorted(self):
+        """Test that disabling hashed enumeration enumerates nodes in the sorted order of their original ids."""
+        int_to_orig_node_id_map = self._run_enumeration_test_and_validate(
+            applied_task_identifier=f"{self.__applied_task_identifier}_sorted_enumeration",
+            node_data_references=self.node_data_references,
+            edge_data_references=self.edge_data_references,
+            hashed_node_enumeration=False,
+        )
+        self.assertEqual(
+            [int_to_orig_node_id_map[i] for i in range(len(_PERSON_NODES))],
+            sorted(_PERSON_NODES),
+        )
+
+    def test_hashed_enumeration_is_deterministic(self):
+        """Test that two hashed enumerations of the same nodes give the same map."""
+        maps = [
+            self._run_enumeration_test_and_validate(
+                applied_task_identifier=f"{self.__applied_task_identifier}_deterministic_{run}",
+                node_data_references=self.node_data_references,
+                edge_data_references=self.edge_data_references,
+            )
+            for run in range(2)
+        ]
+        self.assertEqual(maps[0], maps[1])
 
     def test_sharded_enumeration(self):
         """Test that sharded enumeration works correctly for both node and edge data."""
