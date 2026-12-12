@@ -128,8 +128,8 @@ class SparkJobManager:
         gce_cluster_config: GceClusterConfig
         image_version: str
         if use_spark35:
-            # https://cloud.google.com/dataproc/docs/concepts/versioning/dataproc-release-2.2
-            image_version = "2.2.85-ubuntu22"
+            # https://cloud.google.com/dataproc/docs/concepts/versioning/dataproc-release-2.3
+            image_version = "2.3.39-ubuntu22"
             gce_cluster_config = GceClusterConfig(
                 service_account=cluster_init_data.service_account,
                 service_account_scopes=[
