@@ -34,7 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   and the experimental knowledge graph embedding model with a warm-start checkpoint) must be retrained after a
   preprocessor run with a different enumeration mode, or the flag must be set to `false`: a reused model keeps its
   tensor shapes, so nothing fails, but each node reads the embedding of a different node. Split membership of a node can
-  also change between modes by @kmontemayor2-sc
+  also change between modes. Exported embeddings remain keyed by original ids by @kmontemayor2-sc
 
 - The CPU and CUDA images use jemalloc (`LD_PRELOAD` of the distro `libjemalloc2`, `MALLOC_CONF=background_thread:true`)
   instead of glibc malloc, so GLT sampler worker processes return freed memory to the OS rather than growing for the

@@ -99,13 +99,13 @@ def check_data_preprocessor_hashed_node_enumeration_flag_valid(
     gbml_config_wrapper: GbmlConfigPbWrapper,
 ) -> None:
     """
-    Check that the ``data_preprocessor_hashed_node_enumeration`` feature flag is ``true`` or ``false`` when set.
+    Check that the ``data_preprocessor_hashed_node_enumeration`` feature flag, when set, is a boolean spelling that ``str_to_bool`` accepts (for example ``true`` or ``false``).
 
     Args:
         gbml_config_wrapper: The task config to check.
 
     Raises:
-        ValueError: If the flag has any other value.
+        ValueError: If ``str_to_bool`` rejects the value of the flag.
     """
     parse_hashed_node_enumeration_flag(
         feature_flags=gbml_config_wrapper.gbml_config_pb.feature_flags
