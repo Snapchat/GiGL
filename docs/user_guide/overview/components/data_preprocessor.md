@@ -40,7 +40,11 @@ The Data Preprocessor undertakes the following actions
   enumerate in the sorted order of the original ids instead (for example, when neighbors have nearby original ids). The
   flag accepts `true` (the default) and `false`. Enumerated ids differ between runs with different values of the flag,
   so anything that stores enumerated ids (cached partitions, saved splits, debug dumps) must come from the same run.
-  Outputs that are mapped back to original ids, such as exported embeddings, do not change.
+  Models with one learned embedding per node (for example `LightGCN`, and the experimental knowledge graph embedding
+  model with a warm-start checkpoint) must be retrained after a preprocessor run with a different enumeration mode, or
+  the flag must be set to `false`: a reused model keeps its tensor shapes, so nothing fails, but each node reads the
+  embedding of a different node. The split membership of a node can also change between modes. Exported embeddings
+  remain keyed by original ids.
 
 - For each node and edge type, spins up a Dataflow job which manifests a Tensorflow Transform pipeline to operationalize
   the user-defined transformations specified in the `get_nodes_preprocessing_spec` and `get_edges_preprocessing_spec`

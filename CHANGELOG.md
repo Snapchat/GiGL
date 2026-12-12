@@ -8,13 +8,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
-- The data preprocessor enumerates node ids in the order of a hash of the original id (`FARM_FINGERPRINT`, then the
-  original id) instead of the sorted order of the original ids, so the contiguous ranges that the distributed
-  partitioner assigns to machines hold a pseudo-random sample of the nodes. Set the
-  `data_preprocessor_hashed_node_enumeration` feature flag to `false` to keep the sorted order. Enumerated ids differ
-  between runs with different values of the flag, and between a run before this change and one after it, so data that
-  holds enumerated ids must come from the same run by @kmontemayor2-sc
-
 - Add `PPRSamplerOptions.traversal_options` (`PPRTraversalOptions`), which groups options that change how a
   heterogeneous PPR walk moves, and its first option, `terminal_node_types`. It defaults to empty, which leaves sampling
   unchanged. A terminal node type receives PPR mass but never propagates it: its nodes still appear as tokens with their
@@ -31,6 +24,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   code path by @mkolodner-sc
 
 ### Changed
+
+- The data preprocessor enumerates node ids in the order of a hash of the original id (`FARM_FINGERPRINT`, then the
+  original id) instead of the sorted order of the original ids, so the contiguous ranges that the distributed
+  partitioner assigns to machines hold a pseudo-random sample of the nodes. Set the
+  `data_preprocessor_hashed_node_enumeration` feature flag to `false` to keep the sorted order. Enumerated ids differ
+  between runs with different values of the flag, and between a run before this change and one after it, so data that
+  holds enumerated ids must come from the same run. Models with one learned embedding per node (for example `LightGCN`,
+  and the experimental knowledge graph embedding model with a warm-start checkpoint) must be retrained after a
+  preprocessor run with a different enumeration mode, or the flag must be set to `false`: a reused model keeps its
+  tensor shapes, so nothing fails, but each node reads the embedding of a different node. Split membership of a node can
+  also change between modes by @kmontemayor2-sc
 
 - The CPU and CUDA images use jemalloc (`LD_PRELOAD` of the distro `libjemalloc2`, `MALLOC_CONF=background_thread:true`)
   instead of glibc malloc, so GLT sampler worker processes return freed memory to the OS rather than growing for the
