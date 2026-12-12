@@ -92,6 +92,9 @@ _NEGATIVE_EDGE_FEATURE_RECORDS = [
 # It differs from the sorted order of _PERSON_NODES.
 _PERSON_NODES_IN_HASHED_ORDER = ["Bob", "Charlie", "Alice"]
 
+# INT64 node ids, including one above 2**53 (not exactly representable as a float64).
+_INT64_NODE_IDS = [-5, 0, 1, 2**53 + 1, 2**62]
+
 _NODE_NUM_SHARDS = 2
 _EDGE_NUM_SHARDS = 3
 
@@ -581,6 +584,93 @@ class EnumeratorTest(TestCase):
         self.assertEqual(
             [int_to_orig_node_id_map[i] for i in range(len(_PERSON_NODES))],
             sorted(_PERSON_NODES),
+        )
+
+    def test_int64_node_ids_enumeration(self):
+        """Test that hashed enumeration of INT64 node ids (including one above 2**53) is a bijection onto 0..N-1."""
+        project = get_resource_config().project
+        temp_bq_dataset = get_resource_config().temp_assets_bq_dataset_name
+        int64_node_reference = BigqueryNodeDataReference(
+            reference_uri=BqUtils.join_path(
+                project,
+                temp_bq_dataset,
+                f"int64_nodes_{self.__applied_task_identifier}",
+            ),
+            node_type=_PERSON_NODE_TYPE,
+            identifier=_PERSON_NODE_IDENTIFIER_FIELD,
+        )
+        int64_edge_reference = BigqueryEdgeDataReference(
+            reference_uri=BqUtils.join_path(
+                project,
+                temp_bq_dataset,
+                f"int64_edges_{self.__applied_task_identifier}",
+            ),
+            edge_type=_MESSAGES_EDGE_TYPE,
+            edge_usage_type=EdgeUsageType.MAIN,
+            src_identifier=_MESSAGES_EDGE_SRC_IDENTIFIER_FIELD,
+            dst_identifier=_MESSAGES_EDGE_DST_IDENTIFIER_FIELD,
+        )
+        self.__bq_tables_to_cleanup_on_teardown.extend(
+            [int64_node_reference.reference_uri, int64_edge_reference.reference_uri]
+        )
+        self.__upload_records_to_bq(
+            data_reference=int64_node_reference,
+            records=[
+                {_PERSON_NODE_IDENTIFIER_FIELD: i, "height": 1.0}
+                for i in _INT64_NODE_IDS
+            ],
+        )
+        self.__upload_records_to_bq(
+            data_reference=int64_edge_reference,
+            records=[
+                {
+                    _MESSAGES_EDGE_SRC_IDENTIFIER_FIELD: src,
+                    _MESSAGES_EDGE_DST_IDENTIFIER_FIELD: dst,
+                }
+                for src, dst in zip(_INT64_NODE_IDS, _INT64_NODE_IDS[1:])
+            ],
+        )
+
+        node_metadata, edge_metadata = Enumerator().run(
+            applied_task_identifier=AppliedTaskIdentifier(
+                f"{self.__applied_task_identifier}_int64"
+            ),
+            node_data_references=[int64_node_reference],
+            edge_data_references=[int64_edge_reference],
+            gcp_project=project,
+            hashed_node_enumeration=True,
+        )
+        for metadata in node_metadata:
+            self.__bq_tables_to_cleanup_on_teardown.append(
+                metadata.enumerated_node_data_reference.reference_uri
+            )
+            self.__bq_tables_to_cleanup_on_teardown.append(
+                metadata.bq_unique_node_ids_enumerated_table_name
+            )
+        for metadata in edge_metadata:
+            self.__bq_tables_to_cleanup_on_teardown.append(
+                metadata.enumerated_edge_data_reference.reference_uri
+            )
+
+        rows = self.__bq_utils.run_query(
+            query=(
+                f"SELECT {enumeration_queries.DEFAULT_ORIGINAL_NODE_ID_FIELD}, "
+                f"{enumeration_queries.DEFAULT_ENUMERATED_NODE_ID_FIELD} FROM "
+                f"`{node_metadata[0].bq_unique_node_ids_enumerated_table_name}`"
+            ),
+            labels=get_resource_config().get_resource_labels(),
+        )
+        int_to_orig = {
+            row[enumeration_queries.DEFAULT_ENUMERATED_NODE_ID_FIELD]: row[
+                enumeration_queries.DEFAULT_ORIGINAL_NODE_ID_FIELD
+            ]
+            for row in rows
+        }
+        self.assertEqual(sorted(int_to_orig), list(range(len(_INT64_NODE_IDS))))
+        self.assertCountEqual(int_to_orig.values(), _INT64_NODE_IDS)
+        self.assertNotEqual(
+            [int_to_orig[i] for i in range(len(_INT64_NODE_IDS))],
+            sorted(_INT64_NODE_IDS),
         )
 
     def test_hashed_enumeration_is_deterministic(self):
