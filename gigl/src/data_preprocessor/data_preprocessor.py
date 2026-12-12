@@ -71,6 +71,7 @@ from gigl.src.data_preprocessor.lib.types import (
     FeatureSpecDict,
     NodeDataPreprocessingSpec,
     NodeOutputIdentifier,
+    parse_hashed_node_enumeration_flag,
 )
 from snapchat.research.gbml import preprocessed_metadata_pb2
 
@@ -172,6 +173,12 @@ class DataPreprocessor:
                 DATA_PREPROCESSOR_OUTPUT_FORMAT_FLAG,
                 DataPreprocessorOutputFormat.PARQUET.value,
             )
+        )
+        self.__hashed_node_enumeration = parse_hashed_node_enumeration_flag(
+            feature_flags=self.gbml_config_pb_wrapper.gbml_config_pb.feature_flags
+        )
+        logger.info(
+            f"Node ids will be enumerated in {'hashed' if self.__hashed_node_enumeration else 'sorted'} order."
         )
         self.__prepare_staging_paths()
 
@@ -937,6 +944,7 @@ class DataPreprocessor:
             node_data_references=list(node_refs_to_specs.keys()),
             edge_data_references=list(edge_refs_to_specs.keys()),
             gcp_project=bq_gcp_project,
+            hashed_node_enumeration=self.__hashed_node_enumeration,
         )
 
         (
