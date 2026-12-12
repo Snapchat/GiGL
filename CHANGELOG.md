@@ -14,6 +14,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   features, but their adjacency rows are never fetched, so a hub node type can be a one-hop token without becoming a
   bridge between the nodes around it. Seed node types, including ABLP supervision node types, cannot be terminal by
   @mkolodner-sc
+- PPR fetch rounds send one RPC per remote partition, carrying every edge type's frontier, instead of one RPC per edge
+  type and partition; about 1.6x faster end to end on graphs with many edge types. `GIGL_PPR_MERGE_EDGE_TYPE_RPCS=off`
+  restores one RPC per edge type. The sampling distribution is unchanged, and neighbors, counts and edge ids are
+  identical when `num_neighbors_per_hop` covers every frontier node's degree; below that, the random draws differ. With
+  the native neighbor lookup on, a request is a TorchScript RPC that runs the C++ lookup once per edge type; with
+  `GIGL_NATIVE_NEIGHBOR_LOOKUP=off` it is a Python callee that delegates to GLT's. Single-edge-type hops (k-hop
+  sampling, and PPR with merging off) send the same request with one edge type, so every remote one-hop lookup uses one
+  code path by @mkolodner-sc
 
 ### Changed
 

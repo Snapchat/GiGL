@@ -28,6 +28,7 @@ from jaxtyping import Int32
 
 from gigl.common.logger import Logger
 from gigl.distributed.base_sampler import BaseDistNeighborSampler
+from gigl.distributed.constants import resolve_ppr_merge_edge_type_rpcs
 from gigl.distributed.utils.dist_typed_sampler import (
     TypedPPRChannelKey,
     TypedPPRChannelTraversalMaps,
@@ -361,6 +362,8 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         self._num_neighbors_per_hop = num_neighbors_per_hop
         self._max_fetch_iterations = max_fetch_iterations
         self._include_sampled_edges = include_sampled_edges
+        # One RPC per remote partition per fetch round unless GIGL_PPR_MERGE_EDGE_TYPE_RPCS=off.
+        self._merge_edge_type_rpcs = resolve_ppr_merge_edge_type_rpcs()
         self._terminal_node_types: frozenset[NodeType] = frozenset(terminal_node_types)
 
         # Build mapping from node type to edge types that can be traversed from that node type.
@@ -556,6 +559,45 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         """Get the node type at the destination end of an edge type."""
         return edge_type[0] if self.edge_dir == "in" else edge_type[-1]
 
+    def _rpc_edge_type(self, edge_type: EdgeType) -> Optional[EdgeType]:
+        """The edge type to pass to ``_sample_one_hop`` for a PPR edge type.
+
+        ``_sample_one_hop`` expects None only for true homogeneous graphs. Labeled homogeneous ABLP graphs are
+        hetero-backed because label edges are represented as separate edge types, so they still need the
+        explicit default edge type.
+        """
+        return (
+            None
+            if self._is_homogeneous and edge_type == _PPR_HOMOGENEOUS_EDGE_TYPE
+            else edge_type
+        )
+
+    async def _batch_fetch_neighbors_merged(
+        self,
+        nodes_by_edge_type_id: dict[int, torch.Tensor],
+    ) -> dict[int, NeighborFetchTensors]:
+        """``_batch_fetch_neighbors`` with one RPC per remote partition covering every edge type."""
+        rpc_edge_types: dict[int, Optional[EdgeType]] = {}
+        srcs_by_rpc_edge_type: dict[Optional[EdgeType], torch.Tensor] = {}
+        for edge_type_id, nodes in nodes_by_edge_type_id.items():
+            rpc_edge_type = self._rpc_edge_type(self._etype_id_to_etype[edge_type_id])
+            rpc_edge_types[edge_type_id] = rpc_edge_type
+            srcs_by_rpc_edge_type[rpc_edge_type] = nodes
+        outputs = await self._sample_one_hop_multi_etype(
+            srcs_by_rpc_edge_type,
+            self._num_neighbors_per_hop,
+        )
+        fetched: dict[int, NeighborFetchTensors] = {}
+        for edge_type_id, nodes in nodes_by_edge_type_id.items():
+            output = outputs[rpc_edge_types[edge_type_id]]
+            fetched[edge_type_id] = NeighborFetchTensors(
+                node_ids=nodes,
+                flat_neighbor_ids=output.nbr,
+                counts=output.nbr_num,
+                edge_ids=output.edge if self._include_sampled_edges else None,
+            )
+        return fetched
+
     def _get_source_type(self, edge_type: EdgeType) -> NodeType:
         """Get the node type whose neighbor row the walk fetches for an edge type.
 
@@ -595,19 +637,12 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                 5: (tensor([7]), tensor([0, 3]), tensor([2]), None),
             }
         """
+        if self._merge_edge_type_rpcs:
+            return await self._batch_fetch_neighbors_merged(nodes_by_edge_type_id)
         edge_type_ids: list[int] = []
         sample_tasks = []
         for edge_type_id in nodes_by_edge_type_id:
-            edge_type = self._etype_id_to_etype[edge_type_id]
-            # _sample_one_hop expects None only for true homogeneous graphs.
-            # Labeled homogeneous ABLP graphs are hetero-backed because label
-            # edges are represented as separate edge types, so they still need
-            # the explicit default edge type here.
-            rpc_edge_type = (
-                None
-                if self._is_homogeneous and edge_type == _PPR_HOMOGENEOUS_EDGE_TYPE
-                else edge_type
-            )
+            rpc_edge_type = self._rpc_edge_type(self._etype_id_to_etype[edge_type_id])
             edge_type_ids.append(edge_type_id)
             # drain_queue materializes CPU frontier tensors; _sample_one_hop can
             # consume them directly, so avoid a sampler-device round trip here.

@@ -2,12 +2,14 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
+from google.cloud import storage
 
-from gigl.common import UriFactory
+from gigl.common import GcsUri, UriFactory
 from gigl.common.data import parquet_manifest
 from tests.test_assets.test_case import TestCase
 
@@ -104,3 +106,77 @@ class ParquetManifestTest(TestCase):
         files = parquet_manifest.list_parquet_files(self.fs, self.path)
         with self.assertRaisesRegex(ValueError, "bytes"):
             parquet_manifest.read_manifest_row_groups(self.fs, self.path, files)
+
+
+class GcsParquetManifestTest(TestCase):
+    def _parquet_data(self, table: pa.Table, row_group_size: int) -> bytes:
+        sink = pa.BufferOutputStream()
+        pq.write_table(table, sink, row_group_size=row_group_size)
+        return sink.getvalue().to_pybytes()
+
+    def _listed_blob(self, name: str, data: bytes) -> storage.Blob:
+        bucket = storage.Bucket(mock.Mock(), name="test-bucket")
+        blob = bucket.blob(name, generation=1234)
+        blob._set_properties({"size": str(len(data)), "generation": "1234"})
+        return blob
+
+    def test_single_range_reads_row_groups(self) -> None:
+        data = self._parquet_data(pa.table({"node_id": list(range(25))}), 10)
+        blob = self._listed_blob("data/part-0.parquet", data)
+        with mock.patch.object(
+            blob, "download_as_bytes", return_value=data
+        ) as download:
+            self.assertEqual(parquet_manifest._read_gcs_row_groups(blob), [10, 10, 5])
+        download.assert_called_once()
+        self.assertEqual(download.call_args.kwargs["if_generation_match"], 1234)
+
+    def test_oversized_footer_reads_same_generation(self) -> None:
+        table = pa.table({"node_id": [1, 2]}).replace_schema_metadata(
+            {b"padding": b"x" * (80 * 1024)}
+        )
+        data = self._parquet_data(table, 1)
+        blob = self._listed_blob("data/part-0.parquet", data)
+
+        def download_range(*, start: int, end: int, **kwargs: object) -> bytes:
+            return data[start : end + 1]
+
+        with mock.patch.object(
+            blob, "download_as_bytes", side_effect=download_range
+        ) as download:
+            self.assertEqual(parquet_manifest._read_gcs_row_groups(blob), [1, 1])
+
+        first, second = download.call_args_list
+        footer_size = int.from_bytes(data[-8:-4], "little") + 8
+        self.assertEqual(first.kwargs["start"], len(data) - 64 * 1024)
+        self.assertEqual(second.kwargs["start"], len(data) - footer_size)
+        self.assertEqual(first.kwargs["if_generation_match"], 1234)
+        self.assertEqual(second.kwargs["if_generation_match"], 1234)
+
+    @mock.patch.object(parquet_manifest.storage, "Client")
+    def test_gcs_manifest_uses_sorted_listing_metadata(self, client: mock.Mock) -> None:
+        first_data = self._parquet_data(pa.table({"node_id": [0, 1, 2]}), 2)
+        second_data = self._parquet_data(pa.table({"node_id": [0]}), 1)
+        first = self._listed_blob("data/part-0.parquet", first_data)
+        second = self._listed_blob("data/part-1.parquet", second_data)
+        ignored = first.bucket.blob("data/_row_counts.json")
+        client.return_value.list_blobs.return_value = [second, ignored, first]
+        uri = GcsUri("gs://test-bucket/data/")
+        with (
+            mock.patch.object(first, "download_as_bytes", return_value=first_data),
+            mock.patch.object(second, "download_as_bytes", return_value=second_data),
+        ):
+            manifest = parquet_manifest.build_manifest(uri)
+        client.return_value.list_blobs.assert_called_once_with(
+            "test-bucket", prefix="data/", delimiter="/"
+        )
+        self.assertEqual(list(manifest["files"]), ["part-0.parquet", "part-1.parquet"])
+        self.assertEqual(
+            manifest["files"],
+            {
+                "part-0.parquet": {"row_groups": [2, 1], "size_bytes": len(first_data)},
+                "part-1.parquet": {"row_groups": [1], "size_bytes": len(second_data)},
+            },
+        )
+        client.return_value.list_blobs.return_value = []
+        with self.assertRaises(FileNotFoundError):
+            parquet_manifest.build_manifest(uri)
