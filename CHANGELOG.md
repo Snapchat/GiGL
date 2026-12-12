@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- The data preprocessor enumerates node ids in the order of a hash of the original id (`FARM_FINGERPRINT`, then the
+  original id) instead of the sorted order of the original ids, so the contiguous ranges that the distributed
+  partitioner assigns to machines hold a pseudo-random sample of the nodes. Set the
+  `data_preprocessor_hashed_node_enumeration` feature flag to `false` to keep the sorted order. Enumerated ids differ
+  between runs with different values of the flag, and between a run before this change and one after it, so data that
+  holds enumerated ids must come from the same run by @kmontemayor2-sc
+
 - Add `PPRSamplerOptions.traversal_options` (`PPRTraversalOptions`), which groups options that change how a
   heterogeneous PPR walk moves, and its first option, `terminal_node_types`. It defaults to empty, which leaves sampling
   unchanged. A terminal node type receives PPR mass but never propagates it: its nodes still appear as tokens with their
