@@ -7,10 +7,10 @@ Frozen dataclasses so they are safe to pickle across RPC boundaries
 (required for Graph Store mode).
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Union
 
-from graphlearn_torch.typing import EdgeType
+from graphlearn_torch.typing import EdgeType, NodeType
 
 from gigl.common.logger import Logger
 from gigl.distributed.utils.dist_typed_sampler import TypedPPRChannelKey
@@ -28,6 +28,65 @@ class KHopNeighborSamplerOptions:
     """
 
     num_neighbors: Union[list[int], dict[EdgeType, list[int]]]
+
+
+@dataclass(frozen=True)
+class PPRTraversalOptions:
+    """Options that change how a PPR walk moves through a heterogeneous graph.
+
+    Held by ``PPRSamplerOptions.traversal_options``. They are grouped so that further walk filters have one
+    home. The defaults leave sampling unchanged.
+
+    Attributes:
+        terminal_node_types: Node types that receive PPR mass but never propagate it
+            ("dead-end" nodes).
+
+            When the push pops a node of one of these types, it absorbs its full residual into
+            its PPR score and distributes nothing to its neighbors. Its adjacency rows are never
+            fetched.
+
+            Terminal nodes still appear in the output with their features and still compete
+            for ``max_ppr_nodes``. They still get original edges whose fetched row belongs to a
+            non-terminal endpoint, for example ``user -> hub`` from the user's row.
+
+            A terminal node is queued as soon as it receives any residual: the sampler passes
+            the C++ kernel an empty degree tensor for terminal types (``DistPPRNeighborSampler``
+            builds the per-type degree tensors), and the kernel reads an empty tensor as degree
+            0 (``readTotalDegree`` in ``ppr_forward_push.cpp``), so the requeue threshold is 0
+            instead of ``alpha * eps * degree``. Pushing a terminal node costs no fetch, and its
+            whole received mass becomes a finalized PPR score. Destination-only node types take
+            the same path.
+
+            Traversal edge types are anchored by ``edge_dir``: with ``"out"`` a node type
+            traverses the edge types whose source it is, with ``"in"`` those whose destination
+            it is. Marking a ``hub`` node type terminal with ``edge_dir="out"`` therefore stops
+            walks through every ``(hub, rev_*, X)`` edge type, while ``(X, to, hub)`` stays
+            traversable into the hub. This mirrors a k-hop fanout of ``[k, 0]`` on hub edges:
+            the hub is a one-hop token, never a bridge. The hub is only reachable through a
+            stored edge type anchored at a non-terminal node type; if the graph stores only
+            ``(hub, to, X)``, a terminal hub under ``edge_dir="out"`` is unreachable.
+
+            No edge type is deleted from the graph, so the hub's edge types still exist for
+            features and relations; they are only never walked.
+
+            Seed node types must not be terminal; the loader raises if one is. Under
+            ``DistABLPLoader`` the supervision (positive and negative label) node types are
+            seeds too. Label edge types are never walked, independently of this option.
+
+            Only supported on heterogeneous graphs; homogeneous and labeled-homogeneous graphs
+            raise. Empty (the default) leaves sampling unchanged. A typed channel that names
+            one of a terminal node type's traversal edge types raises.
+    """
+
+    terminal_node_types: tuple[NodeType, ...] = ()
+
+    def __post_init__(self) -> None:
+        # A bare string would otherwise be read as a collection of one-letter node types.
+        if isinstance(self.terminal_node_types, str):
+            raise ValueError(
+                "terminal_node_types must be a collection of node types, got the string "
+                f"{self.terminal_node_types!r}."
+            )
 
 
 @dataclass(frozen=True)
@@ -147,11 +206,23 @@ class PPRSamplerOptions:
             edges are emitted through GLT's
             regular sampled-edge channel, so their final HeteroData edge
             orientation follows the same ``edge_dir`` convention as k-hop
-            sampling. The default ``False`` path is also more faithful to PyG's
+            sampling. Each PPR edge also carries ``ppr_is_expanded``: a per-node
+            bitmask of the PPR channels whose walk for the anchor's node type both
+            pushed that node and fetched its adjacency row, where the row has at
+            least one neighbor in the selected node set (value 0 or 1 for untyped
+            PPR). Nodes whose fetched row has no selected neighbor, such as
+            degree-0 nodes, report 0. The graph-transformer relation filter uses it
+            to drop a co-seeded ABLP positive's sampled edges that the anchor's own
+            walk never fetched. This separates positives of a different node type
+            than the anchor, which run their own walk; seeds of the same node type
+            share one walk and its neighbor cache. The
+            default ``False`` path is also more faithful to PyG's
             ``get_ppr`` API, which returns virtual
             seed-to-PPR-neighbor ``edge_index`` rows with PPR weights rather than
             an induced message-passing subgraph:
             https://pytorch-geometric.readthedocs.io/en/2.5.3/_modules/torch_geometric/utils/ppr.html
+        traversal_options: Options that change how the walk moves through the graph, such as
+            terminal node types. See ``PPRTraversalOptions``. The default changes nothing.
     """
 
     alpha: float = 0.5
@@ -162,6 +233,7 @@ class PPRSamplerOptions:
     max_fetch_iterations: Optional[int] = None
     typed_channel_ratios: Optional[dict[TypedPPRChannelKey, float]] = None
     include_sampled_edges: bool = False
+    traversal_options: PPRTraversalOptions = field(default_factory=PPRTraversalOptions)
 
 
 SamplerOptions = Union[KHopNeighborSamplerOptions, PPRSamplerOptions]

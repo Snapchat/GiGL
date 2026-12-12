@@ -1,5 +1,6 @@
 import asyncio
 from collections import defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Optional, Union, cast
 
@@ -25,7 +26,9 @@ from graphlearn_torch.typing import EdgeType, NodeType
 from graphlearn_torch.utils import merge_dict, reverse_edge_type
 from jaxtyping import Int32
 
+from gigl.common.logger import Logger
 from gigl.distributed.base_sampler import BaseDistNeighborSampler
+from gigl.distributed.constants import resolve_ppr_merge_edge_type_rpcs
 from gigl.distributed.utils.dist_typed_sampler import (
     TypedPPRChannelKey,
     TypedPPRChannelTraversalMaps,
@@ -35,12 +38,15 @@ from gigl.distributed.utils.dist_typed_sampler import (
 )
 from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE, is_label_edge_type
 
+logger = Logger()
+
 # Trailing "." is an intentional separator.  These constants are used both to
 # write metadata keys (f"{KEY}{repr(edge_type)}" → e.g. "ppr_edge_index.('user', 'to', 'story')")
 # and as the strip prefix in extract_edge_type_metadata (key[len(prefix):] must
 # yield a bare EdgeType repr for ast.literal_eval).
 PPR_EDGE_INDEX_METADATA_KEY = "ppr_edge_index."
 PPR_WEIGHT_METADATA_KEY = "ppr_weight."
+PPR_EXPANDED_METADATA_KEY = "ppr_is_expanded."
 
 # Sentinel edge type for homogeneous graphs.  The PPR algorithm uses
 # dict[NodeType, ...] internally for both homo and hetero graphs; the
@@ -53,6 +59,85 @@ _PPR_HOMOGENEOUS_EDGE_TYPE = (
 )
 
 PPRTensorOutput = Union[torch.Tensor, dict[NodeType, torch.Tensor]]
+
+
+def validate_ppr_terminal_node_types(
+    terminal_node_types: Collection[NodeType],
+    graph_edge_types: Optional[Collection[EdgeType]],
+) -> None:
+    """Check ``terminal_node_types`` against the graph.
+
+    The option is only supported on heterogeneous graphs.
+
+    Label edge types are not part of the graph PPR walks, so their node types do not count
+    as known node types.
+
+    Args:
+        terminal_node_types: Node types that receive PPR mass but never propagate it.
+        graph_edge_types: The graph's edge types, or ``None`` for a homogeneous graph.
+            Pass ``None`` for labeled-homogeneous graphs too: they are heterogeneous only
+            to carry label edges.
+
+    Raises:
+        ValueError: If the option is set on a homogeneous graph, or names a node type that
+            is not in the graph.
+    """
+    if not terminal_node_types:
+        return
+    if graph_edge_types is None:
+        raise ValueError(
+            "terminal_node_types is only supported for heterogeneous PPR sampling."
+        )
+    known_node_types: set[NodeType] = set()
+    for edge_type in graph_edge_types:
+        if is_label_edge_type(edge_type):
+            continue
+        known_node_types.add(edge_type[0])
+        known_node_types.add(edge_type[-1])
+    unknown_terminal_types = set(terminal_node_types) - known_node_types
+    if unknown_terminal_types:
+        raise ValueError(
+            f"Unknown PPR terminal_node_types {sorted(unknown_terminal_types)}; "
+            f"graph node types are {sorted(known_node_types)}."
+        )
+
+
+def validate_ppr_seed_types_are_not_terminal(
+    seed_node_types: Collection[NodeType],
+    terminal_node_types: Collection[NodeType],
+) -> None:
+    """Raise if a PPR seed node type is terminal.
+
+    A terminal seed never pushes, so its walk would stop at the seed. Under ABLP the
+    supervision (positive and negative label) node types are seeds too.
+
+    Args:
+        seed_node_types: Node types PPR runs a walk from.
+        terminal_node_types: Node types that receive PPR mass but never propagate it.
+
+    Raises:
+        ValueError: If any seed node type is terminal.
+    """
+    terminal_seed_types = set(seed_node_types) & set(terminal_node_types)
+    if terminal_seed_types:
+        raise ValueError(
+            f"PPR seed node types {sorted(terminal_seed_types)} are in "
+            "terminal_node_types; a terminal seed never propagates PPR mass. Under ABLP, "
+            "supervision node types are seeds too."
+        )
+
+
+@dataclass(frozen=True)
+class PPRExtractionArrays:
+    """Flattened PPR top-k extraction arrays for one seed type. Homogeneous
+    graphs use tensors; heterogeneous graphs use node-type-keyed dicts."""
+
+    node_ids: PPRTensorOutput
+    weights: PPRTensorOutput
+    valid_counts: PPRTensorOutput
+    is_expanded: PPRTensorOutput
+
+
 PPRCacheState = Optional[Union[PPRForwardPush, list[PPRForwardPush]]]
 
 
@@ -67,6 +152,7 @@ class PPRResult:
     node_ids: PPRTensorOutput
     weights: PPRTensorOutput
     valid_counts: PPRTensorOutput
+    is_expanded: PPRTensorOutput
     cache_state: PPRCacheState
 
 
@@ -78,6 +164,27 @@ class SampledEdgeResult:
     cols: dict[EdgeType, torch.Tensor]
     edge_ids: Optional[dict[EdgeType, torch.Tensor]]
     num_sampled_edges: dict[EdgeType, list[int]]
+
+
+def _first_occurrence_indices(rows: torch.Tensor, cols: torch.Tensor) -> torch.Tensor:
+    """Return indices of the first copy of each distinct ``(row, col)`` pair.
+
+    Args:
+        rows: 1-D int64 tensor of local source indices.
+        cols: 1-D int64 tensor of local destination indices, aligned with ``rows``.
+
+    Returns:
+        Ascending indices into ``rows``/``cols``, one per distinct pair, so the
+        original edge order is preserved.
+    """
+    pair_keys = rows * (int(cols.max().item()) + 1) + cols
+    unique_keys, inverse = torch.unique(pair_keys, return_inverse=True)
+    first_index = torch.full(
+        (unique_keys.size(0),), pair_keys.size(0), dtype=torch.long
+    ).scatter_reduce_(
+        0, inverse, torch.arange(pair_keys.size(0)), reduce="amin", include_self=True
+    )
+    return torch.sort(first_index).values
 
 
 class DistPPRNeighborSampler(BaseDistNeighborSampler):
@@ -219,6 +326,10 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             original graph edges alongside virtual PPR edges. The sampler emits
             original edges from adjacency rows fetched while running PPR and whose
             source and destination are both in the final PPR-selected node set.
+        terminal_node_types: Node types that receive PPR mass but never propagate it.
+            Their traversal edge types are dropped and their requeue threshold is 0, which is
+            the kernel's destination-only path.
+            See ``PPRTraversalOptions.terminal_node_types``.
     """
 
     def __init__(
@@ -236,6 +347,7 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         max_fetch_iterations: Optional[int] = None,
         typed_channel_ratios: Optional[dict[TypedPPRChannelKey, float]] = None,
         include_sampled_edges: bool = False,
+        terminal_node_types: Collection[NodeType] = (),
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -250,6 +362,9 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         self._num_neighbors_per_hop = num_neighbors_per_hop
         self._max_fetch_iterations = max_fetch_iterations
         self._include_sampled_edges = include_sampled_edges
+        # One RPC per remote partition per fetch round unless GIGL_PPR_MERGE_EDGE_TYPE_RPCS=off.
+        self._merge_edge_type_rpcs = resolve_ppr_merge_edge_type_rpcs()
+        self._terminal_node_types: frozenset[NodeType] = frozenset(terminal_node_types)
 
         # Build mapping from node type to edge types that can be traversed from that node type.
         self._node_type_to_edge_types: dict[NodeType, list[EdgeType]] = defaultdict(
@@ -281,6 +396,34 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                 _PPR_HOMOGENEOUS_EDGE_TYPE
             ]
             self._is_homogeneous = True
+
+        # Terminal ("dead-end") node types receive PPR mass but never propagate it: they keep
+        # their edge type IDs (so IDs, degree validation and typed-channel allowlists are
+        # unchanged) but get no traversal edge types in the kernel maps below, and an empty
+        # degree tensor (requeue threshold 0, so they absorb everything, the destination-only
+        # path).
+        validate_ppr_terminal_node_types(
+            terminal_node_types=self._terminal_node_types,
+            graph_edge_types=None if self._is_homogeneous else self.edge_types,
+        )
+
+        # Edge types the walk follows from each node type: every edge type, minus those of
+        # terminal node types.
+        self._node_type_to_traversable_edge_types: dict[NodeType, list[EdgeType]] = {}
+        for node_type, edge_types in self._node_type_to_edge_types.items():
+            self._node_type_to_traversable_edge_types[node_type] = (
+                self._get_traversable_edge_types(node_type, edge_types)
+            )
+        if self._terminal_node_types:
+            dropped_edge_types: list[EdgeType] = []
+            for node_type in self._terminal_node_types:
+                dropped_edge_types.extend(
+                    self._node_type_to_edge_types.get(node_type, [])
+                )
+            logger.info(
+                f"PPR terminal_node_types={sorted(self._terminal_node_types)}: dropped "
+                f"traversal edge types {sorted(dropped_edge_types)}."
+            )
 
         typed_channel_groups, typed_channel_ratio_list = (
             parse_typed_channel_ratio_groups(typed_channel_ratios)
@@ -343,7 +486,9 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         self._node_type_id_to_edge_type_ids: list[list[int]] = [
             [
                 self._etype_to_etype_id[edge_type]
-                for edge_type in self._node_type_to_edge_types.get(node_type, [])
+                for edge_type in self._node_type_to_traversable_edge_types.get(
+                    node_type, []
+                )
             ]
             for node_type in all_node_types
         ]
@@ -351,14 +496,24 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             self._node_type_to_id[self._get_destination_type(edge_type)]
             for edge_type in all_edge_types
         ]
+        # Node type owning each edge type's cached neighbor rows, i.e. the source
+        # end for ``edge_dir``. Matches the cache key the C++ kernel uses.
+        self._edge_type_id_to_owner_node_type: list[NodeType] = [
+            self._get_source_type(edge_type) for edge_type in all_edge_types
+        ]
         # Degree tensors indexed by ntype_id.  Destination-only types get an empty
         # tensor; the C++ kernel returns 0 for those, matching _get_total_degree.
-        self._degree_tensors_for_cpp: list[torch.Tensor] = [
-            self._node_type_to_total_degree.get(
-                node_type, torch.zeros(0, dtype=torch.int32)
-            )
-            for node_type in all_node_types
-        ]
+        # Terminal node types also get an empty tensor: the kernel then reads degree 0 for them
+        # (requeue threshold 0), so a terminal node absorbs every residual it receives.
+        self._degree_tensors_for_cpp: list[torch.Tensor] = []
+        for node_type in all_node_types:
+            if node_type in self._terminal_node_types:
+                degree_tensor = torch.zeros(0, dtype=torch.int32)
+            else:
+                degree_tensor = self._node_type_to_total_degree.get(
+                    node_type, torch.zeros(0, dtype=torch.int32)
+                )
+            self._degree_tensors_for_cpp.append(degree_tensor)
 
         self._typed_ppr_channel_to_node_type_id_to_edge_type_ids: TypedPPRChannelTraversalMaps = []
         if typed_channel_groups is not None:
@@ -366,10 +521,18 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                 build_edge_type_channel_group_edge_type_ids(
                     edge_type_groups=typed_channel_groups,
                     edge_type_to_edge_type_id=self._etype_to_etype_id,
-                    node_type_to_edge_types=self._node_type_to_edge_types,
+                    node_type_to_edge_types=self._node_type_to_traversable_edge_types,
                     node_types=self._ntype_id_to_ntype,
                 )
             )
+
+    def _get_traversable_edge_types(
+        self, node_type: NodeType, edge_types: list[EdgeType]
+    ) -> list[EdgeType]:
+        """Edge types the walk follows from ``node_type``: none if terminal, else all of them."""
+        if node_type in self._terminal_node_types:
+            return []
+        return list(edge_types)
 
     def _convert_degree_tensors_to_dict(
         self,
@@ -395,6 +558,52 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
     def _get_destination_type(self, edge_type: EdgeType) -> NodeType:
         """Get the node type at the destination end of an edge type."""
         return edge_type[0] if self.edge_dir == "in" else edge_type[-1]
+
+    def _rpc_edge_type(self, edge_type: EdgeType) -> Optional[EdgeType]:
+        """The edge type to pass to ``_sample_one_hop`` for a PPR edge type.
+
+        ``_sample_one_hop`` expects None only for true homogeneous graphs. Labeled homogeneous ABLP graphs are
+        hetero-backed because label edges are represented as separate edge types, so they still need the
+        explicit default edge type.
+        """
+        return (
+            None
+            if self._is_homogeneous and edge_type == _PPR_HOMOGENEOUS_EDGE_TYPE
+            else edge_type
+        )
+
+    async def _batch_fetch_neighbors_merged(
+        self,
+        nodes_by_edge_type_id: dict[int, torch.Tensor],
+    ) -> dict[int, NeighborFetchTensors]:
+        """``_batch_fetch_neighbors`` with one RPC per remote partition covering every edge type."""
+        rpc_edge_types: dict[int, Optional[EdgeType]] = {}
+        srcs_by_rpc_edge_type: dict[Optional[EdgeType], torch.Tensor] = {}
+        for edge_type_id, nodes in nodes_by_edge_type_id.items():
+            rpc_edge_type = self._rpc_edge_type(self._etype_id_to_etype[edge_type_id])
+            rpc_edge_types[edge_type_id] = rpc_edge_type
+            srcs_by_rpc_edge_type[rpc_edge_type] = nodes
+        outputs = await self._sample_one_hop_multi_etype(
+            srcs_by_rpc_edge_type,
+            self._num_neighbors_per_hop,
+        )
+        fetched: dict[int, NeighborFetchTensors] = {}
+        for edge_type_id, nodes in nodes_by_edge_type_id.items():
+            output = outputs[rpc_edge_types[edge_type_id]]
+            fetched[edge_type_id] = NeighborFetchTensors(
+                node_ids=nodes,
+                flat_neighbor_ids=output.nbr,
+                counts=output.nbr_num,
+                edge_ids=output.edge if self._include_sampled_edges else None,
+            )
+        return fetched
+
+    def _get_source_type(self, edge_type: EdgeType) -> NodeType:
+        """Get the node type whose neighbor row the walk fetches for an edge type.
+
+        This is the node type the C++ kernel keys its neighbor cache by.
+        """
+        return edge_type[-1] if self.edge_dir == "in" else edge_type[0]
 
     async def _batch_fetch_neighbors(
         self,
@@ -428,19 +637,12 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                 5: (tensor([7]), tensor([0, 3]), tensor([2]), None),
             }
         """
+        if self._merge_edge_type_rpcs:
+            return await self._batch_fetch_neighbors_merged(nodes_by_edge_type_id)
         edge_type_ids: list[int] = []
         sample_tasks = []
         for edge_type_id in nodes_by_edge_type_id:
-            edge_type = self._etype_id_to_etype[edge_type_id]
-            # _sample_one_hop expects None only for true homogeneous graphs.
-            # Labeled homogeneous ABLP graphs are hetero-backed because label
-            # edges are represented as separate edge types, so they still need
-            # the explicit default edge type here.
-            rpc_edge_type = (
-                None
-                if self._is_homogeneous and edge_type == _PPR_HOMOGENEOUS_EDGE_TYPE
-                else edge_type
-            )
+            rpc_edge_type = self._rpc_edge_type(self._etype_id_to_etype[edge_type_id])
             edge_type_ids.append(edge_type_id)
             # drain_queue materializes CPU frontier tensors; _sample_one_hop can
             # consume them directly, so avoid a sampler-device round trip here.
@@ -465,11 +667,7 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
     def _extract_ppr_state_top_k(
         self,
         ppr_state,
-    ) -> tuple[
-        Union[torch.Tensor, dict[NodeType, torch.Tensor]],
-        Union[torch.Tensor, dict[NodeType, torch.Tensor]],
-        Union[torch.Tensor, dict[NodeType, torch.Tensor]],
-    ]:
+    ) -> PPRExtractionArrays:
         """Extract PPR neighbors from a completed C++ Forward Push state.
 
         The C++ kernel indexes node types by compact integer IDs for speed.
@@ -495,19 +693,22 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             node_type_to_flat_ids,
             node_type_to_flat_weights,
             node_type_to_valid_counts,
+            node_type_to_is_expanded,
         ) = self._translate_top_k_extraction_results(extracted_results)
 
         if self._is_homogeneous:
-            return (
-                node_type_to_flat_ids[DEFAULT_HOMOGENEOUS_NODE_TYPE],
-                node_type_to_flat_weights[DEFAULT_HOMOGENEOUS_NODE_TYPE],
-                node_type_to_valid_counts[DEFAULT_HOMOGENEOUS_NODE_TYPE],
+            return PPRExtractionArrays(
+                node_ids=node_type_to_flat_ids[DEFAULT_HOMOGENEOUS_NODE_TYPE],
+                weights=node_type_to_flat_weights[DEFAULT_HOMOGENEOUS_NODE_TYPE],
+                valid_counts=node_type_to_valid_counts[DEFAULT_HOMOGENEOUS_NODE_TYPE],
+                is_expanded=node_type_to_is_expanded[DEFAULT_HOMOGENEOUS_NODE_TYPE],
             )
         else:
-            return (
-                node_type_to_flat_ids,
-                node_type_to_flat_weights,
-                node_type_to_valid_counts,
+            return PPRExtractionArrays(
+                node_ids=node_type_to_flat_ids,
+                weights=node_type_to_flat_weights,
+                valid_counts=node_type_to_valid_counts,
+                is_expanded=node_type_to_is_expanded,
             )
 
     def _translate_top_k_extraction_results(
@@ -517,38 +718,44 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         dict[NodeType, torch.Tensor],
         dict[NodeType, torch.Tensor],
         dict[NodeType, torch.Tensor],
+        dict[NodeType, torch.Tensor],
     ]:
         """Translate C++ node-type IDs to GiGL node-type keys."""
         node_type_to_flat_ids: dict[NodeType, torch.Tensor] = {}
         node_type_to_flat_weights: dict[NodeType, torch.Tensor] = {}
         node_type_to_valid_counts: dict[NodeType, torch.Tensor] = {}
+        node_type_to_is_expanded: dict[NodeType, torch.Tensor] = {}
         for node_type_id, extracted in extracted_results.items():
             node_type = self._ntype_id_to_ntype[node_type_id]
             node_type_to_flat_ids[node_type] = extracted.ids
             node_type_to_flat_weights[node_type] = extracted.weights
             node_type_to_valid_counts[node_type] = extracted.valid_counts
+            node_type_to_is_expanded[node_type] = extracted.is_expanded
         return (
             node_type_to_flat_ids,
             node_type_to_flat_weights,
             node_type_to_valid_counts,
+            node_type_to_is_expanded,
         )
 
     def _extract_typed_ppr_state_top_k(
         self,
         ppr_states,
         typed_ppr_channel_target_counts: list[int],
-    ) -> tuple[
-        dict[NodeType, torch.Tensor],
-        dict[NodeType, torch.Tensor],
-        dict[NodeType, torch.Tensor],
-    ]:
+    ) -> PPRExtractionArrays:
         """Extract typed PPR results and translate C++ node-type IDs."""
         extracted_results = extract_typed_top_k_with_residual_top_up(
             ppr_states,
             typed_ppr_channel_target_counts,
             self._enable_residual_topup,
         )
-        return self._translate_top_k_extraction_results(extracted_results)
+        translated = self._translate_top_k_extraction_results(extracted_results)
+        return PPRExtractionArrays(
+            node_ids=translated[0],
+            weights=translated[1],
+            valid_counts=translated[2],
+            is_expanded=translated[3],
+        )
 
     async def _compute_ppr_scores(
         self,
@@ -662,15 +869,16 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                 fetched_by_edge_type_id,
             )
 
-        node_ids, weights, valid_counts = await loop.run_in_executor(
+        arrays = await loop.run_in_executor(
             None,
             self._extract_ppr_state_top_k,
             ppr_state,
         )
         return PPRResult(
-            node_ids=node_ids,
-            weights=weights,
-            valid_counts=valid_counts,
+            node_ids=arrays.node_ids,
+            weights=arrays.weights,
+            valid_counts=arrays.valid_counts,
+            is_expanded=arrays.is_expanded,
             cache_state=ppr_state if self._include_sampled_edges else None,
         )
 
@@ -782,79 +990,149 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             ]
             await asyncio.gather(*push_tasks)
 
-        node_ids, weights, valid_counts = await loop.run_in_executor(
+        arrays = await loop.run_in_executor(
             None,
             self._extract_typed_ppr_state_top_k,
             ppr_states,
             typed_ppr_channel_target_counts,
         )
         return PPRResult(
-            node_ids=node_ids,
-            weights=weights,
-            valid_counts=valid_counts,
+            node_ids=arrays.node_ids,
+            weights=arrays.weights,
+            valid_counts=arrays.valid_counts,
+            is_expanded=arrays.is_expanded,
             cache_state=ppr_states if self._include_sampled_edges else None,
         )
 
     def _extract_original_edges_from_ppr_caches(
         self,
         node_dict: dict[NodeType, torch.Tensor],
-        ppr_cache_states: list[PPRForwardPush],
-    ) -> SampledEdgeResult:
+        ppr_cache_states_by_walk: list[list[PPRForwardPush]],
+    ) -> tuple[SampledEdgeResult, list[dict[NodeType, torch.Tensor]]]:
         """Extract original edges over selected nodes from C++ PPR caches.
 
         This intentionally does not issue another graph-store request; it extracts
         sampled edge rows already cached while computing PPR.
 
+        Each seed node type runs its own PPR walk with its own neighbor cache,
+        and an ABLP batch emits the union of every walk's rows. A row fetched only
+        by one walk (e.g. a co-seeded positive of a different node type than the
+        anchor) must not be attributed to another walk, so the second return
+        value records, per walk, which nodes own a row in that walk's cache.
+
+        Seeds of the same node type (an anchor and a same-type positive, or the
+        anchors of one batch) share a walk and therefore its cache, so this
+        attribution does not separate them.
+
+        Args:
+            node_dict: Selected global node IDs per node type, in local-index order.
+            ppr_cache_states_by_walk: One list per seed-type walk, holding that
+                walk's PPR states (one per typed channel, or a single state).
+
         Returns:
-            GLT sampled-edge dictionaries:
-            ``rows`` maps each original edge type to local source indices.
-            ``cols`` maps each original edge type to local destination indices.
-            ``edge_ids`` maps each original edge type to edge IDs when ``with_edge``
-            is enabled, otherwise it is ``None``.
-            ``num_sampled_edges`` maps each original edge type to GLT's per-hop edge
-            counts list, using one count because these edges are attached as a
-            single sampled-edge layer.
+            A tuple of:
+
+            - GLT sampled-edge dictionaries, unioned over all walks:
+              ``rows`` maps each original edge type to local source indices.
+              ``cols`` maps each original edge type to local destination indices.
+              ``edge_ids`` maps each original edge type to edge IDs when
+              ``with_edge`` is enabled, otherwise it is ``None``.
+              ``num_sampled_edges`` maps each original edge type to GLT's
+              per-hop edge counts list, using one count because these edges are
+              attached as a single sampled-edge layer.
+            - Per walk, a map from node type to an int64 tensor aligned with
+              ``node_dict[node_type]``. Bit ``c`` of an entry is set when channel
+              ``c`` of that walk cached the node's neighbor row and that row has
+              at least one neighbor in ``node_dict``.
         """
         selected_node_ids_by_node_type_id = {
             self._node_type_to_id[node_type]: node_ids.cpu()
             for node_type, node_ids in node_dict.items()
         }
-        extracted_edges = extract_original_edges_from_ppr_caches(
-            ppr_cache_states,
-            selected_node_ids_by_node_type_id,
-            self.with_edge,
-        )
+
+        # Extract per state (not per walk) so cache ownership stays attributable
+        # to a single walk and channel, then merge the edges here.
+        edge_type_id_to_rows: dict[int, list[torch.Tensor]] = defaultdict(list)
+        edge_type_id_to_cols: dict[int, list[torch.Tensor]] = defaultdict(list)
+        edge_type_id_to_edge_ids: dict[int, list[torch.Tensor]] = defaultdict(list)
+        cached_owner_masks_by_walk: list[dict[NodeType, torch.Tensor]] = []
+        for walk_states in ppr_cache_states_by_walk:
+            cached_owner_masks = {
+                node_type: torch.zeros(node_ids.size(0), dtype=torch.long)
+                for node_type, node_ids in node_dict.items()
+            }
+            for channel_index, state in enumerate(walk_states):
+                extracted_edges = extract_original_edges_from_ppr_caches(
+                    [state],
+                    selected_node_ids_by_node_type_id,
+                    self.with_edge,
+                )
+                for edge_type_id, extracted in extracted_edges.items():
+                    owner_node_type = self._edge_type_id_to_owner_node_type[
+                        edge_type_id
+                    ]
+                    cached_owner_masks[owner_node_type][extracted.rows] |= (
+                        1 << channel_index
+                    )
+                    edge_type_id_to_rows[edge_type_id].append(extracted.rows)
+                    edge_type_id_to_cols[edge_type_id].append(extracted.cols)
+                    if extracted.edge_ids is not None:
+                        edge_type_id_to_edge_ids[edge_type_id].append(
+                            extracted.edge_ids
+                        )
+            cached_owner_masks_by_walk.append(cached_owner_masks)
 
         rows_dict: dict[EdgeType, torch.Tensor] = {}
         cols_dict: dict[EdgeType, torch.Tensor] = {}
         edge_dict: dict[EdgeType, torch.Tensor] = {}
-        for edge_type_id, extracted in extracted_edges.items():
+        for edge_type_id, row_parts in edge_type_id_to_rows.items():
             edge_type = self._etype_id_to_etype[edge_type_id]
             output_edge_type = (
                 reverse_edge_type(edge_type) if self.edge_dir == "in" else edge_type
             )
-            rows_dict[output_edge_type] = extracted.rows
-            cols_dict[output_edge_type] = extracted.cols
-            if extracted.edge_ids is not None:
-                edge_dict[output_edge_type] = extracted.edge_ids
+            rows = torch.cat(row_parts)
+            if rows.numel() == 0:
+                continue
+            cols = torch.cat(edge_type_id_to_cols[edge_type_id])
+            edge_ids: Optional[torch.Tensor] = None
+            if self.with_edge:
+                edge_ids = torch.cat(edge_type_id_to_edge_ids[edge_type_id])
+            # A single state's extraction is already deduplicated in C++; only
+            # edges merged from several walks or channels can repeat.
+            if len(row_parts) > 1:
+                keep = _first_occurrence_indices(rows, cols)
+                rows = rows[keep]
+                cols = cols[keep]
+                if edge_ids is not None:
+                    edge_ids = edge_ids[keep]
+            rows_dict[output_edge_type] = rows
+            cols_dict[output_edge_type] = cols
+            if edge_ids is not None:
+                edge_dict[output_edge_type] = edge_ids
 
         if not rows_dict:
             empty_edge_dict = {} if self.with_edge else None
-            return SampledEdgeResult(
-                rows={},
-                cols={},
-                edge_ids=empty_edge_dict,
-                num_sampled_edges={},
+            return (
+                SampledEdgeResult(
+                    rows={},
+                    cols={},
+                    edge_ids=empty_edge_dict,
+                    num_sampled_edges={},
+                ),
+                cached_owner_masks_by_walk,
             )
 
         num_sampled_edges = {
             edge_type: [int(cols.size(0))] for edge_type, cols in cols_dict.items()
         }
-        return SampledEdgeResult(
-            rows=rows_dict,
-            cols=cols_dict,
-            edge_ids=edge_dict if self.with_edge else None,
-            num_sampled_edges=num_sampled_edges,
+        return (
+            SampledEdgeResult(
+                rows=rows_dict,
+                cols=cols_dict,
+                edge_ids=edge_dict if self.with_edge else None,
+                num_sampled_edges=num_sampled_edges,
+            ),
+            cached_owner_masks_by_walk,
         )
 
     async def _sample_from_nodes(
@@ -936,6 +1214,10 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         if is_hetero:
             assert isinstance(nodes_to_sample, dict)
             assert input_type is not None
+            if self._terminal_node_types:
+                validate_ppr_seed_types_are_not_terminal(
+                    nodes_to_sample.keys(), self._terminal_node_types
+                )
             nodes_by_seed_type = nodes_to_sample
 
             # Register all seeds (anchors + supervision nodes for ABLP) with the
@@ -982,6 +1264,10 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                 )
             neighbor_dict: dict[EdgeType, list[torch.Tensor]] = {}
             ppr_edge_type_to_flat_weights: dict[EdgeType, torch.Tensor] = {}
+            ppr_edge_type_to_flat_is_expanded: dict[EdgeType, torch.Tensor] = {}
+            seed_type_to_walk_index: dict[NodeType, int] = {
+                seed_type: walk_index for walk_index, seed_type in enumerate(seed_types)
+            }
 
             for seed_type, ppr_result in zip(seed_types, ppr_results):
                 assert isinstance(ppr_result.node_ids, dict)
@@ -996,12 +1282,18 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                 node_type_to_valid_counts = cast(
                     dict[NodeType, torch.Tensor], ppr_result.valid_counts
                 )
+                node_type_to_flat_is_expanded = cast(
+                    dict[NodeType, torch.Tensor], ppr_result.is_expanded
+                )
 
                 for node_type, flat_ids in node_type_to_flat_ids.items():
                     ppr_edge_type: EdgeType = (seed_type, "ppr", node_type)
                     valid_counts = node_type_to_valid_counts[node_type]
                     ppr_edge_type_to_flat_weights[ppr_edge_type] = (
                         node_type_to_flat_weights[node_type]
+                    )
+                    ppr_edge_type_to_flat_is_expanded[ppr_edge_type] = (
+                        node_type_to_flat_is_expanded[node_type]
                     )
 
                     # Skip empty pairs; induce_next handles deduplication across
@@ -1046,21 +1338,34 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                 edge_ids={} if self.with_edge else None,
                 num_sampled_edges={},
             )
+            cached_owner_masks_by_walk: Optional[list[dict[NodeType, torch.Tensor]]] = (
+                None
+            )
             if self._include_sampled_edges:
-                ppr_cache_states: list[PPRForwardPush] = []
+                ppr_cache_states_by_walk: list[list[PPRForwardPush]] = []
                 for ppr_result in ppr_results:
                     ppr_cache_state = ppr_result.cache_state
                     if isinstance(ppr_cache_state, PPRForwardPush):
-                        ppr_cache_states.append(ppr_cache_state)
+                        ppr_cache_states_by_walk.append([ppr_cache_state])
                     elif ppr_cache_state is not None:
-                        ppr_cache_states.extend(ppr_cache_state)
+                        ppr_cache_states_by_walk.append(list(ppr_cache_state))
+                # Walk indices used by the is_expanded filter below must line up
+                # with seed_types, so every walk must have returned a cache.
+                if len(ppr_cache_states_by_walk) != len(seed_types):
+                    raise ValueError(
+                        f"Expected one PPR cache per seed type walk ({len(seed_types)}), "
+                        f"got {len(ppr_cache_states_by_walk)}."
+                    )
                 # Keep the cache scan off the asyncio event-loop thread. The
                 # pybind wrapper releases the GIL around the C++ extraction.
-                sampled_edges = await asyncio.get_running_loop().run_in_executor(
+                (
+                    sampled_edges,
+                    cached_owner_masks_by_walk,
+                ) = await asyncio.get_running_loop().run_in_executor(
                     None,
                     self._extract_original_edges_from_ppr_caches,
                     node_dict,
-                    ppr_cache_states,
+                    ppr_cache_states_by_walk,
                 )
 
             if sampled_edges.num_sampled_edges:
@@ -1100,14 +1405,38 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             ) in ppr_edge_type_to_flat_weights.items():
                 rows = rows_dict.get(ppr_edge_type)
                 cols = cols_dict.get(ppr_edge_type)
+                flat_is_expanded = ppr_edge_type_to_flat_is_expanded[ppr_edge_type]
                 if rows is not None and cols is not None:
                     edge_index = torch.stack([rows, cols])
+                    if cached_owner_masks_by_walk is not None:
+                        # ``is_expanded`` records that the seed pushed the node, but
+                        # past ``max_fetch_iterations`` a push can run on a node whose
+                        # row this walk never cached. A walk for another seed node
+                        # type (e.g. a positive of a different type than the anchor)
+                        # may have cached that row, and the union of all walks' rows
+                        # is emitted, so a pushed-but-uncached owner would pick up
+                        # edges the anchor sampled alone never sees. Keep a push bit
+                        # only where this walk cached the row. Seeds of the same
+                        # node type share one walk and its cache, so this does not
+                        # separate them.
+                        walk_index = seed_type_to_walk_index[ppr_edge_type[0]]
+                        walk_cached_owner_masks = cached_owner_masks_by_walk[walk_index]
+                        neighbor_cached_mask = walk_cached_owner_masks[
+                            ppr_edge_type[2]
+                        ][cols.cpu()]
+                        flat_is_expanded = flat_is_expanded & neighbor_cached_mask.to(
+                            flat_is_expanded.device
+                        )
                 else:
                     edge_index = torch.zeros(2, 0, dtype=torch.long, device=self.device)
                     flat_weights = flat_weights.new_zeros((0, *flat_weights.shape[1:]))
+                    flat_is_expanded = flat_is_expanded.new_zeros((0,))
                 edge_type_repr = repr(ppr_edge_type)
                 metadata[f"{PPR_EDGE_INDEX_METADATA_KEY}{edge_type_repr}"] = edge_index
                 metadata[f"{PPR_WEIGHT_METADATA_KEY}{edge_type_repr}"] = flat_weights
+                metadata[f"{PPR_EXPANDED_METADATA_KEY}{edge_type_repr}"] = (
+                    flat_is_expanded
+                )
 
             sample_output = HeteroSamplerOutput(
                 node=node_dict,

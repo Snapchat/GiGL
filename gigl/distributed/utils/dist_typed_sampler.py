@@ -112,6 +112,14 @@ def parse_typed_channel_ratio_groups(
             f"got {ratio_sum} from ratios {typed_channel_ratio_list}."
         )
 
+    # The per-node expanded flag packs one bit per channel into a signed int64
+    # (gigl_core) and a torch.long tensor (transform); bit 63 would overflow.
+    if len(typed_channel_groups) > 63:
+        raise ValueError(
+            "typed_channel_ratios supports at most 63 channels (one bit each in "
+            f"the pushed-channel mask), got {len(typed_channel_groups)}."
+        )
+
     return typed_channel_groups, typed_channel_ratio_list
 
 
@@ -175,7 +183,8 @@ def build_edge_type_channel_group_edge_type_ids(
         edge_type_to_edge_type_id: Mapping from canonical edge type to the
             compact integer ID used by the C++ forward-push kernel.
         node_type_to_edge_types: Traversable edge types keyed by anchor node
-            type, after label-edge filtering and edge-direction handling.
+            type, after label-edge filtering, edge-direction handling and the
+            ``terminal_node_types`` filter.
         node_types: Ordered node types whose positions match the kernel's
             integer node-type IDs.
 
@@ -184,10 +193,14 @@ def build_edge_type_channel_group_edge_type_ids(
         integer edge-type IDs that channel may traverse from that node type.
 
     Raises:
-        ValueError: If a configured edge type is unknown, excluded from PPR
-            traversal, or cannot be traversed from any node type.
+        ValueError: If a configured edge type is unknown or not traversable
+            (a label edge type, or a traversal edge type
+            of a terminal node type), or if a channel cannot be traversed from
+            any node type.
     """
-    known_edge_types = set(edge_type_to_edge_type_id.keys())
+    known_edge_types: set[EdgeType] = set()
+    for traversable_edge_types in node_type_to_edge_types.values():
+        known_edge_types.update(traversable_edge_types)
     channel_edge_type_ids_by_node_type: TypedPPRChannelTraversalMaps = []
     for channel_edge_types in edge_type_groups:
         unknown_edge_types = set(channel_edge_types) - known_edge_types
