@@ -1,14 +1,18 @@
+from typing import Final
+
 DEFAULT_ORIGINAL_NODE_ID_FIELD = "node_id"
 DEFAULT_ENUMERATED_NODE_ID_FIELD = "int_id"
 
 # ORDER BY of the node enumeration: the sorted order of the original ids.
-SORTED_NODE_ENUMERATION_ORDER = "{original_node_id_field}"
+SORTED_NODE_ENUMERATION_ORDER: Final[str] = "{original_node_id_field}"
 
 # ORDER BY of the node enumeration: a hash of the original id, then the original id.
 # The original id makes the order total if two ids collide in the 64-bit hash.
 # TO_JSON_STRING renders every column type as a string, so FARM_FINGERPRINT is valid for INT64, STRING, BYTES, and more.
 # CAST(... AS STRING) fails on BYTES that are not valid UTF-8.
-HASHED_NODE_ENUMERATION_ORDER = "FARM_FINGERPRINT(TO_JSON_STRING({original_node_id_field})), {original_node_id_field}"
+HASHED_NODE_ENUMERATION_ORDER: Final[str] = (
+    "FARM_FINGERPRINT(TO_JSON_STRING({original_node_id_field})), {original_node_id_field}"
+)
 
 UNIQUE_NODE_ENUMERATION_QUERY = """
 WITH

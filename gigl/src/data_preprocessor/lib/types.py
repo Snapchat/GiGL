@@ -11,6 +11,7 @@ from tensorflow_transform import common_types
 
 from gigl.common import Uri
 from gigl.common.utils.feature_quantization import SUPPORTED_QUANTIZATION_BITS
+from gigl.common.utils.parse import str_to_bool
 
 # TODO (mkolodner-sc): Move these variables to a more general location, as they are used even outside of context of data preprocessor
 
@@ -46,18 +47,17 @@ def parse_hashed_node_enumeration_flag(feature_flags: Mapping[str, str]) -> bool
         feature_flags: The ``feature_flags`` of the task config.
 
     Returns:
-        True if the flag is absent or ``true``; False if it is ``false``. Case is ignored.
+        True if the flag is absent or true.
+
+        False if the flag is false.
+
+        Case is ignored.
 
     Raises:
-        ValueError: If the flag has any other value.
+        ValueError: If the flag is not a boolean spelling that ``str_to_bool`` accepts.
     """
-    value = feature_flags.get(DATA_PREPROCESSOR_HASHED_NODE_ENUMERATION_FLAG, "true")
-    if value.lower() == "true":
-        return True
-    if value.lower() == "false":
-        return False
-    raise ValueError(
-        f"Feature flag {DATA_PREPROCESSOR_HASHED_NODE_ENUMERATION_FLAG} must be 'true' or 'false', got '{value}'."
+    return str_to_bool(
+        feature_flags.get(DATA_PREPROCESSOR_HASHED_NODE_ENUMERATION_FLAG, "true")
     )
 
 

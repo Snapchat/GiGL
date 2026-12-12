@@ -42,7 +42,7 @@ class ParseHashedNodeEnumerationFlagTest(TestCase):
                 )
 
     def test_rejects_invalid_value(self) -> None:
-        for value in ["", "yes", "1", "hashed"]:
+        for value in ["", "maybe", "hashed", " true"]:
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     parse_hashed_node_enumeration_flag(
