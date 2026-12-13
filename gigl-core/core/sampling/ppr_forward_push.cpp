@@ -645,17 +645,26 @@ std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesByGroup(
             }
             auto& destinationStamps = lastEmittedRowIdByNodeType[static_cast<size_t>(destinationNodeTypeId)];
 
-            // Source node type per state. States of one sampler agree, but each state keeps its own table.
-            const int32_t firstSourceNodeTypeId = group.front()->_edgeTypeToSrcNtypeId[static_cast<size_t>(edgeTypeId)];
+            // Typed channels each traverse their own edge types, and a state records -1 for an edge
+            // type it does not traverse. Use the first state that traverses this edge type, and
+            // require every other traversing state to agree on its source node type.
+            int32_t sourceNodeTypeId = -1;
             for (const auto* const state : group) {
-                TORCH_CHECK(state->_edgeTypeToSrcNtypeId[static_cast<size_t>(edgeTypeId)] == firstSourceNodeTypeId,
+                const int32_t stateSourceNodeTypeId = state->_edgeTypeToSrcNtypeId[static_cast<size_t>(edgeTypeId)];
+                if (stateSourceNodeTypeId < 0) {
+                    continue;
+                }
+                if (sourceNodeTypeId < 0) {
+                    sourceNodeTypeId = stateSourceNodeTypeId;
+                }
+                TORCH_CHECK(stateSourceNodeTypeId == sourceNodeTypeId,
                             "All PPR states in a group must share the same edge source-type schema for original-edge "
                             "extraction.");
             }
-            if (firstSourceNodeTypeId < 0) {
+            if (sourceNodeTypeId < 0) {
                 continue;
             }
-            const auto& selectedSources = selectedNodesByNodeType[static_cast<size_t>(firstSourceNodeTypeId)];
+            const auto& selectedSources = selectedNodesByNodeType[static_cast<size_t>(sourceNodeTypeId)];
             if (selectedSources.distinctNodes.empty()) {
                 continue;
             }
@@ -665,6 +674,9 @@ std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesByGroup(
                 const uint64_t cacheKey = packKey(sourceNodeId, edgeTypeId);
                 bool rowIdAssigned = false;
                 for (const auto* const state : group) {
+                    if (state->_edgeTypeToSrcNtypeId[static_cast<size_t>(edgeTypeId)] < 0) {
+                        continue;
+                    }
                     auto cachedRowIter = state->_neighborCache.find(cacheKey);
                     if (cachedRowIter == state->_neighborCache.end()) {
                         continue;

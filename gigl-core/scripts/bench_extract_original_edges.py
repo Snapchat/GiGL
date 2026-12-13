@@ -4,7 +4,9 @@ Sizes are tunable with BENCH_EPS, BENCH_SEEDS, BENCH_TOPK. BENCH_BASE_PKG points
 site-packages/gigl_core directory to benchmark a previous build in a separate process.
 
 Usage: python bench_extract_original_edges.py --mode old,new --repeats 5 [--with-edge 0|1] [--check]
-"old" loops the single-call API per state; "new" uses the batched per-state call.
+"old" loops the single-call API once per state and "new" uses the batched per-state call. Both run the
+same optimized kernel in a current build; to benchmark the pre-optimization kernel, pass BENCH_BASE_PKG
+(a copy of an older site-packages/gigl_core) and use --mode old.
 Builds a synthetic 2-node-type / 3-edge-type graph, runs real PPRForwardPush states
 (2 walks x 2 typed channels = 4 states), then times the extraction call set.
 """

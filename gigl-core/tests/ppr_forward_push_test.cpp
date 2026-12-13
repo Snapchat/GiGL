@@ -892,6 +892,7 @@ const std::vector<int32_t> kEdgeTypeToDestinationNodeTypeId = {1, 0, 0};
 PPRForwardPush runRandomState(std::mt19937& generator,
                               const std::map<std::pair<int32_t, int64_t>, ReferenceRow>& adjacency,
                               bool includeEdgeIds,
+                              int64_t edgeIdOffset,
                               ReferenceCache& cache) {
     std::uniform_int_distribution<int64_t> nodeDistribution(0, kNumNodesPerType - 1);
     std::vector<int32_t> totalDegrees(kNumNodesPerType, 0);
@@ -921,7 +922,12 @@ PPRForwardPush runRandomState(std::mt19937& generator,
             std::vector<int64_t> flatEdgeIds;
             for (int64_t index = 0; index < nodeIds.size(0); ++index) {
                 int64_t nodeId = nodeIds[index].item<int64_t>();
-                const auto& row = adjacency.at({edgeTypeId, nodeId});
+                ReferenceRow row = adjacency.at({edgeTypeId, nodeId});
+                // Each state sees its own edge ids for the same (source, destination) edge, so the
+                // test can tell which state's edge id survives deduplication.
+                for (auto& edgeId : row.edgeIds) {
+                    edgeId += edgeIdOffset;
+                }
                 nodes.push_back(nodeId);
                 counts.push_back(static_cast<int64_t>(row.neighborIds.size()));
                 flatNeighbors.insert(flatNeighbors.end(), row.neighborIds.begin(), row.neighborIds.end());
@@ -1017,7 +1023,8 @@ TEST(PPRForwardPush, ExtractOriginalEdgesMatchesReferenceOnRandomMultigraphs) {
         for (int32_t edgeTypeId = 0; edgeTypeId < 3; ++edgeTypeId) {
             for (int64_t nodeId = 0; nodeId < kNumNodesPerType; ++nodeId) {
                 ReferenceRow row;
-                for (int neighbor = 0; neighbor < degreeDistribution(generator); ++neighbor) {
+                const int degree = degreeDistribution(generator);
+                for (int neighbor = 0; neighbor < degree; ++neighbor) {
                     // A small hot set makes repeated neighbors and cross-state overlap common.
                     row.neighborIds.push_back(neighbor % 3 == 0 ? nodeDistribution(generator) % 4 :
                                                                   nodeDistribution(generator));
@@ -1032,8 +1039,11 @@ TEST(PPRForwardPush, ExtractOriginalEdgesMatchesReferenceOnRandomMultigraphs) {
         std::vector<PPRForwardPush> states;
         states.reserve(static_cast<size_t>(numStates));
         for (int stateIndex = 0; stateIndex < numStates; ++stateIndex) {
-            states.push_back(
-                runRandomState(generator, adjacency, includeEdgeIds, caches[static_cast<size_t>(stateIndex)]));
+            states.push_back(runRandomState(generator,
+                                            adjacency,
+                                            includeEdgeIds,
+                                            /*edgeIdOffset=*/stateIndex * 100000,
+                                            caches[static_cast<size_t>(stateIndex)]));
         }
 
         // Selected sets: random subsets (with occasional repeated ids), sometimes empty or absent.
@@ -1086,4 +1096,52 @@ TEST(PPRForwardPush, ExtractOriginalEdgesMatchesReferenceOnRandomMultigraphs) {
     }
     // Guard against a vacuous comparison where nothing is ever extracted.
     EXPECT_GT(totalExpectedEdges, 500U);
+}
+
+TEST(PPRForwardPush, ExtractOriginalEdgesMergesChannelsWithDifferentEdgeTypeTables) {
+    // Node types 0 and 1; edge type 0 goes 0 -> 1 and edge type 1 goes 1 -> 0. One channel
+    // traverses both edge types, the other only edge type 0, so its table has no source node
+    // type (-1) for edge type 1.
+    auto makeChannel = [](const std::vector<std::vector<int32_t>>& nodeTypeToEdgeTypeIds) {
+        return PPRForwardPush(torch::tensor({0}, torch::kLong),
+                              /*seedNodeTypeId=*/0,
+                              /*alpha=*/0.5,
+                              /*requeueThresholdFactor=*/1e-9,
+                              nodeTypeToEdgeTypeIds,
+                              /*edgeTypeToDstNtypeId=*/{1, 0},
+                              {torch::tensor({1, 0}, torch::kInt), torch::tensor({0, 1}, torch::kInt)});
+    };
+    auto runChannel = [](PPRForwardPush& channel) {
+        while (auto frontier = channel.drainQueue()) {
+            NeighborFetchMap fetched;
+            for (const auto& [edgeTypeId, nodeIds] : *frontier) {
+                // Edge type 0 serves node 0 -> {1}; edge type 1 serves node 1 -> {0}.
+                int64_t neighborId = edgeTypeId == 0 ? 1 : 0;
+                fetched[edgeTypeId] = {nodeIds,
+                                       torch::tensor({neighborId}, torch::kLong),
+                                       torch::tensor({1}, torch::kLong),
+                                       torch::tensor({10 + edgeTypeId}, torch::kLong)};
+            }
+            channel.pushResiduals(fetched);
+        }
+    };
+    auto bothEdgeTypes = makeChannel({{0}, {1}});
+    auto firstEdgeTypeOnly = makeChannel({{0}, {}});
+    runChannel(bothEdgeTypes);
+    runChannel(firstEdgeTypeOnly);
+
+    std::unordered_map<int32_t, torch::Tensor> selected = {{0, torch::tensor({0}, torch::kLong)},
+                                                           {1, torch::tensor({1}, torch::kLong)}};
+    for (bool bothFirst : {true, false}) {
+        SCOPED_TRACE(::testing::Message() << "bothFirst " << bothFirst);
+        std::vector<const PPRForwardPush*> states =
+            bothFirst ? std::vector<const PPRForwardPush*>{&bothEdgeTypes, &firstEdgeTypeOnly} :
+                        std::vector<const PPRForwardPush*>{&firstEdgeTypeOnly, &bothEdgeTypes};
+        auto result = extractOriginalEdgesFromPPRCaches(states, selected, /*includeEdgeIds=*/true);
+        ASSERT_EQ(result.size(), 2U);
+        EXPECT_EQ(tensorToInt64Vector(result.at(0).rows), std::vector<int64_t>({0}));
+        EXPECT_EQ(tensorToInt64Vector(result.at(0).cols), std::vector<int64_t>({0}));
+        EXPECT_EQ(tensorToInt64Vector(result.at(1).rows), std::vector<int64_t>({0}));
+        EXPECT_EQ(tensorToInt64Vector(result.at(1).cols), std::vector<int64_t>({0}));
+    }
 }
