@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Final, Mapping, NamedTuple, Optional
+from typing import Any, Callable, Final, NamedTuple, Optional
 
 import apache_beam as beam
 import tensorflow as tf
@@ -11,7 +11,6 @@ from tensorflow_transform import common_types
 
 from gigl.common import Uri
 from gigl.common.utils.feature_quantization import SUPPORTED_QUANTIZATION_BITS
-from gigl.common.utils.parse import str_to_bool
 
 # TODO (mkolodner-sc): Move these variables to a more general location, as they are used even outside of context of data preprocessor
 
@@ -38,27 +37,6 @@ DATA_PREPROCESSOR_OUTPUT_FORMAT_FLAG: Final[str] = "data_preprocessor_output_for
 DATA_PREPROCESSOR_HASHED_NODE_ENUMERATION_FLAG: Final[str] = (
     "data_preprocessor_hashed_node_enumeration"
 )
-
-
-def parse_hashed_node_enumeration_flag(feature_flags: Mapping[str, str]) -> bool:
-    """Reads the ``data_preprocessor_hashed_node_enumeration`` feature flag.
-
-    Args:
-        feature_flags: The ``feature_flags`` of the task config.
-
-    Returns:
-        True if the flag is absent or true.
-
-        False if the flag is false.
-
-        Case is ignored.
-
-    Raises:
-        ValueError: If the flag is not a boolean spelling that ``str_to_bool`` accepts.
-    """
-    return str_to_bool(
-        feature_flags.get(DATA_PREPROCESSOR_HASHED_NODE_ENUMERATION_FLAG, "true")
-    )
 
 
 class DataPreprocessorOutputFormat(str, Enum):

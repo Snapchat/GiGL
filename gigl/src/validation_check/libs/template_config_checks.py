@@ -19,7 +19,6 @@ from gigl.src.data_preprocessor.lib.data_preprocessor_config import (
 from gigl.src.data_preprocessor.lib.types import (
     DATA_PREPROCESSOR_OUTPUT_FORMAT_FLAG,
     DataPreprocessorOutputFormat,
-    parse_hashed_node_enumeration_flag,
 )
 from gigl.src.inference.v1.lib.base_inferencer import BaseInferencer
 from gigl.src.post_process.lib.base_post_processor import BasePostProcessor
@@ -107,9 +106,7 @@ def check_data_preprocessor_hashed_node_enumeration_flag_valid(
     Raises:
         ValueError: If ``str_to_bool`` rejects the value of the flag.
     """
-    parse_hashed_node_enumeration_flag(
-        feature_flags=gbml_config_wrapper.gbml_config_pb.feature_flags
-    )
+    gbml_config_wrapper.should_use_hashed_node_enumeration
 
 
 def check_if_runtime_args_all_str(args_name: str, runtime_args: dict[str, Any]) -> None:

@@ -24,7 +24,10 @@ from gigl.src.common.types.pb_wrappers.trained_model_metadata import (
     TrainedModelMetadataPbWrapper,
 )
 from gigl.src.common.utils.file_loader import FileLoader
-from gigl.src.data_preprocessor.lib.types import FeatureSchema
+from gigl.src.data_preprocessor.lib.types import (
+    DATA_PREPROCESSOR_HASHED_NODE_ENUMERATION_FLAG,
+    FeatureSchema,
+)
 from snapchat.research.gbml import (
     dataset_metadata_pb2,
     flattened_graph_metadata_pb2,
@@ -568,5 +571,25 @@ class GbmlConfigPbWrapper:
         return str_to_bool(
             dict(self.gbml_config_pb.feature_flags).get(
                 "should_populate_embeddings_path", "True"
+            )
+        )
+
+    @property
+    def should_use_hashed_node_enumeration(self) -> bool:
+        """Whether the data preprocessor enumerates node ids in the order of a hash of the original id.
+
+        Reads the ``data_preprocessor_hashed_node_enumeration`` feature flag.
+
+        The flag defaults to True. If False, node ids are enumerated in the sorted order of the original ids.
+
+        Returns:
+            bool: True if the flag is absent or true, False if the flag is false. Case is ignored.
+
+        Raises:
+            ValueError: If the flag is not a boolean spelling that ``str_to_bool`` accepts.
+        """
+        return str_to_bool(
+            dict(self.gbml_config_pb.feature_flags).get(
+                DATA_PREPROCESSOR_HASHED_NODE_ENUMERATION_FLAG, "True"
             )
         )
