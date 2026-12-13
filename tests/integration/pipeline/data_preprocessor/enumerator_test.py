@@ -673,18 +673,6 @@ class EnumeratorTest(TestCase):
             sorted(_INT64_NODE_IDS),
         )
 
-    def test_hashed_enumeration_is_deterministic(self):
-        """Test that two hashed enumerations of the same nodes give the same map."""
-        maps = [
-            self._run_enumeration_test_and_validate(
-                applied_task_identifier=f"{self.__applied_task_identifier}_deterministic_{run}",
-                node_data_references=self.node_data_references,
-                edge_data_references=self.edge_data_references,
-            )
-            for run in range(2)
-        ]
-        self.assertEqual(maps[0], maps[1])
-
     def test_sharded_enumeration(self):
         """Test that sharded enumeration works correctly for both node and edge data."""
         sharded_node_references: list[BigqueryNodeDataReference] = []

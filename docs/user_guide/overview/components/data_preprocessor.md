@@ -33,18 +33,7 @@ The Data Preprocessor undertakes the following actions
   in the graph (e.g. “user-friends-user”), and assigns them corresponding “condensed” integer node and edge types.
 
 - Runs an “enumeration” step to internally map all the node ids to integers to mitigate space overhead. Other components
-  operate on these enumerated identifiers to reduce storage footprint, memory overhead, and network traffic. By default
-  the enumerated id of a node follows a hash of its original id, so the distributed partitioner, which gives each
-  machine a contiguous range of enumerated ids, spreads the nodes evenly even when original ids follow node age,
-  activity, or an upstream id scheme. Set the `data_preprocessor_hashed_node_enumeration` feature flag to `false` to
-  enumerate in the sorted order of the original ids instead (for example, when neighbors have nearby original ids). The
-  flag accepts `true` (the default) and `false`. Enumerated ids differ between runs with different values of the flag,
-  so anything that stores enumerated ids (cached partitions, saved splits, debug dumps) must come from the same run.
-  Models with one learned embedding per node (for example `LightGCN`, and the experimental knowledge graph embedding
-  model with a warm-start checkpoint) must be retrained after a preprocessor run with a different enumeration mode, or
-  the flag must be set to `false`: a reused model keeps its tensor shapes, so nothing fails, but each node reads the
-  embedding of a different node. The split membership of a node can also change between modes. Exported embeddings
-  remain keyed by original ids.
+  operate on these enumerated identifiers to reduce storage footprint, memory overhead, and network traffic.
 
 - For each node and edge type, spins up a Dataflow job which manifests a Tensorflow Transform pipeline to operationalize
   the user-defined transformations specified in the `get_nodes_preprocessing_spec` and `get_edges_preprocessing_spec`

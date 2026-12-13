@@ -25,16 +25,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
-- The data preprocessor enumerates node ids in the order of a hash of the original id (`FARM_FINGERPRINT`, then the
-  original id) instead of the sorted order of the original ids, so the contiguous ranges that the distributed
-  partitioner assigns to machines hold a pseudo-random sample of the nodes. Set the
-  `data_preprocessor_hashed_node_enumeration` feature flag to `false` to keep the sorted order. Enumerated ids differ
-  between runs with different values of the flag, and between a run before this change and one after it, so data that
-  holds enumerated ids must come from the same run. Models with one learned embedding per node (for example `LightGCN`,
-  and the experimental knowledge graph embedding model with a warm-start checkpoint) must be retrained after a
-  preprocessor run with a different enumeration mode, or the flag must be set to `false`: a reused model keeps its
-  tensor shapes, so nothing fails, but each node reads the embedding of a different node. Split membership of a node can
-  also change between modes. Exported embeddings remain keyed by original ids by @kmontemayor2-sc
+- The data preprocessor enumerates node ids in the order of a hash of the original id, so each partition holds a
+  pseudo-random sample of the nodes. Enumerated ids differ from earlier runs: retrain models with one learned embedding
+  per node (for example `LightGCN`), or set the `data_preprocessor_hashed_node_enumeration` feature flag to `false` to
+  keep the sorted order by @kmontemayor2-sc
 
 - The CPU and CUDA images use jemalloc (`LD_PRELOAD` of the distro `libjemalloc2`, `MALLOC_CONF=background_thread:true`)
   instead of glibc malloc, so GLT sampler worker processes return freed memory to the OS rather than growing for the
