@@ -75,34 +75,6 @@ struct CachedNeighborList {
     std::optional<std::vector<int64_t>> edgeIds;
 };
 
-struct OriginalEdgeDedupeKey {
-    // Original-edge extraction merges cached adjacency from several PPR states
-    // in typed PPR. Those states can fetch overlapping rows, so dedupe at the
-    // emitted-edge level rather than skipping a whole cached row. GiGL's logical
-    // edge identity is structural: edge type, source node, and destination node.
-    // Edge IDs are optional payload for edge features, not a separate identity.
-    int32_t edgeTypeId;
-    int32_t sourceNodeId;
-    int32_t destinationNodeId;
-
-    bool operator==(const OriginalEdgeDedupeKey& other) const {
-        return edgeTypeId == other.edgeTypeId && sourceNodeId == other.sourceNodeId &&
-               destinationNodeId == other.destinationNodeId;
-    }
-};
-
-struct OriginalEdgeDedupeKeyHash {
-    // Must match OriginalEdgeDedupeKey::operator==: hash the structural edge
-    // identity that GiGL uses to dedupe sampled edges.
-    size_t operator()(const OriginalEdgeDedupeKey& key) const {
-        size_t seed = std::hash<int32_t>{}(key.edgeTypeId);
-        auto combine = [&seed](size_t value) { seed ^= value + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2); };
-        combine(std::hash<int32_t>{}(key.sourceNodeId));
-        combine(std::hash<int32_t>{}(key.destinationNodeId));
-        return seed;
-    }
-};
-
 // Batched drain result for typed-PPR channels.
 //
 // Typed PPR keeps one PPRForwardPush state per channel.  During an iteration,
@@ -187,8 +159,8 @@ public:
     friend PPRExtractResult extractTypedTopKWithResidualTopUp(const std::vector<PPRForwardPush*>& states,
                                                               const std::vector<int32_t>& channelTargetCounts,
                                                               bool enableResidualTopUp);
-    friend OriginalEdgeExtractResult extractOriginalEdgesFromPPRCaches(
-        const std::vector<const PPRForwardPush*>& states,
+    friend std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesByGroup(
+        const std::vector<std::vector<const PPRForwardPush*>>& stateGroups,
         const std::unordered_map<int32_t, torch::Tensor>& selectedNodeIdsByNodeTypeId,
         bool includeEdgeIds);
 
@@ -298,6 +270,23 @@ PPRExtractResult extractTypedTopKWithResidualTopUp(const std::vector<PPRForwardP
 // states are used for typed PPR, where each channel owns its own cache. Duplicate
 // emitted edges shared by channels are emitted once.
 OriginalEdgeExtractResult extractOriginalEdgesFromPPRCaches(
+    const std::vector<const PPRForwardPush*>& states,
+    const std::unordered_map<int32_t, torch::Tensor>& selectedNodeIdsByNodeTypeId,
+    bool includeEdgeIds);
+
+// Same as calling extractOriginalEdgesFromPPRCaches once per group, but the
+// selected-node lookup tables are built once and shared by all groups. Edges
+// are deduplicated within each group only, so result[i] covers stateGroups[i].
+// Within a group the first state to cache an edge supplies its edge ID.
+std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesByGroup(
+    const std::vector<std::vector<const PPRForwardPush*>>& stateGroups,
+    const std::unordered_map<int32_t, torch::Tensor>& selectedNodeIdsByNodeTypeId,
+    bool includeEdgeIds);
+
+// Convenience form of the above with one group per state: result[i] equals
+// extractOriginalEdgesFromPPRCaches({states[i]}, ...). Per-state attribution is
+// kept, so callers can still tell which state cached which edges.
+std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesPerState(
     const std::vector<const PPRForwardPush*>& states,
     const std::unordered_map<int32_t, torch::Tensor>& selectedNodeIdsByNodeTypeId,
     bool includeEdgeIds);

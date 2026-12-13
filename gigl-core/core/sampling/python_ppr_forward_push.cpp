@@ -106,19 +106,29 @@ static PPRExtractResult extractTypedTopKWithResidualTopUpWrapper(const py::seque
     return result;
 }
 
-static OriginalEdgeExtractResult extractOriginalEdgesFromPPRCachesWrapper(const py::sequence& states,
-                                                                          const py::dict& selectedNodeIdsByNodeTypeId,
-                                                                          bool includeEdgeIds) {
+static std::unordered_map<int32_t, torch::Tensor> selectedNodeTensorsFromDict(
+    const py::dict& selectedNodeIdsByNodeTypeId) {
+    std::unordered_map<int32_t, torch::Tensor> selectedNodeTensorsByNodeTypeId;
+    for (auto item : selectedNodeIdsByNodeTypeId) {
+        selectedNodeTensorsByNodeTypeId[item.first.cast<int32_t>()] = item.second.cast<torch::Tensor>();
+    }
+    return selectedNodeTensorsByNodeTypeId;
+}
+
+static std::vector<const PPRForwardPush*> statePointersFromSequence(const py::sequence& states) {
     std::vector<const PPRForwardPush*> statePtrs;
     statePtrs.reserve(py::len(states));
     for (py::handle stateObj : states) {
         statePtrs.push_back(&stateObj.cast<PPRForwardPush&>());
     }
+    return statePtrs;
+}
 
-    std::unordered_map<int32_t, torch::Tensor> selectedNodeTensorsByNodeTypeId;
-    for (auto item : selectedNodeIdsByNodeTypeId) {
-        selectedNodeTensorsByNodeTypeId[item.first.cast<int32_t>()] = item.second.cast<torch::Tensor>();
-    }
+static OriginalEdgeExtractResult extractOriginalEdgesFromPPRCachesWrapper(const py::sequence& states,
+                                                                          const py::dict& selectedNodeIdsByNodeTypeId,
+                                                                          bool includeEdgeIds) {
+    std::vector<const PPRForwardPush*> statePtrs = statePointersFromSequence(states);
+    auto selectedNodeTensorsByNodeTypeId = selectedNodeTensorsFromDict(selectedNodeIdsByNodeTypeId);
 
     // Pybind converts the returned map into dict[int, OriginalEdgeExtractTensors];
     // the optional edge_ids field becomes None when absent. Tensor values are
@@ -129,6 +139,19 @@ static OriginalEdgeExtractResult extractOriginalEdgesFromPPRCachesWrapper(const 
         result = extractOriginalEdgesFromPPRCaches(statePtrs, selectedNodeTensorsByNodeTypeId, includeEdgeIds);
     }
     return result;
+}
+
+static std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesPerStateWrapper(
+    const py::sequence& states, const py::dict& selectedNodeIdsByNodeTypeId, bool includeEdgeIds) {
+    std::vector<const PPRForwardPush*> statePtrs = statePointersFromSequence(states);
+    auto selectedNodeTensorsByNodeTypeId = selectedNodeTensorsFromDict(selectedNodeIdsByNodeTypeId);
+
+    std::vector<OriginalEdgeExtractResult> results;
+    {
+        py::gil_scoped_release release;
+        results = extractOriginalEdgesFromPPRCachesPerState(statePtrs, selectedNodeTensorsByNodeTypeId, includeEdgeIds);
+    }
+    return results;
 }
 
 } // namespace gigl
@@ -204,6 +227,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("enable_residual_topup"));
     m.def("extract_original_edges_from_ppr_caches",
           &gigl::extractOriginalEdgesFromPPRCachesWrapper,
+          py::arg("states"),
+          py::arg("selected_node_ids_by_node_type_id"),
+          py::arg("include_edge_ids"));
+    m.def("extract_original_edges_from_ppr_caches_per_state",
+          &gigl::extractOriginalEdgesFromPPRCachesPerStateWrapper,
           py::arg("states"),
           py::arg("selected_node_ids_by_node_type_id"),
           py::arg("include_edge_ids"));

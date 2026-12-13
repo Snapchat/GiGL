@@ -3,6 +3,9 @@
 
 #include <algorithm>
 #include <map>
+#include <random>
+#include <set>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -864,4 +867,223 @@ TEST(PPRForwardPush, ConstructorRejectsUnsupportedDegreeDtype) {
                                 /*edgeTypeToDstNtypeId=*/{0},
                                 {torch::tensor(std::vector<float>{1.0F}, torch::kFloat)}),
                  c10::Error);
+}
+
+namespace {
+
+// One cached adjacency row the test pushed into a state: the neighbors (with repeats for
+// multi-edges) and their edge ids, in the order they were cached.
+struct ReferenceRow {
+    std::vector<int64_t> neighborIds;
+    std::vector<int64_t> edgeIds;
+};
+// (edge type id, source node id) -> row, i.e. the cache contents of one state.
+using ReferenceCache = std::map<std::pair<int32_t, int64_t>, ReferenceRow>;
+using EdgeTriple = std::tuple<int64_t, int64_t, int64_t>; // (row, col, edge id or -1)
+
+constexpr int32_t kNumNodesPerType = 40;
+// Two node types (0, 1) and three edge types: 0 is 0->1, 1 is 1->0, 2 is 0->0.
+const std::vector<std::vector<int32_t>> kNodeTypeToEdgeTypeIds = {{0, 2}, {1}};
+const std::vector<int32_t> kEdgeTypeToSourceNodeTypeId = {0, 1, 0};
+const std::vector<int32_t> kEdgeTypeToDestinationNodeTypeId = {1, 0, 0};
+
+// Runs one state to convergence over a random multigraph, serving rows from `adjacency`
+// and recording every row it caches.
+PPRForwardPush runRandomState(std::mt19937& generator,
+                              const std::map<std::pair<int32_t, int64_t>, ReferenceRow>& adjacency,
+                              bool includeEdgeIds,
+                              ReferenceCache& cache) {
+    std::uniform_int_distribution<int64_t> nodeDistribution(0, kNumNodesPerType - 1);
+    std::vector<int32_t> totalDegrees(kNumNodesPerType, 0);
+    std::vector<std::vector<int32_t>> degreesByNodeType(2, totalDegrees);
+    for (const auto& [key, row] : adjacency) {
+        degreesByNodeType[static_cast<size_t>(kEdgeTypeToSourceNodeTypeId[static_cast<size_t>(key.first)])]
+                         [static_cast<size_t>(key.second)] += static_cast<int32_t>(row.neighborIds.size());
+    }
+    PPRForwardPush state(
+        torch::tensor({nodeDistribution(generator), nodeDistribution(generator)}, torch::kLong),
+        /*seedNodeTypeId=*/0,
+        /*alpha=*/0.5,
+        /*requeueThresholdFactor=*/0.002,
+        kNodeTypeToEdgeTypeIds,
+        kEdgeTypeToDestinationNodeTypeId,
+        {torch::tensor(degreesByNodeType[0], torch::kInt), torch::tensor(degreesByNodeType[1], torch::kInt)});
+    while (true) {
+        auto frontier = state.drainQueue();
+        if (!frontier.has_value()) {
+            break;
+        }
+        NeighborFetchMap fetched;
+        for (const auto& [edgeTypeId, nodeIds] : *frontier) {
+            std::vector<int64_t> nodes;
+            std::vector<int64_t> flatNeighbors;
+            std::vector<int64_t> counts;
+            std::vector<int64_t> flatEdgeIds;
+            for (int64_t index = 0; index < nodeIds.size(0); ++index) {
+                int64_t nodeId = nodeIds[index].item<int64_t>();
+                const auto& row = adjacency.at({edgeTypeId, nodeId});
+                nodes.push_back(nodeId);
+                counts.push_back(static_cast<int64_t>(row.neighborIds.size()));
+                flatNeighbors.insert(flatNeighbors.end(), row.neighborIds.begin(), row.neighborIds.end());
+                flatEdgeIds.insert(flatEdgeIds.end(), row.edgeIds.begin(), row.edgeIds.end());
+                cache[{edgeTypeId, nodeId}] = row;
+            }
+            fetched[edgeTypeId] = {
+                torch::tensor(nodes, torch::kLong),
+                torch::tensor(flatNeighbors, torch::kLong),
+                torch::tensor(counts, torch::kLong),
+                includeEdgeIds ? std::optional<torch::Tensor>(torch::tensor(flatEdgeIds, torch::kLong)) : std::nullopt};
+        }
+        state.pushResiduals(fetched);
+    }
+    return state;
+}
+
+// Straightforward model of the extraction contract: per edge type, every cached edge whose
+// endpoints are both selected, keeping the first copy of each (source, destination) pair
+// when scanning the states in order and each row in neighbor order.
+std::map<int32_t, std::set<EdgeTriple>> referenceExtract(const std::vector<const ReferenceCache*>& caches,
+                                                         const std::map<int32_t, std::vector<int64_t>>& selected,
+                                                         bool includeEdgeIds) {
+    std::map<int32_t, std::map<int32_t, int64_t>> localIndexByNodeType; // first index wins
+    for (const auto& [nodeTypeId, nodeIds] : selected) {
+        for (size_t index = 0; index < nodeIds.size(); ++index) {
+            localIndexByNodeType[nodeTypeId].emplace(static_cast<int32_t>(nodeIds[index]), static_cast<int64_t>(index));
+        }
+    }
+    std::map<int32_t, std::set<EdgeTriple>> expected;
+    std::set<std::tuple<int32_t, int64_t, int64_t>> seenEdges;
+    for (const auto* cache : caches) {
+        for (const auto& [key, row] : *cache) {
+            auto [edgeTypeId, sourceNodeId] = key;
+            auto& sourceIndices = localIndexByNodeType[kEdgeTypeToSourceNodeTypeId[static_cast<size_t>(edgeTypeId)]];
+            auto& destinationIndices =
+                localIndexByNodeType[kEdgeTypeToDestinationNodeTypeId[static_cast<size_t>(edgeTypeId)]];
+            auto sourceIter = sourceIndices.find(static_cast<int32_t>(sourceNodeId));
+            if (sourceIter == sourceIndices.end()) {
+                continue;
+            }
+            for (size_t neighborIndex = 0; neighborIndex < row.neighborIds.size(); ++neighborIndex) {
+                auto destinationIter = destinationIndices.find(static_cast<int32_t>(row.neighborIds[neighborIndex]));
+                if (destinationIter == destinationIndices.end()) {
+                    continue;
+                }
+                if (!seenEdges.emplace(edgeTypeId, sourceNodeId, row.neighborIds[neighborIndex]).second) {
+                    continue;
+                }
+                expected[edgeTypeId].emplace(
+                    sourceIter->second, destinationIter->second, includeEdgeIds ? row.edgeIds[neighborIndex] : -1);
+            }
+        }
+    }
+    return expected;
+}
+
+std::map<int32_t, std::set<EdgeTriple>> toTripleSets(const gigl::OriginalEdgeExtractResult& result) {
+    std::map<int32_t, std::set<EdgeTriple>> triples;
+    for (const auto& [edgeTypeId, tensors] : result) {
+        auto rows = tensorToInt64Vector(tensors.rows);
+        auto cols = tensorToInt64Vector(tensors.cols);
+        std::vector<int64_t> edgeIds;
+        if (tensors.edgeIds.has_value()) {
+            edgeIds = tensorToInt64Vector(tensors.edgeIds.value());
+        }
+        EXPECT_EQ(rows.size(), cols.size());
+        // Every emitted edge must be distinct, so a size mismatch below flags duplicates.
+        size_t numEmitted = rows.size();
+        for (size_t index = 0; index < numEmitted; ++index) {
+            triples[edgeTypeId].emplace(rows[index], cols[index], edgeIds.empty() ? -1 : edgeIds[index]);
+        }
+        EXPECT_EQ(triples[edgeTypeId].size(), numEmitted) << "duplicate emitted edge for edge type " << edgeTypeId;
+    }
+    return triples;
+}
+
+} // namespace
+
+TEST(PPRForwardPush, ExtractOriginalEdgesMatchesReferenceOnRandomMultigraphs) {
+    std::mt19937 generator(12345);
+    std::uniform_int_distribution<int64_t> nodeDistribution(0, kNumNodesPerType - 1);
+    std::uniform_int_distribution<int> degreeDistribution(0, 7);
+    std::uniform_int_distribution<int> numStatesDistribution(1, 3);
+    size_t totalExpectedEdges = 0;
+    for (int trial = 0; trial < 60; ++trial) {
+        const bool includeEdgeIds = (trial % 2) == 0;
+        SCOPED_TRACE(::testing::Message() << "trial " << trial << " includeEdgeIds " << includeEdgeIds);
+
+        // Random multigraph: neighbors may repeat inside a row, and edge ids are unique per edge.
+        std::map<std::pair<int32_t, int64_t>, ReferenceRow> adjacency;
+        int64_t nextEdgeId = 1000;
+        for (int32_t edgeTypeId = 0; edgeTypeId < 3; ++edgeTypeId) {
+            for (int64_t nodeId = 0; nodeId < kNumNodesPerType; ++nodeId) {
+                ReferenceRow row;
+                for (int neighbor = 0; neighbor < degreeDistribution(generator); ++neighbor) {
+                    // A small hot set makes repeated neighbors and cross-state overlap common.
+                    row.neighborIds.push_back(neighbor % 3 == 0 ? nodeDistribution(generator) % 4 :
+                                                                  nodeDistribution(generator));
+                    row.edgeIds.push_back(nextEdgeId++);
+                }
+                adjacency[{edgeTypeId, nodeId}] = row;
+            }
+        }
+
+        int numStates = numStatesDistribution(generator);
+        std::vector<ReferenceCache> caches(static_cast<size_t>(numStates));
+        std::vector<PPRForwardPush> states;
+        states.reserve(static_cast<size_t>(numStates));
+        for (int stateIndex = 0; stateIndex < numStates; ++stateIndex) {
+            states.push_back(
+                runRandomState(generator, adjacency, includeEdgeIds, caches[static_cast<size_t>(stateIndex)]));
+        }
+
+        // Selected sets: random subsets (with occasional repeated ids), sometimes empty or absent.
+        std::map<int32_t, std::vector<int64_t>> selected;
+        std::unordered_map<int32_t, torch::Tensor> selectedTensors;
+        for (int32_t nodeTypeId = 0; nodeTypeId < 2; ++nodeTypeId) {
+            int mode = (trial + nodeTypeId) % 5;
+            if (mode == 4) {
+                continue; // type absent from the map
+            }
+            std::vector<int64_t> nodeIds;
+            if (mode != 3) { // mode 3 is an empty selection
+                for (int64_t nodeId = 0; nodeId < kNumNodesPerType; ++nodeId) {
+                    if (generator() % 3 != 0) {
+                        nodeIds.push_back(nodeId);
+                    }
+                }
+                std::shuffle(nodeIds.begin(), nodeIds.end(), generator);
+                if (mode == 2 && !nodeIds.empty()) {
+                    nodeIds.push_back(nodeIds.front()); // repeated id: the first index must win
+                }
+            }
+            selected[nodeTypeId] = nodeIds;
+            selectedTensors[nodeTypeId] = torch::tensor(nodeIds, torch::kLong);
+        }
+
+        std::vector<const PPRForwardPush*> statePointers;
+        std::vector<const ReferenceCache*> cachePointers;
+        for (int stateIndex = 0; stateIndex < numStates; ++stateIndex) {
+            statePointers.push_back(&states[static_cast<size_t>(stateIndex)]);
+            cachePointers.push_back(&caches[static_cast<size_t>(stateIndex)]);
+        }
+
+        // All states merged into one result.
+        auto expectedMerged = referenceExtract(cachePointers, selected, includeEdgeIds);
+        for (const auto& [edgeTypeId, triples] : expectedMerged) {
+            totalExpectedEdges += triples.size();
+        }
+        EXPECT_EQ(toTripleSets(extractOriginalEdgesFromPPRCaches(statePointers, selectedTensors, includeEdgeIds)),
+                  expectedMerged);
+
+        // One result per state, each deduplicated on its own.
+        auto perState = gigl::extractOriginalEdgesFromPPRCachesPerState(statePointers, selectedTensors, includeEdgeIds);
+        ASSERT_EQ(perState.size(), statePointers.size());
+        for (size_t stateIndex = 0; stateIndex < statePointers.size(); ++stateIndex) {
+            EXPECT_EQ(toTripleSets(perState[stateIndex]),
+                      referenceExtract({cachePointers[stateIndex]}, selected, includeEdgeIds))
+                << "state " << stateIndex;
+        }
+    }
+    // Guard against a vacuous comparison where nothing is ever extracted.
+    EXPECT_GT(totalExpectedEdges, 500U);
 }

@@ -252,3 +252,24 @@ def extract_original_edges_from_ppr_caches(
         Per-edge-type ``OriginalEdgeExtractTensors`` keyed by integer edge type ID.
     """
     ...
+
+def extract_original_edges_from_ppr_caches_per_state(
+    states: Sequence[PPRForwardPush],
+    selected_node_ids_by_node_type_id: dict[int, torch.Tensor],
+    include_edge_ids: bool,
+) -> list[dict[int, OriginalEdgeExtractTensors]]:
+    """Extract original graph edges separately for each completed PPR state.
+
+    Element ``i`` equals ``extract_original_edges_from_ppr_caches([states[i]], ...)`` up to
+    edge order, but the selected-node lookup tables are built once for all states.
+
+    Args:
+        states: Completed ``PPRForwardPush`` states whose neighbor caches supply the edges.
+        selected_node_ids_by_node_type_id: Selected node IDs keyed by integer node type ID;
+            only edges among these nodes are emitted.
+        include_edge_ids: Whether to populate ``OriginalEdgeExtractTensors.edge_ids``.
+
+    Returns:
+        One per-edge-type ``OriginalEdgeExtractTensors`` dict per state, aligned with ``states``.
+    """
+    ...
