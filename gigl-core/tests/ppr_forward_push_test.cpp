@@ -285,6 +285,31 @@ TEST(PPRForwardPush, ExtractOriginalEdgesKeepsDifferentNeighborsFromSameRowAcros
     EXPECT_FALSE(edgeIds.has_value());
 }
 
+TEST(PPRForwardPush, ExtractOriginalEdgesOrdersBySourceLocalIndexThenStateThenNeighborOrder) {
+    // Selected nodes {2, 0, 1} have local indices {0, 1, 2}, so source node 2 comes before source node 0.
+    auto channel0 = makeState(/*seeds=*/{0}, /*alpha=*/0.5, /*requeueThresholdFactor=*/1e-9, /*degrees=*/{2, 0, 1});
+    auto channel1 = makeState(/*seeds=*/{0}, /*alpha=*/0.5, /*requeueThresholdFactor=*/1e-9, /*degrees=*/{1, 0, 1});
+
+    channel0.drainQueue();
+    channel0.pushResiduals(
+        makeFetched(/*edgeTypeId=*/0, /*nodeIds=*/{0, 2}, /*flatNeighborIds=*/{2, 1, 1}, /*counts=*/{2, 1}));
+    channel1.drainQueue();
+    channel1.pushResiduals(
+        makeFetched(/*edgeTypeId=*/0, /*nodeIds=*/{0, 2}, /*flatNeighborIds=*/{0, 0}, /*counts=*/{1, 1}));
+
+    auto result = extractOriginalEdgesFromPPRCaches(std::vector<const PPRForwardPush*>{&channel0, &channel1},
+                                                    {{0, torch::tensor({2, 0, 1}, torch::kLong)}},
+                                                    /*includeEdgeIds=*/false);
+
+    ASSERT_NE(result.find(0), result.end());
+    const auto& [rows, cols, edgeIds] = result.at(0);
+    // Source local 0 (node 2): state 0 gives node 1 (local 2), then state 1 gives node 0 (local 1).
+    // Source local 1 (node 0): state 0 gives nodes 2, 1 (locals 0, 2) in cached order, then state 1 gives node 0
+    // (local 1).
+    EXPECT_EQ(tensorToInt64Vector(rows), std::vector<int64_t>({0, 0, 1, 1, 1}));
+    EXPECT_EQ(tensorToInt64Vector(cols), std::vector<int64_t>({2, 1, 0, 2, 1}));
+}
+
 TEST(PPRForwardPush, ExtractOriginalEdgesDeduplicatesStructurallyWhenEdgeIdsAreAvailable) {
     auto channel0 = makeState(/*seeds=*/{0}, /*alpha=*/0.5, /*requeueThresholdFactor=*/1e-9, /*degrees=*/{2, 0});
     auto channel1 = makeState(/*seeds=*/{0}, /*alpha=*/0.5, /*requeueThresholdFactor=*/1e-9, /*degrees=*/{2, 0});

@@ -41,16 +41,6 @@ static uint64_t packKey(int32_t nodeId, int32_t edgeTypeId) {
     return (static_cast<uint64_t>(static_cast<uint32_t>(nodeId)) << 32) | static_cast<uint32_t>(edgeTypeId);
 }
 
-static int32_t unpackNodeId(uint64_t key) {
-    return static_cast<int32_t>(static_cast<uint32_t>(key >> 32));
-}
-
-static int32_t unpackEdgeTypeId(uint64_t key) {
-    // Match packKey(): discard the high source-node bits, then interpret the
-    // low 32 bits using the original signed int32_t edge-type representation.
-    return static_cast<int32_t>(static_cast<uint32_t>(key));
-}
-
 // Reads one node's total out-degree from a resolved degree view. Returns 0 when the node type has
 // no degree data, which happens in two cases:
 //   - a destination-only node type, which has no outgoing edge types;
@@ -593,9 +583,10 @@ std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesByGroup(
     // agree on the compact node/edge-type IDs before merging their caches.
     const PPRForwardPush* firstState = nullptr;
     for (const auto& group : stateGroups) {
-        TORCH_CHECK(!group.empty(), "extractOriginalEdgesFromPPRCaches requires at least one PPR state per group.");
+        TORCH_CHECK(!group.empty(),
+                    "extractOriginalEdgesFromPPRCachesByGroup requires at least one PPR state per group.");
         for (const auto* const state : group) {
-            TORCH_CHECK(state != nullptr, "extractOriginalEdgesFromPPRCaches received a null PPR state.");
+            TORCH_CHECK(state != nullptr, "extractOriginalEdgesFromPPRCachesByGroup received a null PPR state.");
             if (firstState == nullptr) {
                 firstState = state;
             }
@@ -620,8 +611,8 @@ std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesByGroup(
     const auto selectedNodesByNodeType = buildSelectedNodesByNodeType(selectedNodeIdsByNodeTypeId, numNodeTypes);
 
     // Per destination node type, the id of the last (source row, edge type) that emitted each
-    // destination local index. It replaces a hash set of emitted edges: a destination was already
-    // emitted for the current source row exactly when its stamp equals the current row's id.
+    // destination local index. A destination was already emitted for the current source row exactly
+    // when its stamp equals the current row's id. Row ids start at 1, so 0 means "never emitted".
     std::vector<std::vector<uint64_t>> lastEmittedRowIdByNodeType(static_cast<size_t>(numNodeTypes));
     for (size_t nodeTypeId = 0; nodeTypeId < lastEmittedRowIdByNodeType.size(); ++nodeTypeId) {
         lastEmittedRowIdByNodeType[nodeTypeId].assign(
