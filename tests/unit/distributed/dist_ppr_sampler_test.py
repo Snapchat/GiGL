@@ -46,6 +46,7 @@ from gigl.distributed.utils.dist_typed_sampler import TypedPPRChannelKey
 from gigl.types.graph import (
     DEFAULT_HOMOGENEOUS_EDGE_TYPE,
     DEFAULT_HOMOGENEOUS_NODE_TYPE,
+    is_label_edge_type,
 )
 from tests.test_assets.distributed.test_dataset import (
     STORY,
@@ -940,6 +941,9 @@ def _run_ppr_ablp_label_edges_do_not_affect_anchor_ppr(_: int) -> None:
     reachable via message-passing edges.  Asserts that story 1 does not appear
     in user 0's PPR neighborhood, confirming that label edge types are not
     traversed during PPR walks.
+
+    Also asserts that the extracted original edges (``include_sampled_edges``)
+    contain no label edge type and no edge between user 0 and story 1.
     """
     create_test_process_group()
 
@@ -969,6 +973,7 @@ def _run_ppr_ablp_label_edges_do_not_affect_anchor_ppr(_: int) -> None:
             alpha=_TEST_ALPHA,
             eps=_TEST_EPS,
             max_ppr_nodes=_TEST_MAX_PPR_NODES,
+            include_sampled_edges=True,
         ),
         pin_memory_device=torch.device("cpu"),
         batch_size=1,
@@ -988,6 +993,31 @@ def _run_ppr_ablp_label_edges_do_not_affect_anchor_ppr(_: int) -> None:
     # story 0 is reachable via message-passing and must be present.
     assert 0 in sampler_ppr[str(STORY)], (
         "story 0 missing from user 0's PPR output — message-passing edge was not traversed"
+    )
+
+    # Story 1 is a co-seeded ABLP positive, so it is in the batch. Otherwise the
+    # absence check below would be vacuous.
+    assert 1 in datum[STORY].node.tolist()
+
+    for edge_type in datum.edge_types:
+        assert not is_label_edge_type(edge_type), (
+            f"label edge type {edge_type} appeared in the batch output"
+        )
+
+    # Compare endpoints as (node_type, global_id) so source/owner orientation
+    # does not matter.
+    user_0_story_1 = {(str(USER), 0), (str(STORY), 1)}
+    user_0_story_0 = {(str(USER), 0), (str(STORY), 0)}
+    extracted_endpoints: list[set[tuple[str, int]]] = []
+    for edge_type, source_id, owner_id in _raw_original_edges(datum):
+        extracted_endpoints.append(
+            {(edge_type[0], source_id), (edge_type[2], owner_id)}
+        )
+    assert user_0_story_0 in extracted_endpoints, (
+        "message-passing edge user 0 - story 0 was not extracted"
+    )
+    assert user_0_story_1 not in extracted_endpoints, (
+        "an edge between user 0 and story 1 was extracted — label edge leaked"
     )
 
     shutdown_rpc()
