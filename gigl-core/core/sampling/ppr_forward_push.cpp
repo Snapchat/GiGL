@@ -555,6 +555,8 @@ std::vector<SelectedNodes> buildSelectedNodesByNodeType(
 }
 
 // Wraps a vector's heap buffer as an int64 tensor without copying. The tensor owns the vector.
+// TODO: Make this generic over the element type, move it above its first user, and use it for
+// the other returned tensors in this file, which copy through torch::tensor(vector) today.
 torch::Tensor tensorFromVector(std::vector<int64_t>&& values) {
     auto* const owner = new std::vector<int64_t>(std::move(values));
     return torch::from_blob(
@@ -581,28 +583,29 @@ std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesByGroup(
     // All states are expected to come from the same sampler invocation. Typed
     // PPR creates one state per traversal channel, so verify that those channels
     // agree on the compact node/edge-type IDs before merging their caches.
-    const PPRForwardPush* firstState = nullptr;
     for (const auto& group : stateGroups) {
         TORCH_CHECK(!group.empty(),
                     "extractOriginalEdgesFromPPRCachesByGroup requires at least one PPR state per group.");
         for (const auto* const state : group) {
             TORCH_CHECK(state != nullptr, "extractOriginalEdgesFromPPRCachesByGroup received a null PPR state.");
-            if (firstState == nullptr) {
-                firstState = state;
-            }
-            TORCH_CHECK(state->_numNodeTypes == firstState->_numNodeTypes,
+        }
+    }
+    const PPRForwardPush& firstState = *stateGroups.front().front();
+    for (const auto& group : stateGroups) {
+        for (const auto* const state : group) {
+            TORCH_CHECK(state->_numNodeTypes == firstState._numNodeTypes,
                         "All PPR states must share the same node type schema for original-edge extraction. Expected ",
-                        firstState->_numNodeTypes,
+                        firstState._numNodeTypes,
                         " node types from the first state, received ",
                         state->_numNodeTypes,
                         ".");
-            TORCH_CHECK(state->_edgeTypeToDstNtypeId == firstState->_edgeTypeToDstNtypeId,
+            TORCH_CHECK(state->_edgeTypeToDstNtypeId == firstState._edgeTypeToDstNtypeId,
                         "All PPR states must share the same edge destination-type schema for original-edge "
                         "extraction.");
         }
     }
-    const int32_t numNodeTypes = firstState->_numNodeTypes;
-    const auto& edgeTypeToDestinationNodeTypeId = firstState->_edgeTypeToDstNtypeId;
+    const int32_t numNodeTypes = firstState._numNodeTypes;
+    const auto& edgeTypeToDestinationNodeTypeId = firstState._edgeTypeToDstNtypeId;
     const auto numEdgeTypes = static_cast<int32_t>(edgeTypeToDestinationNodeTypeId.size());
 
     // Convert each selected global node ID to its local HeteroData index. The
@@ -660,7 +663,8 @@ std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesByGroup(
                 continue;
             }
 
-            EdgeTypeBuffers* buffers = nullptr;
+            // Edge types that emit nothing keep an empty entry, which materialization skips.
+            EdgeTypeBuffers& buffers = buffersByEdgeType[edgeTypeId];
             for (const auto& [sourceNodeId, sourceLocalIndex] : selectedSources.distinctNodes) {
                 const uint64_t cacheKey = packKey(sourceNodeId, edgeTypeId);
                 bool rowIdAssigned = false;
@@ -673,7 +677,9 @@ std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesByGroup(
                         continue;
                     }
                     const CachedNeighborList& cachedNeighbors = cachedRowIter->second;
-                    const std::vector<int64_t>* cachedEdgeIds = nullptr;
+                    // Borrowed from the cache row, which outlives this loop body; see pushResiduals for
+                    // why this is an optional reference_wrapper.
+                    std::optional<std::reference_wrapper<const std::vector<int64_t>>> cachedEdgeIds;
                     if (includeEdgeIds) {
                         // Edge IDs are optional cache payload. If the Python caller
                         // asks us to preserve them, every cached neighbor in this row
@@ -682,8 +688,9 @@ std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesByGroup(
                                     "Original edge ids are required but were not cached for edge type id ",
                                     edgeTypeId,
                                     ".");
-                        cachedEdgeIds = &cachedNeighbors.edgeIds.value(); // NOLINT(bugprone-unchecked-optional-access)
-                        TORCH_CHECK(cachedEdgeIds->size() == cachedNeighbors.neighborIds.size(),
+                        cachedEdgeIds =
+                            std::cref(cachedNeighbors.edgeIds.value()); // NOLINT(bugprone-unchecked-optional-access)
+                        TORCH_CHECK(cachedEdgeIds->get().size() == cachedNeighbors.neighborIds.size(),
                                     "Cached edge ids do not align with cached neighbors for edge type id ",
                                     edgeTypeId,
                                     ".");
@@ -709,13 +716,10 @@ std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesByGroup(
                             continue;
                         }
                         lastEmittedRowId = currentRowId;
-                        if (buffers == nullptr) {
-                            buffers = &buffersByEdgeType[edgeTypeId];
-                        }
-                        buffers->rows.push_back(sourceLocalIndex);
-                        buffers->cols.push_back(destinationLocalIndex);
-                        if (cachedEdgeIds != nullptr) {
-                            buffers->edgeIds.push_back((*cachedEdgeIds)[neighborIndex]);
+                        buffers.rows.push_back(sourceLocalIndex);
+                        buffers.cols.push_back(destinationLocalIndex);
+                        if (cachedEdgeIds) {
+                            buffers.edgeIds.push_back(cachedEdgeIds->get()[neighborIndex]);
                         }
                     }
                 }

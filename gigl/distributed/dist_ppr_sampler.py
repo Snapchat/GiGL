@@ -1071,7 +1071,7 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                 node_type: torch.zeros(node_ids.size(0), dtype=torch.long)
                 for node_type, node_ids in node_dict.items()
             }
-            for channel_index, _state in enumerate(walk_states):
+            for channel_index in range(len(walk_states)):
                 extracted_edges = next(extracted_edges_by_state)
                 for edge_type_id, extracted in extracted_edges.items():
                     owner_node_type = self._edge_type_id_to_owner_node_type[
