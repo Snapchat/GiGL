@@ -38,6 +38,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("indptr"),
           py::arg("indices"),
           py::arg("edge_ids"),
+          py::arg("edge_weights"),
           py::arg("compressed_id_offset"),
           py::arg("with_edge"));
     m.def("unregister_csr", &gigl::unregisterCsr, py::arg("sampler_id"));
