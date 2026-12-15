@@ -101,6 +101,13 @@ class ValidatedHotFeatureRowsTest(TestCase):
                 self.assertEqual(_validated_hot_feature_rows(_metadata(), False), {})
         gather.assert_not_called()
 
+    def test_setting_off_reads_no_metadata(self) -> None:
+        metadata = mock.Mock(spec=[])
+        with mock.patch.dict(os.environ, clear=False) as environment:
+            environment.pop(HOT_FEATURE_ROWS_ENV, None)
+            self.assertEqual(_validated_hot_feature_rows(metadata, False), {})
+        self.assertEqual(metadata.mock_calls, [])
+
     def test_valid_setting(self) -> None:
         self.assertEqual(
             self._validate("item=5, category=all"), {"item": 5, "category": None}
@@ -306,6 +313,31 @@ class BuildDatasetHotRowsOrderingTest(TestCase):
             self._names(group),
             ["init_process_group", "destroy_process_group", "spawn"],
         )
+
+    def test_a_build_that_returns_nothing_leaves_the_dataset_without_hot_rows(
+        self,
+    ) -> None:
+        group = _FakeGroup()
+        patches = group.patches()
+        patches.append(
+            mock.patch.object(
+                dataset_factory, "build_hot_feature_rows", return_value={}
+            )
+        )
+        patches.append(
+            mock.patch.object(
+                dataset_factory,
+                "_validated_hot_feature_rows",
+                return_value={"item": 5},
+            )
+        )
+        with mock.patch.dict(os.environ, clear=False) as environment:
+            environment.pop(HOT_FEATURE_ROWS_ENV, None)
+            for patcher in patches:
+                patcher.start()
+                self.addCleanup(patcher.stop)
+            dataset = dataset_factory.build_dataset(_metadata(), "out")
+        self.assertNotIn("hot_feature_rows", vars(dataset))
 
     def test_group_is_destroyed_after_the_build_when_on(self) -> None:
         group = self._run({"item": 5})

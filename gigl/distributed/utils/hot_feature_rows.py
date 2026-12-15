@@ -40,6 +40,7 @@ from gigl.utils.share_memory import (
     allocate_preshared,
     human_bytes,
     is_disk_backed,
+    random_access_headroom_reserve_bytes,
     share_memory,
     shared_memory_shortfall,
 )
@@ -384,7 +385,13 @@ def _check_request(
         )
     # The in-degree, plus while the rows are placed: the selected ids (8 bytes per kept node, until copied to shared
     # memory) and the owner of each (8 bytes per kept node).
-    needed = in_degree_bytes(node_counts, list(requested)) + 16 * kept_nodes
+    # The in-degree is computed only for the types with a count.
+    counted_types = [
+        node_type for node_type, count in requested.items() if count is not None
+    ]
+    needed = 16 * kept_nodes
+    if counted_types:
+        needed += in_degree_bytes(node_counts, counted_types)
     available = available_memory_bytes()
     if needed > available:
         raise ValueError(
@@ -462,9 +469,13 @@ def _check_shared_memory(
     total = sum(bytes_by_type.values())
     shortfall = shared_memory_shortfall(total)
     available = available_memory_bytes()
-    if shortfall is None and total > available:
+    reserve = random_access_headroom_reserve_bytes()
+    if shortfall is None and total + reserve > available:
         # Shared memory pages count against the container's memory limit as well as against /dev/shm.
-        shortfall = f"only {human_bytes(available)} of memory is available under the container limit"
+        shortfall = (
+            f"only {human_bytes(available)} of memory is available under the container limit, short of the "
+            f"{human_bytes(total)} needed plus a {human_bytes(reserve)} reserve"
+        )
     if shortfall is not None:
         described = ", ".join(
             f"{node_type}: {human_bytes(size)}"

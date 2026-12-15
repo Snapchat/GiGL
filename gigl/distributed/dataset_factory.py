@@ -500,7 +500,8 @@ def _validated_hot_feature_rows(
         The number of nodes to keep per node type, ``None`` for all; empty when the setting is unset or empty.
 
     Raises:
-        ValueError: If the setting is invalid, a name is not a node type of the dataset, or there is no process group.
+        ValueError: If the setting is invalid, a name is not a node type of the dataset, a named type has no node
+            features, or there is no process group.
         RuntimeError: On every rank, if the ranks' settings differ or any rank failed these checks.
     """
     failure: Optional[Exception] = None
@@ -508,32 +509,36 @@ def _validated_hot_feature_rows(
     try:
         for name, count in resolve_hot_feature_rows().items():
             requested[NodeType(name)] = count
-        node_entity_info = serialized_graph_metadata.node_entity_info
-        infos: dict[NodeType, SerializedTFRecordInfo]
-        if isinstance(node_entity_info, SerializedTFRecordInfo):
-            infos = {DEFAULT_HOMOGENEOUS_NODE_TYPE: node_entity_info}
-        else:
-            infos = node_entity_info
-        known_types = set(infos.keys())
-        unknown = [name for name in requested if name not in known_types]
-        if unknown:
-            raise ValueError(
-                f"{HOT_FEATURE_ROWS_ENV} names {unknown}, which are not node types of the dataset: "
-                f"{sorted(known_types)}"
-            )
-        without_features = [
-            name
-            for name in requested
-            if not infos[name].feature_keys and not infos[name].packed_feature_key
-        ]
-        if without_features:
-            raise ValueError(
-                f"{HOT_FEATURE_ROWS_ENV} names {without_features}, which have no node features to keep."
-            )
     except ValueError as error:
         failure = error
     if failure is None and not requested:
         return {}
+    if failure is None:
+        try:
+            node_entity_info = serialized_graph_metadata.node_entity_info
+            infos: dict[NodeType, SerializedTFRecordInfo]
+            if isinstance(node_entity_info, SerializedTFRecordInfo):
+                infos = {DEFAULT_HOMOGENEOUS_NODE_TYPE: node_entity_info}
+            else:
+                infos = node_entity_info
+            known_types = set(infos.keys())
+            unknown = [name for name in requested if name not in known_types]
+            if unknown:
+                raise ValueError(
+                    f"{HOT_FEATURE_ROWS_ENV} names {unknown}, which are not node types of the dataset: "
+                    f"{sorted(known_types)}"
+                )
+            without_features = [
+                name
+                for name in requested
+                if not infos[name].feature_keys and not infos[name].packed_feature_key
+            ]
+            if without_features:
+                raise ValueError(
+                    f"{HOT_FEATURE_ROWS_ENV} names {without_features}, which have no node features to keep."
+                )
+        except ValueError as error:
+            failure = error
     if not torch.distributed.is_initialized():
         if failure is not None:
             raise failure
@@ -753,9 +758,12 @@ def build_dataset(
         output_dataset: DistDataset = output_dict["dataset"]
         # The rows are built here, in the process that owns the group, because the build subprocesses have ended.
         if hot_feature_rows_setting:
-            output_dataset.hot_feature_rows = build_hot_feature_rows(
+            hot_feature_rows = build_hot_feature_rows(
                 output_dataset, hot_feature_rows_setting
             )
+            # A single rank holds every row, so the build returns nothing and the dataset keeps ``None``.
+            if hot_feature_rows:
+                output_dataset.hot_feature_rows = hot_feature_rows
     finally:
         if hot_feature_rows_setting:
             _destroy_group_created_here(should_cleanup_distributed_context)

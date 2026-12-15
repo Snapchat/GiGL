@@ -509,6 +509,11 @@ def shared_memory_shortfall(n_bytes: int) -> Optional[str]:
     return _shared_memory_shortfall(n_bytes)
 
 
+def random_access_headroom_reserve_bytes() -> int:
+    """Cgroup headroom to leave free when choosing memory over disk for a scattered destination."""
+    return _random_access_headroom_reserve_bytes()
+
+
 def human_bytes(n_bytes: int) -> str:
     """A byte count in the unit that makes it readable, for messages."""
     return _human_bytes(n_bytes)

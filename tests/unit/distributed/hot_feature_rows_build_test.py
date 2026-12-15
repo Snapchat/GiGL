@@ -22,6 +22,7 @@ from gigl.distributed.dataset_factory import build_dataset_from_task_config_uri
 from gigl.distributed.utils import get_free_ports, hot_feature_rows
 from gigl.distributed.utils.hot_feature_rows import (
     HotFeatureRows,
+    _check_request,
     _check_shared_memory,
     agree_on_outcome,
     build_hot_feature_rows,
@@ -199,24 +200,31 @@ _SCENARIOS: dict[str, dict[str, Any]] = {
     "healthy_after_failures": {},
 }
 _RESULTS: dict[tuple[str, int], dict[str, Any]] = {}
+_SPAWN_ERROR: list[BaseException] = []
 
 
 def _run(name: str) -> dict[int, dict[str, Any]]:
     """The outcome of a scenario on every rank; all scenarios run together, once."""
+    if _SPAWN_ERROR:
+        raise _SPAWN_ERROR[0]
     if not _RESULTS:
         scenarios: dict[str, dict[str, Any]] = {}
         for scenario_name, overrides in _SCENARIOS.items():
             scenario = {**_DEFAULTS, **overrides}
             scenario.setdefault("setting", _hot_setting(scenario["heterogeneous"]))
             scenarios[scenario_name] = scenario
-        with mp.Manager() as manager:
-            results = manager.dict()
-            mp.spawn(
-                _scenarios_worker,
-                args=(get_free_ports(1)[0], scenarios, results),
-                nprocs=_NUM_PARTITIONS,
-            )
-            _RESULTS.update(dict(results))
+        try:
+            with mp.Manager() as manager:
+                results = manager.dict()
+                mp.spawn(
+                    _scenarios_worker,
+                    args=(get_free_ports(1)[0], scenarios, results),
+                    nprocs=_NUM_PARTITIONS,
+                )
+                _RESULTS.update(dict(results))
+        except Exception as error:
+            _SPAWN_ERROR.append(error)
+            raise
     return {rank: _RESULTS[(name, rank)] for rank in range(_NUM_PARTITIONS)}
 
 
@@ -545,10 +553,33 @@ class SharedMemoryCheckTest(TestCase):
                 hot_feature_rows, "shared_memory_shortfall", return_value=None
             ),
             patch.object(
-                hot_feature_rows, "available_memory_bytes", return_value=1 << 30
+                hot_feature_rows, "available_memory_bytes", return_value=1 << 40
             ),
         ):
             _check_shared_memory(hot_ids, {_TYPE: self._store()})
+
+    def test_the_container_memory_check_keeps_the_headroom_reserve(self) -> None:
+        # 100 ids of 16 bytes each need 1600 bytes; 1700 are available, but a reserve of 200 leaves too little.
+        hot_ids = {_TYPE: torch.arange(100)}
+        for reserve, should_raise in [(200, True), (50, False)]:
+            with (
+                patch.object(
+                    hot_feature_rows, "shared_memory_shortfall", return_value=None
+                ),
+                patch.object(
+                    hot_feature_rows, "available_memory_bytes", return_value=1700
+                ),
+                patch.object(
+                    hot_feature_rows,
+                    "random_access_headroom_reserve_bytes",
+                    return_value=reserve,
+                ),
+            ):
+                if should_raise:
+                    with self.assertRaises(RuntimeError):
+                        _check_shared_memory(hot_ids, {_TYPE: self._store()})
+                else:
+                    _check_shared_memory(hot_ids, {_TYPE: self._store()})
 
     def test_a_dev_shm_shortfall_raises(self) -> None:
         with (
@@ -556,17 +587,60 @@ class SharedMemoryCheckTest(TestCase):
                 hot_feature_rows, "shared_memory_shortfall", return_value="full"
             ),
             patch.object(
-                hot_feature_rows, "available_memory_bytes", return_value=1 << 30
+                hot_feature_rows, "available_memory_bytes", return_value=1 << 40
             ),
         ):
             with self.assertRaises(RuntimeError):
                 _check_shared_memory({_TYPE: torch.arange(100)}, {_TYPE: self._store()})
 
 
+class PrivateMemoryCheckTest(TestCase):
+    def _in_degree_types(self, requested: dict[str, Optional[int]]) -> list[str]:
+        """The node types ``_check_request`` charges the in-degree for, with 1000 nodes of each requested type."""
+        store = MagicMock()
+        store.has_features = True
+        dataset = MagicMock()
+        dataset.partition_idx = 0
+        dataset.num_partitions = 1
+        charged: list[str] = []
+
+        def record(node_counts: dict[str, int], node_types: list[str]) -> int:
+            charged.extend(node_types)
+            return 0
+
+        with (
+            patch.object(dist, "get_rank", return_value=0),
+            patch.object(dist, "get_world_size", return_value=1),
+            patch.object(
+                hot_feature_rows,
+                "_stores_by_type",
+                return_value={name: store for name in requested},
+            ),
+            patch.object(hot_feature_rows, "_node_book", return_value=None),
+            patch.object(hot_feature_rows, "get_total_ids", return_value=1000),
+            patch.object(
+                hot_feature_rows, "available_memory_bytes", return_value=1 << 40
+            ),
+            patch.object(hot_feature_rows, "in_degree_bytes", side_effect=record),
+        ):
+            _check_request(dataset, requested)
+        return charged
+
+    def test_types_kept_whole_are_not_charged_for_the_in_degree(self) -> None:
+        self.assertEqual(
+            self._in_degree_types({"item": None, "category": 5}), ["category"]
+        )
+
+    def test_no_in_degree_is_charged_when_no_type_has_a_count(self) -> None:
+        self.assertEqual(self._in_degree_types({"item": None}), [])
+
+
 def _build_dataset_worker(
     rank: int, port: int, task_config_uri: Any, results: Any
 ) -> None:
     """Runs the real build_dataset on two ranks with the setting on, and checks this rank's rows against its store."""
+    # The test graph is tiny, so the container headroom reserve would only make the check depend on the machine.
+    os.environ["GIGL_RANDOM_ACCESS_HEADROOM_RESERVE_BYTES"] = "0"
     dist.init_process_group(
         "gloo",
         init_method=f"tcp://127.0.0.1:{port}",
@@ -625,6 +699,8 @@ class RealBuildDatasetTest(TestCase):
             self.assertIsNone(outcome["error"])
             self.assertTrue(outcome["own_rows_match_the_store"])
             self.assertTrue(outcome["shared"])
+            # The caller created the group, so build_dataset leaves it alive.
+            self.assertTrue(outcome["group_alive"])
             self.assertEqual(outcome["count"], 40)
         self.assertGreater(outcomes[0]["owned"] + outcomes[1]["owned"], 0)
         self.assertEqual(outcomes[0]["owned"] + outcomes[1]["owned"], 40)
