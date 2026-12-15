@@ -3,9 +3,11 @@ DatasetFactory is responsible for building and returning a DistDataset class or 
 process which initializes rpc + worker group, loads and builds a partitioned dataset, and shuts down the rpc + worker group.
 """
 
+import dataclasses
+import datetime
 import time
-from collections.abc import Mapping
-from typing import Literal, MutableMapping, Optional, Type, Union
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal, MutableMapping, Optional, Type, Union
 
 import torch
 import torch.multiprocessing as mp
@@ -23,6 +25,7 @@ from gigl.common.data.load_torch_tensors import (
     TFDatasetOptions,
     load_torch_tensors,
 )
+from gigl.common.data.loader_types import SerializedTFRecordInfo
 from gigl.common.logger import Logger
 from gigl.common.utils.decorator import tf_on_cpu
 from gigl.common.utils.garbage_collection import freeze_gc
@@ -53,6 +56,101 @@ from gigl.utils.data_splitters import (
 )
 
 logger = Logger()
+
+
+def _exclude_edge_types(
+    serialized_graph_metadata: SerializedGraphMetadata,
+    excluded_edge_types: Optional[Sequence[EdgeType]],
+    splitter: Optional[Union[NodeSplitter, NodeAnchorLinkSplitter]],
+    weight_edge_feat_name: Optional[Union[str, dict[EdgeType, str]]],
+) -> tuple[SerializedGraphMetadata, Optional[Union[str, dict[EdgeType, str]]]]:
+    """Drops ``excluded_edge_types`` from the edges to load, so their TFRecords are never read.
+
+    The dataset then holds no edge index, edge features or edge weights for those edge types: they are
+    absent from the partitioned graph, no sampler walks them, and node degrees do not count them.
+
+    Their node types are still loaded, with their features. A node type reachable only through excluded
+    edge types stays in the dataset, but no sampler reaches it.
+
+    Args:
+        serialized_graph_metadata: Metadata of every TFRecord the dataset would load.
+        excluded_edge_types: Graph edge types to leave out, as ``(src, relation, dst)``. ``None`` or
+            empty loads every edge type.
+        splitter: The dataset's splitter. Its supervision edge types cannot be excluded.
+        weight_edge_feat_name: The sampling-weight edge feature name; a per-edge-type dict loses the
+            excluded edge types' entries.
+
+    Returns:
+        The metadata without the excluded edge types, and the matching ``weight_edge_feat_name``.
+
+    Raises:
+        ValueError: If edge types are excluded on a homogeneous graph, if an excluded edge type is not in
+            the graph, if it is a supervision or label edge type, or if every edge type would be excluded.
+    """
+    if not excluded_edge_types:
+        return serialized_graph_metadata, weight_edge_feat_name
+    edge_entity_info = serialized_graph_metadata.edge_entity_info
+    if not isinstance(edge_entity_info, Mapping):
+        raise ValueError(
+            "excluded_edge_types is only supported for heterogeneous graphs."
+        )
+    excluded: set[EdgeType] = set()
+    for edge_type in excluded_edge_types:
+        if isinstance(edge_type, str) or len(edge_type) != 3:
+            raise ValueError(
+                f"excluded_edge_types must hold (src, relation, dst) edge types, got {edge_type!r}."
+            )
+        excluded.add(EdgeType(*edge_type))
+    unknown_edge_types = excluded - set(edge_entity_info)
+    if unknown_edge_types:
+        raise ValueError(
+            f"Unknown excluded_edge_types {sorted(unknown_edge_types)}; "
+            f"graph edge types are {sorted(edge_entity_info)}."
+        )
+    protected_edge_types: set[EdgeType] = set()
+    for supervision_edge_type in getattr(splitter, "_supervision_edge_types", ()):
+        protected_edge_types.add(EdgeType(*supervision_edge_type))
+    for label_entity_info in (
+        serialized_graph_metadata.positive_label_entity_info,
+        serialized_graph_metadata.negative_label_entity_info,
+    ):
+        # Label info is keyed by edge type on a heterogeneous graph. A single
+        # ``SerializedTFRecordInfo`` is the homogeneous form, which names no edge type.
+        if label_entity_info is None or isinstance(
+            label_entity_info, SerializedTFRecordInfo
+        ):
+            continue
+        protected_edge_types.update(label_entity_info)
+    excluded_supervision_types = excluded & protected_edge_types
+    if excluded_supervision_types:
+        raise ValueError(
+            f"Cannot exclude supervision or label edge types {sorted(excluded_supervision_types)}: "
+            "splitting and labels need them."
+        )
+    if excluded == set(edge_entity_info):
+        raise ValueError(
+            "excluded_edge_types would exclude every edge type in the graph."
+        )
+
+    def _without_excluded(entity_info: Any) -> Any:
+        """Returns a per-edge-type mapping without the excluded edge types; anything else unchanged."""
+        if not isinstance(entity_info, Mapping):
+            return entity_info
+        return {
+            edge_type: value
+            for edge_type, value in entity_info.items()
+            if edge_type not in excluded
+        }
+
+    logger.info(f"Leaving edge types {sorted(excluded)} out of the dataset.")
+    filtered_metadata = dataclasses.replace(
+        serialized_graph_metadata,
+        edge_entity_info=_without_excluded(edge_entity_info),
+        edge_quantization_metadata=_without_excluded(
+            serialized_graph_metadata.edge_quantization_metadata
+        ),
+    )
+    return filtered_metadata, _without_excluded(weight_edge_feat_name)
 
 
 @tf_on_cpu
@@ -269,6 +367,7 @@ def _build_dataset_process(
     _ssl_positive_label_percentage: Optional[float] = None,
     weight_edge_feat_name: Optional[Union[str, dict[EdgeType, str]]] = None,
     retain_edge_ids: bool = False,
+    process_group_timeout: Optional[datetime.timedelta] = None,
 ) -> None:
     """
     This function is spawned by a single process per machine and is responsible for:
@@ -307,6 +406,8 @@ def _build_dataset_process(
         splitter (Optional[Union[NodeSplitter, NodeAnchorLinkSplitter]]): Optional splitter to use for splitting the graph data into train, val, and test sets. If not provided (None), no splitting will be performed.
         _ssl_positive_label_percentage (Optional[float]): Percentage of edges to select as self-supervised labels. Must be None if supervised edge labels are provided in advance.
             Slotted for refactor once this functionality is available in the transductive `splitter` directly
+        process_group_timeout (Optional[datetime.timedelta]): Timeout for the gloo process group the distributed
+            splitter uses. ``None`` keeps torch's default.
     """
 
     # Sets up the worker group and rpc connection. We need to ensure we cleanup by calling shutdown_rpc() after we no longer need the rpc connection.
@@ -341,6 +442,7 @@ def _build_dataset_process(
             init_method=f"tcp://{master_ip_address}:{splitter_port}",
             world_size=node_world_size,
             rank=node_rank,
+            timeout=process_group_timeout,
         )
 
     output_dataset: DistDataset = _load_and_build_partitioned_dataset(
@@ -381,6 +483,8 @@ def build_dataset(
     ] = None,  # WARNING: This field will be deprecated in the future
     weight_edge_feat_name: Optional[Union[str, dict[EdgeType, str]]] = None,
     retain_edge_ids: bool = False,
+    excluded_edge_types: Optional[Sequence[EdgeType]] = None,
+    process_group_timeout: Optional[datetime.timedelta] = None,
 ) -> DistDataset:
     """
     Launches a spawned process for building and returning a DistDataset instance provided some
@@ -424,6 +528,26 @@ def build_dataset(
             such a graph with ``with_edge=True``. Explicit IDs and edge features are
             unaffected.
             TODO(kmonte): remove retain_edge_ids once internal callers no longer set it.
+        excluded_edge_types (Optional[Sequence[EdgeType]]): Heterogeneous graph edge types, as
+            ``(src, relation, dst)``, to leave out of the dataset. Their TFRecords are never read, so
+            they cost no memory, no sampler (k-hop or PPR) walks them, and node degrees, including
+            those PPR uses, do not count them. Their node types are still loaded. ``None`` (the
+            default) loads every edge type.
+        process_group_timeout (Optional[datetime.timedelta]): Timeout for the gloo process groups
+            this function creates.
+
+            The ``env://`` group, created only when the caller has none, carries the rendezvous and
+            the setup broadcasts (master IP address and free ports).
+
+            The distributed splitter's group carries its ``all_gather``, which waits for the slowest
+            rank to finish loading, partitioning and building its partition.
+
+            ``None`` keeps torch's default (see ``torch.distributed.init_process_group``).
+            A non-positive timeout raises ``ValueError``.
+
+            A process group the caller already initialized keeps its own timeout.
+
+            RPC timeouts, such as those of the partitioner, are unaffected.
 
     Node and edge feature columns are losslessly compressed unless the ``GIGL_FEATURE_COMPRESSION`` environment variable is
     ``off`` (case-insensitive). ``on`` compresses: every column that is integral on all ranks (for example
@@ -437,7 +561,17 @@ def build_dataset(
 
     Returns:
         DistDataset: Built GraphLearn-for-PyTorch Dataset class
+
+    Raises:
+        ValueError: If ``excluded_edge_types`` is set on a homogeneous graph, names an edge type that is
+            not in the graph or a supervision or label edge type, or would exclude every edge type.
     """
+    serialized_graph_metadata, weight_edge_feat_name = _exclude_edge_types(
+        serialized_graph_metadata=serialized_graph_metadata,
+        excluded_edge_types=excluded_edge_types,
+        splitter=splitter,
+        weight_edge_feat_name=weight_edge_feat_name,
+    )
     if distributed_context is not None:
         logger.warning(
             "The `distributed_context` argument is deprecated and will be removed in a future release. "
@@ -448,6 +582,14 @@ def build_dataset(
     assert sample_edge_direction == "in" or sample_edge_direction == "out", (
         f"Provided edge direction from inference args must be one of `in` or `out`, got {sample_edge_direction}"
     )
+
+    if (
+        process_group_timeout is not None
+        and process_group_timeout <= datetime.timedelta(0)
+    ):
+        raise ValueError(
+            f"process_group_timeout must be positive, got {process_group_timeout}"
+        )
 
     if splitter is not None:
         logger.info(f"Received splitter {type(splitter)}.")
@@ -476,7 +618,9 @@ def build_dataset(
                 + "`init_process_group` to communicate necessary setup information."
             )
             should_cleanup_distributed_context = True
-            torch.distributed.init_process_group(backend="gloo")
+            torch.distributed.init_process_group(
+                backend="gloo", timeout=process_group_timeout
+            )
 
         node_world_size = torch.distributed.get_world_size()
         node_rank = torch.distributed.get_rank()
@@ -530,6 +674,7 @@ def build_dataset(
             _ssl_positive_label_percentage,
             weight_edge_feat_name,
             retain_edge_ids,
+            process_group_timeout,
         ),
     )
 
@@ -547,6 +692,7 @@ def build_dataset_from_task_config_uri(
     distributed_context: Optional[DistributedContext] = None,
     is_inference: bool = True,
     _tfrecord_uri_pattern: str = ".*-of-.*\.tfrecord(\.gz)?$",
+    process_group_timeout: Optional[datetime.timedelta] = None,
 ) -> DistDataset:
     """
     Builds a dataset from a provided `task_config_uri` as part of GiGL orchestration. Parameters to
@@ -587,6 +733,8 @@ def build_dataset_from_task_config_uri(
         is_inference (bool): Whether the run is for inference or training. If True, arguments will
             be read from inferenceArgs. Otherwise, arguments witll be read from trainerArgs.
         _tfrecord_uri_pattern (str): INTERNAL ONLY. Regex pattern for loading serialized tf records. Defaults to ".*-of-.*\.tfrecord(\.gz)?$".
+        process_group_timeout (Optional[datetime.timedelta]): Timeout for the gloo process groups dataset
+            building creates. See ``build_dataset``.
     """
 
     if distributed_context is not None:
@@ -691,6 +839,7 @@ def build_dataset_from_task_config_uri(
         splitter=splitter,
         _ssl_positive_label_percentage=ssl_positive_label_percentage,
         retain_edge_ids=retain_edge_ids,
+        process_group_timeout=process_group_timeout,
     )
     dataset.max_labels_per_anchor_node = max_labels_per_anchor_node
 
