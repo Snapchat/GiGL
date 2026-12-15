@@ -4,6 +4,7 @@ process which initializes rpc + worker group, loads and builds a partitioned dat
 """
 
 import dataclasses
+import datetime
 import time
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, MutableMapping, Optional, Type, Union
@@ -375,6 +376,7 @@ def _build_dataset_process(
     _ssl_positive_label_percentage: Optional[float] = None,
     weight_edge_feat_name: Optional[Union[str, dict[EdgeType, str]]] = None,
     retain_edge_ids: bool = False,
+    process_group_timeout: Optional[datetime.timedelta] = None,
 ) -> None:
     """
     This function is spawned by a single process per machine and is responsible for:
@@ -413,6 +415,8 @@ def _build_dataset_process(
         splitter (Optional[Union[NodeSplitter, NodeAnchorLinkSplitter]]): Optional splitter to use for splitting the graph data into train, val, and test sets. If not provided (None), no splitting will be performed.
         _ssl_positive_label_percentage (Optional[float]): Percentage of edges to select as self-supervised labels. Must be None if supervised edge labels are provided in advance.
             Slotted for refactor once this functionality is available in the transductive `splitter` directly
+        process_group_timeout (Optional[datetime.timedelta]): Timeout for the gloo process group the distributed
+            splitter uses. ``None`` keeps torch's default.
     """
 
     # Sets up the worker group and rpc connection. We need to ensure we cleanup by calling shutdown_rpc() after we no longer need the rpc connection.
@@ -447,6 +451,7 @@ def _build_dataset_process(
             init_method=f"tcp://{master_ip_address}:{splitter_port}",
             world_size=node_world_size,
             rank=node_rank,
+            timeout=process_group_timeout,
         )
 
     output_dataset: DistDataset = _load_and_build_partitioned_dataset(
@@ -571,6 +576,7 @@ def build_dataset(
     weight_edge_feat_name: Optional[Union[str, dict[EdgeType, str]]] = None,
     retain_edge_ids: bool = False,
     excluded_edge_types: Optional[Sequence[EdgeType]] = None,
+    process_group_timeout: Optional[datetime.timedelta] = None,
 ) -> DistDataset:
     """
     Launches a spawned process for building and returning a DistDataset instance provided some
@@ -619,6 +625,21 @@ def build_dataset(
             they cost no memory, no sampler (k-hop or PPR) walks them, and node degrees, including
             those PPR uses, do not count them. Their node types are still loaded. ``None`` (the
             default) loads every edge type.
+        process_group_timeout (Optional[datetime.timedelta]): Timeout for the gloo process groups
+            this function creates.
+
+            The ``env://`` group, created only when the caller has none, carries the rendezvous and
+            the setup broadcasts (master IP address and free ports).
+
+            The distributed splitter's group carries its ``all_gather``, which waits for the slowest
+            rank to finish loading, partitioning and building its partition.
+
+            ``None`` keeps torch's default (see ``torch.distributed.init_process_group``).
+            A non-positive timeout raises ``ValueError``.
+
+            A process group the caller already initialized keeps its own timeout.
+
+            RPC timeouts, such as those of the partitioner, are unaffected.
 
     Node and edge feature columns are losslessly compressed unless the ``GIGL_FEATURE_COMPRESSION`` environment variable is
     ``off`` (case-insensitive). ``on`` compresses: every column that is integral on all ranks (for example
@@ -661,6 +682,14 @@ def build_dataset(
         f"Provided edge direction from inference args must be one of `in` or `out`, got {sample_edge_direction}"
     )
 
+    if (
+        process_group_timeout is not None
+        and process_group_timeout <= datetime.timedelta(0)
+    ):
+        raise ValueError(
+            f"process_group_timeout must be positive, got {process_group_timeout}"
+        )
+
     if splitter is not None:
         logger.info(f"Received splitter {type(splitter)}.")
 
@@ -689,7 +718,9 @@ def build_dataset(
                 + "`init_process_group` to communicate necessary setup information."
             )
             should_cleanup_distributed_context = True
-            torch.distributed.init_process_group(backend="gloo")
+            torch.distributed.init_process_group(
+                backend="gloo", timeout=process_group_timeout
+            )
 
         node_world_size = torch.distributed.get_world_size()
         node_rank = torch.distributed.get_rank()
@@ -752,6 +783,7 @@ def build_dataset(
                 _ssl_positive_label_percentage,
                 weight_edge_feat_name,
                 retain_edge_ids,
+                process_group_timeout,
             ),
         )
 
@@ -780,6 +812,7 @@ def build_dataset_from_task_config_uri(
     distributed_context: Optional[DistributedContext] = None,
     is_inference: bool = True,
     _tfrecord_uri_pattern: str = ".*-of-.*\.tfrecord(\.gz)?$",
+    process_group_timeout: Optional[datetime.timedelta] = None,
 ) -> DistDataset:
     """
     Builds a dataset from a provided `task_config_uri` as part of GiGL orchestration. Parameters to
@@ -820,6 +853,8 @@ def build_dataset_from_task_config_uri(
         is_inference (bool): Whether the run is for inference or training. If True, arguments will
             be read from inferenceArgs. Otherwise, arguments witll be read from trainerArgs.
         _tfrecord_uri_pattern (str): INTERNAL ONLY. Regex pattern for loading serialized tf records. Defaults to ".*-of-.*\.tfrecord(\.gz)?$".
+        process_group_timeout (Optional[datetime.timedelta]): Timeout for the gloo process groups dataset
+            building creates. See ``build_dataset``.
     """
 
     if distributed_context is not None:
@@ -924,6 +959,7 @@ def build_dataset_from_task_config_uri(
         splitter=splitter,
         _ssl_positive_label_percentage=ssl_positive_label_percentage,
         retain_edge_ids=retain_edge_ids,
+        process_group_timeout=process_group_timeout,
     )
     dataset.max_labels_per_anchor_node = max_labels_per_anchor_node
 
