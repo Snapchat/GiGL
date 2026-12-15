@@ -129,6 +129,9 @@ def select_hot_ids(in_degree: torch.Tensor, count: Optional[int]) -> torch.Tenso
     Returns:
         torch.Tensor: The ids, int64, sorted ascending and unique; every id when ``count`` is ``None`` or at least the
             number of nodes.
+
+    Raises:
+        ValueError: If ``count`` is less than 1.
     """
     if count is not None and count < 1:
         raise ValueError(f"count must be at least 1 or None, got {count}.")
@@ -210,7 +213,15 @@ def find_hot_rows(
 
 
 def edge_share_of_hot_ids(in_degree: torch.Tensor, hot_ids: torch.Tensor) -> float:
-    """Share of all in-edges of the type that point at ``hot_ids``; 0.0 when there are no edges."""
+    """Share of all in-edges of the type that point at ``hot_ids``; 0.0 when there are no edges.
+
+    Args:
+        in_degree: The global in-degree of every node of the type, 1-D, indexed by node id.
+        hot_ids: The selected node ids of the type.
+
+    Returns:
+        The sum of the in-degrees of ``hot_ids`` divided by the sum over all nodes, between 0.0 and 1.0.
+    """
     total = int(in_degree.sum(dtype=torch.int64))
     if total == 0:
         return 0.0
@@ -272,7 +283,7 @@ def agree_on_outcome(
     failure: Optional[Union[str, BaseException]],
     payload: object = None,
 ) -> list[object]:
-    """Exchanges whether this rank succeeded at ``step``, with an optional payload, and raises on every rank if any failed.
+    """Exchanges whether this rank succeeded at ``step``, with an optional payload; raises on every rank if any failed.
 
     Every rank must call it at the same point. A rank that failed raises its own error; the others raise a
     ``RuntimeError`` naming the failed ranks. If the exchange itself fails while this rank has an error, that error
@@ -624,10 +635,15 @@ def build_hot_feature_rows(
     With one rank every row is local, so nothing is built and the result is empty.
     Each step runs on this rank only, and then every rank agrees on whether every rank succeeded, so that every rank
     issues the same collectives and raises together.
-    The steps are: local validation and the private memory check; the local in-degree counts and their sum over the
-    ranks, for the types that keep a count; the selection, with the agreement on the selected ids; the ``/dev/shm`` check, with the agreement
-    on the served row layout; the allocation, the filling of the rows this rank owns and the preparation of the
-    broadcasts; and the broadcasts of the rows from their owners.
+    The steps are:
+
+    - Local validation and the private memory check.
+    - The local in-degree counts and their sum over the ranks, for the types that keep a count.
+    - The selection, with the agreement on the selected ids.
+    - The ``/dev/shm`` check, with the agreement on the served row layout.
+    - The allocation, the filling of the rows this rank owns and the preparation of the broadcasts.
+    - The broadcasts of the rows from their owners.
+
     Everything that can fail locally happens before the collective of its step, so only a collective failing or a rank
     dying leaves the others waiting, until the process group's timeout.
     Nothing is returned before the last agreement, so a failure leaves no partial result.

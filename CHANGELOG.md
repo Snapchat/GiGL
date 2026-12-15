@@ -26,6 +26,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `GIGL_NATIVE_NEIGHBOR_LOOKUP=off` it is a Python callee that delegates to GLT's. Single-edge-type hops (k-hop
   sampling, and PPR with merging off) send the same request with one edge type, so every remote one-hop lookup uses one
   code path by @mkolodner-sc
+- Add `GIGL_HOT_FEATURE_ROWS` (for example `item=1000000,category=all`), which makes every machine keep a copy of the
+  feature rows of the highest in-degree nodes of the named node types, so samplers read them from local shared memory
+  instead of requesting them from the machine that owns them. Batches are identical with it on or off; it applies to
+  colocated mode, and `build_dataset` checks the setting on every node before building by @kmonte
 
 ### Changed
 
