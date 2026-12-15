@@ -1,4 +1,4 @@
-from typing import Any, Optional, Union
+from typing import Any, Optional
 from unittest.mock import Mock, patch
 
 import torch
@@ -692,7 +692,7 @@ class FusedDistFeatureHotRowsTest(TestCase):
 
     def _feature(
         self,
-        store: Union[FusedFeatureStore, dict[str, FusedFeatureStore]],
+        store: Any,
     ) -> FusedDistFeature:
         # Three partitions, this one is partition 0.
         owner = torch.arange(_NUM_ENTITIES) % 3
@@ -720,7 +720,7 @@ class FusedDistFeatureHotRowsTest(TestCase):
     def _lookup(
         self,
         feature: FusedDistFeature,
-        store: Union[FusedFeatureStore, dict[str, FusedFeatureStore]],
+        store: Any,
         ids: torch.Tensor,
         native: bool = False,
         input_type: Optional[str] = None,
