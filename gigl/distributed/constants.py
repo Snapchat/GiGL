@@ -274,12 +274,11 @@ def resolve_hot_feature_rows() -> dict[str, Optional[int]]:
         if count_text == "all":
             hot_rows[name] = None
             continue
-        try:
-            count = int(count_text)
-        except ValueError:
+        if not count_text.isascii() or not count_text.isdigit():
             raise ValueError(
                 f"{HOT_FEATURE_ROWS_ENV} entry {stripped!r}: {count_text!r} is not a positive integer or 'all'"
-            ) from None
+            )
+        count = int(count_text)
         if count < 1:
             raise ValueError(
                 f"{HOT_FEATURE_ROWS_ENV} entry {stripped!r}: the count must be at least 1"

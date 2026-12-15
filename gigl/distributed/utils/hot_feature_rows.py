@@ -103,6 +103,8 @@ def select_hot_ids(in_degree: torch.Tensor, count: Optional[int]) -> torch.Tenso
         torch.Tensor: The ids, int64, sorted ascending and unique; every id when ``count`` is ``None`` or at least the
             number of nodes.
     """
+    if count is not None and count < 1:
+        raise ValueError(f"count must be at least 1 or None, got {count}.")
     total = in_degree.numel()
     if count is None or count >= total:
         return torch.arange(total, dtype=torch.int64)
@@ -130,7 +132,19 @@ def select_hot_ids(in_degree: torch.Tensor, count: Optional[int]) -> torch.Tenso
 
 
 def hot_ids_digest(ids: torch.Tensor) -> str:
-    """A SHA-256 hex digest of the bytes of an int64 id tensor."""
+    """A SHA-256 hex digest of the bytes of an int64 id tensor.
+
+    Args:
+        ids: The ids, int64.
+
+    Returns:
+        The hex digest.
+
+    Raises:
+        ValueError: If ``ids`` is not int64, since the digest depends on the byte width.
+    """
+    if ids.dtype != torch.int64:
+        raise ValueError(f"ids must be int64, got {ids.dtype}.")
     digest = hashlib.sha256()
     contiguous = ids.contiguous()
     # 1 << 22 ids is 32 MiB per update.

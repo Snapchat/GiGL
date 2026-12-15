@@ -47,7 +47,18 @@ class SelectHotIdsTest(TestCase):
                 self.assertEqual(select_hot_ids(in_degree, count).tolist(), expected)
 
 
+class SelectHotIdsValidationTest(TestCase):
+    def test_count_below_one_raises(self) -> None:
+        for count in (0, -1):
+            with self.assertRaises(ValueError):
+                select_hot_ids(torch.tensor([1, 2, 3]), count)
+
+
 class HotIdsDigestTest(TestCase):
+    def test_non_int64_ids_raise(self) -> None:
+        with self.assertRaises(ValueError):
+            hot_ids_digest(torch.tensor([1, 5, 9], dtype=torch.int32))
+
     def test_equal_ids_have_equal_digests(self) -> None:
         self.assertEqual(
             hot_ids_digest(torch.tensor([1, 5, 9])),
@@ -85,6 +96,19 @@ class FindHotRowsTest(TestCase):
             torch.tensor([5, 9]),
             torch.tensor([0, 100]),
             torch.ones(2, dtype=torch.bool),
+        )
+        self.assertEqual(positions.numel(), 0)
+        self.assertEqual(hot_index.numel(), 0)
+
+    def test_hit_at_the_last_hot_index_and_miss_above_all(self) -> None:
+        hot_ids = torch.tensor([5, 9])
+        positions, hot_index = find_hot_rows(
+            hot_ids, torch.tensor([9]), torch.ones(1, dtype=torch.bool)
+        )
+        self.assertEqual(positions.tolist(), [0])
+        self.assertEqual(hot_index.tolist(), [1])
+        positions, hot_index = find_hot_rows(
+            hot_ids, torch.tensor([10]), torch.ones(1, dtype=torch.bool)
         )
         self.assertEqual(positions.numel(), 0)
         self.assertEqual(hot_index.numel(), 0)

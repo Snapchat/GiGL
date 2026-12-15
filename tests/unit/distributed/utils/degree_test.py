@@ -1,5 +1,5 @@
 from typing import Literal, Optional
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 import torch.distributed as dist
@@ -524,10 +524,13 @@ class TestGlobalInDegree(TestCase):
                 self.assertEqual(tensor.dtype, torch.int32)
                 self.assert_tensor_equality(tensor, expected)
 
-    def test_homogeneous_in_degree_matches_brute_force(self):
-        results = _run_in_degree(homogeneous=True)
+    @parameterized.expand([param("out"), param("in")])
+    def test_homogeneous_in_degree_matches_brute_force(self, edge_dir):
+        results = _run_in_degree(homogeneous=True, edge_dir=edge_dir)
+        # "out" counts the destinations of the edges, "in" their sources.
+        far_ids = _HOMOGENEOUS_EDGE_INDEX[1 if edge_dir == "out" else 0]
         expected = torch.zeros(5, dtype=torch.int32)
-        for node in _HOMOGENEOUS_EDGE_INDEX[1].tolist():
+        for node in far_ids.tolist():
             expected[node] += 1
         for rank_result in results.values():
             self.assertEqual(set(rank_result.keys()), {DEFAULT_HOMOGENEOUS_NODE_TYPE})
@@ -568,6 +571,11 @@ class TestGlobalInDegree(TestCase):
             compute_global_in_degree(
                 dataset.graph, "out", [USER, NodeType("missing")], _IN_DEGREE_NUM_NODES
             )
+
+    def test_heterogeneous_topology_without_indices_raises(self):
+        graph = {USER_TO_STORY: Mock(topo=Mock(indices=None))}
+        with self.assertRaises(ValueError):
+            compute_global_in_degree(graph, "out", [STORY], {STORY: 4})
 
     def test_homogeneous_graph_rejects_other_types(self):
         dataset = create_homogeneous_dataset(edge_index=_HOMOGENEOUS_EDGE_INDEX)

@@ -321,7 +321,15 @@ _IN_DEGREE_CHUNK: Final[int] = 16_000_000
 def in_degree_bytes(
     num_nodes_per_type: dict[NodeType, int], node_types: Collection[NodeType]
 ) -> int:
-    """Private memory the in-degree of ``node_types`` needs: 4 bytes per node plus the chunk temporaries."""
+    """Private memory the in-degree of ``node_types`` needs: 4 bytes per node plus the chunk temporaries.
+
+    Args:
+        num_nodes_per_type: The total number of nodes of every type.
+        node_types: The node types to compute the in-degree of.
+
+    Returns:
+        The number of bytes.
+    """
     result_bytes = 4 * sum(num_nodes_per_type[node_type] for node_type in node_types)
     return result_bytes + 20 * _IN_DEGREE_CHUNK
 
@@ -393,6 +401,10 @@ def compute_global_in_degree(
             )
             topology = edge_graph.topo
             if neighbor_type in requested and topology is not None:
+                if topology.indices is None:
+                    raise ValueError(
+                        f"Topology/indices not available for edge type {edge_type}."
+                    )
                 local_sources.setdefault(neighbor_type, []).append(topology)
     if not torch.distributed.is_initialized():
         raise RuntimeError(

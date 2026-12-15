@@ -34,6 +34,8 @@ class HotFeatureRowsSettingTest(TestCase):
             ("negative", "item=-1"),
             ("not_a_number", "item=x"),
             ("duplicate", "item=1,item=2"),
+            ("underscore", "item=1_0"),
+            ("plus_sign", "item=+5"),
         ]
     )
     def test_invalid_values_raise(self, _name: str, value: str) -> None:
