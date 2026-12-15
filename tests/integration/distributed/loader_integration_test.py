@@ -10,8 +10,9 @@ its owner over RPC.
 
 import datetime
 import hashlib
-from collections.abc import Iterator
-from typing import Any, Optional, Union
+import itertools
+import time
+from typing import Any, Final, Optional, Union
 from unittest import mock
 
 import torch
@@ -45,20 +46,13 @@ from gigl.types.graph import (
 from gigl.utils.data_splitters import DistNodeAnchorLinkSplitter
 from tests.test_assets.test_case import TestCase
 
-_WORLD_SIZE = 2
-_BATCH_SIZE = 16
-
-
-def _alternate(*loaders: Any) -> Iterator[tuple[int, Union[Data, HeteroData]]]:
-    """Yields ``(loader index, batch)``, one batch of each loader in turn, until every loader is exhausted."""
-    iterators = [iter(loader) for loader in loaders]
-    active = list(range(len(iterators)))
-    while active:
-        for index in list(active):
-            try:
-                yield index, next(iterators[index])
-            except StopIteration:
-                active.remove(index)
+_WORLD_SIZE: Final[int] = 2
+_BATCH_SIZE: Final[int] = 16
+# A collective that waits longer than this fails, so a rank that dies does not hang the other.
+_PROCESS_GROUP_TIMEOUT: Final[datetime.timedelta] = datetime.timedelta(minutes=2)
+# Bounds the whole test, because a hang in RPC or in the sampling workers is outside the process group's timeout.
+# One dataset takes about 2 minutes locally.
+_TEST_TIMEOUT_SECONDS: Final[int] = 6 * 60
 
 
 def _record_rows(
@@ -95,7 +89,7 @@ def _run_loaders(
         init_method=f"tcp://127.0.0.1:{port}",
         rank=rank,
         world_size=_WORLD_SIZE,
-        timeout=datetime.timedelta(minutes=10),
+        timeout=_PROCESS_GROUP_TIMEOUT,
     )
     gbml_config_pb_wrapper = GbmlConfigPbWrapper.get_gbml_config_pb_wrapper_from_uri(
         gbml_config_uri=get_mocked_dataset_artifact_metadata()[
@@ -171,24 +165,30 @@ def _run_loaders(
             **loader_options,
         )
 
-    batch_counts = [0, 0]
+    neighbor_batch_count, ablp_batch_count = 0, 0
     digests: dict[str, dict[int, str]] = {}
-    for loader_index, datum in _alternate(neighbor_loader, ablp_loader):
-        batch_counts[loader_index] += 1
-        _record_rows(datum, digests)
-        if loader_index == 0:
+    # One batch of each loader in turn; the loader that runs out first gives None.
+    for neighbor_datum, ablp_datum in itertools.zip_longest(
+        neighbor_loader, ablp_loader
+    ):
+        if neighbor_datum is not None:
+            neighbor_batch_count += 1
+            _record_rows(neighbor_datum, digests)
+        if ablp_datum is None:
             continue
-        assert isinstance(datum.y_positive, dict)
+        ablp_batch_count += 1
+        _record_rows(ablp_datum, digests)
+        assert isinstance(ablp_datum.y_positive, dict)
         if is_heterogeneous:
-            assert isinstance(datum, HeteroData)
-            num_supervision_nodes = len(datum[supervision_node_type].node)
-            for anchor, positives in datum.y_positive.items():
-                assert anchor < len(datum[anchor_node_type].batch)
+            assert isinstance(ablp_datum, HeteroData)
+            num_supervision_nodes = len(ablp_datum[supervision_node_type].node)
+            for anchor, positives in ablp_datum.y_positive.items():
+                assert anchor < len(ablp_datum[anchor_node_type].batch)
                 assert torch.all(positives < num_supervision_nodes)
         else:
-            assert isinstance(datum, Data)
-            assert isinstance(datum.y_negative, dict)
-            assert datum.y_positive.keys() == datum.y_negative.keys()
+            assert isinstance(ablp_datum, Data)
+            assert isinstance(ablp_datum.y_negative, dict)
+            assert ablp_datum.y_positive.keys() == ablp_datum.y_negative.keys()
 
     # Count the nodes seen that the other rank owns, so the test cannot pass without reading over RPC.
     remote_nodes_seen = 0
@@ -199,7 +199,8 @@ def _run_loaders(
         owners = partition_book[torch.tensor(list(rows.keys()), dtype=torch.int64)]
         remote_nodes_seen += int((owners != rank).sum())
     results[rank] = {
-        "batch_counts": batch_counts,
+        "neighbor_batch_count": neighbor_batch_count,
+        "ablp_batch_count": ablp_batch_count,
         "expected_batches": -(-anchors.numel() // _BATCH_SIZE),
         "digests": digests,
         "remote_nodes_seen": remote_nodes_seen,
@@ -228,14 +229,25 @@ class LoaderIntegrationTest(TestCase):
     ) -> None:
         with mp.Manager() as manager:
             results = manager.dict()
-            mp.spawn(
+            context = mp.spawn(
                 _run_loaders,
                 args=(get_free_port(), mocked_dataset_info, results),
                 nprocs=_WORLD_SIZE,
+                join=False,
             )
+            deadline = time.monotonic() + _TEST_TIMEOUT_SECONDS
+            # join raises if a rank failed, and returns True once every rank is done.
+            while not context.join(timeout=max(0.0, deadline - time.monotonic())):
+                if time.monotonic() >= deadline:
+                    for process in context.processes:
+                        process.kill()
+                    self.fail(f"The ranks did not finish in {_TEST_TIMEOUT_SECONDS} s.")
             outcomes = dict(results)
         for outcome in outcomes.values():
-            self.assertEqual(outcome["batch_counts"], [outcome["expected_batches"]] * 2)
+            self.assertEqual(
+                outcome["neighbor_batch_count"], outcome["expected_batches"]
+            )
+            self.assertEqual(outcome["ablp_batch_count"], outcome["expected_batches"])
             self.assertGreater(outcome["remote_nodes_seen"], 0)
         # A node read by both ranks has the same feature row on both.
         first, second = outcomes[0]["digests"], outcomes[1]["digests"]
