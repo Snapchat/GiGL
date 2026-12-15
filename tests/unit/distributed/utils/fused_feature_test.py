@@ -17,6 +17,7 @@ from graphlearn_torch.distributed.rpc import (
     rpc_sync_data_partitions,
 )
 from graphlearn_torch.utils import id2idx
+from parameterized import parameterized
 
 from gigl.distributed.utils import get_free_port
 from gigl.distributed.utils.fused_feature import (
@@ -24,6 +25,8 @@ from gigl.distributed.utils.fused_feature import (
     FusedFeatureStore,
     build_fused_dist_feature,
 )
+from gigl.distributed.utils.hot_feature_rows import HotFeatureRows
+from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE
 from tests.test_assets.test_case import TestCase
 
 _NUM_ENTITIES = 12
@@ -663,6 +666,163 @@ class FusedDistFeatureTest(TestCase):
             # request for each store a type has, which is 4 across the three types.
             self.assertEqual(separate_requests, 4)
             self.assertEqual(fused_requests, 3)
+
+
+class FusedDistFeatureHotRowsTest(TestCase):
+    """Hot rows serve remote ids from local memory; results match the lookup without them."""
+
+    _HOT_IDS = torch.tensor([1, 2, 4, 8])
+
+    def _store(self, raw_columns: int, packed_columns: int, label_columns: int):
+        id2index = torch.arange(_NUM_ENTITIES)
+        raw = torch.randn(_NUM_ENTITIES, raw_columns)
+        packed = torch.randint(
+            0, 255, (_NUM_ENTITIES, packed_columns), dtype=torch.uint8
+        )
+        labels = torch.randint(0, 9, (_NUM_ENTITIES, label_columns), dtype=torch.int64)
+        return FusedFeatureStore(
+            Feature(raw, id2index=id2index, with_gpu=False) if raw_columns else None,
+            Feature(packed, id2index=id2index, with_gpu=False, dtype=torch.uint8)
+            if packed_columns
+            else None,
+            Feature(labels, id2index=id2index, with_gpu=False, dtype=torch.int64)
+            if label_columns
+            else None,
+        )
+
+    def _feature(self, store: FusedFeatureStore) -> FusedDistFeature:
+        # Three partitions, this one is partition 0.
+        owner = torch.arange(_NUM_ENTITIES) % 3
+        with patch("gigl.distributed.utils.fused_feature.rpc_register"):
+            feature = FusedDistFeature(
+                3,
+                0,
+                store,
+                owner,
+                Mock(spec=RpcDataPartitionRouter),
+                torch.device("cpu"),
+            )
+        return feature
+
+    def _hot_rows(self, store: FusedFeatureStore, hot_ids: torch.Tensor):
+        return {
+            DEFAULT_HOMOGENEOUS_NODE_TYPE: HotFeatureRows(
+                ids=hot_ids, rows=store.cpu_get(hot_ids)
+            )
+        }
+
+    def _lookup(
+        self,
+        feature: FusedDistFeature,
+        store: FusedFeatureStore,
+        ids: torch.Tensor,
+        native: bool = False,
+    ):
+        """Runs async_get with the remote request replaced by a fake owner; returns the result and requested ids."""
+        requested: list[torch.Tensor] = []
+
+        def fake_request(*args, **kwargs):
+            remote_ids = kwargs["args"][0] if "args" in kwargs else args[-1]
+            requested.append(remote_ids.clone())
+            future: torch.futures.Future = torch.futures.Future()
+            future.set_result(store.cpu_get(remote_ids))
+            return future
+
+        def fake_native(worker, callee_id, input_type, remote_ids):
+            return fake_request(None, remote_ids)
+
+        feature.native_lookup = native
+        with (
+            patch(
+                "gigl.distributed.utils.fused_feature.rpc_request_async",
+                side_effect=lambda worker, callee, args: fake_request(args=args),
+            ),
+            patch(
+                "gigl.distributed.utils.fused_feature.lookup_remote",
+                side_effect=fake_native,
+            ),
+        ):
+            result = feature.async_get(ids).wait()
+        return result, requested
+
+    def _assert_same(self, with_hot, without_hot) -> None:
+        for left, right in zip(with_hot, without_hot):
+            if left is None:
+                self.assertIsNone(right)
+            else:
+                self.assertTrue(torch.equal(left, right))
+
+    @parameterized.expand(
+        [
+            ("raw_only", 3, 0, 0),
+            ("packed_only", 0, 5, 0),
+            ("raw_packed_labels", 3, 5, 2),
+        ]
+    )
+    def test_hot_ids_are_not_requested_and_results_match(
+        self, _name: str, raw: int, packed: int, labels: int
+    ) -> None:
+        store = self._store(raw, packed, labels)
+        feature = self._feature(store)
+        # Owners are id % 3: 0 local; 1, 4, 7, 10 and 2, 5, 8, 11 remote. Hot: 1, 2, 4, 8.
+        ids = torch.tensor([3, 1, 5, 4, 1, 7, 0, 8, 10, 2, 11])
+        expected, requested_before = self._lookup(feature, store, ids)
+        feature.attach_hot_rows(self._hot_rows(store, self._HOT_IDS))
+        actual, requested_after = self._lookup(feature, store, ids)
+        self._assert_same(actual, expected)
+        self.assertEqual(
+            sorted(torch.cat(requested_before).tolist()),
+            sorted(i for i in ids.tolist() if i % 3 != 0),
+        )
+        requested = torch.cat(requested_after).tolist()
+        self.assertEqual(set(requested), {5, 7, 10, 11})
+        self.assertFalse(set(requested) & set(self._HOT_IDS.tolist()))
+
+    def test_all_remote_ids_hot_sends_nothing(self) -> None:
+        store = self._store(3, 5, 2)
+        feature = self._feature(store)
+        ids = torch.tensor([3, 1, 2, 4, 1, 0])
+        expected, _ = self._lookup(feature, store, ids)
+        feature.attach_hot_rows(self._hot_rows(store, self._HOT_IDS))
+        actual, requested = self._lookup(feature, store, ids)
+        self.assertEqual(requested, [])
+        self._assert_same(actual, expected)
+
+    def test_native_path_also_skips_hot_ids(self) -> None:
+        store = self._store(3, 5, 2)
+        feature = self._feature(store)
+        ids = torch.tensor([3, 1, 5, 4, 1, 7, 0, 8, 10, 2, 11])
+        expected, _ = self._lookup(feature, store, ids, native=True)
+        feature.attach_hot_rows(self._hot_rows(store, self._HOT_IDS))
+        actual, requested = self._lookup(feature, store, ids, native=True)
+        self._assert_same(actual, expected)
+        self.assertEqual(set(torch.cat(requested).tolist()), {5, 7, 10, 11})
+
+    def test_wrong_row_width_raises(self) -> None:
+        store = self._store(3, 5, 2)
+        feature = self._feature(store)
+        wrong = HotFeatureRows(
+            ids=self._HOT_IDS, rows=torch.zeros(4, 3, dtype=torch.uint8)
+        )
+        with self.assertRaises(ValueError):
+            feature.attach_hot_rows({DEFAULT_HOMOGENEOUS_NODE_TYPE: wrong})
+
+    def test_unknown_type_raises(self) -> None:
+        store = self._store(3, 5, 2)
+        feature = self._feature(store)
+        hot = self._hot_rows(store, self._HOT_IDS)[DEFAULT_HOMOGENEOUS_NODE_TYPE]
+        with self.assertRaises(ValueError):
+            feature.attach_hot_rows({"other": hot})
+
+    def test_without_hot_rows_nothing_changes(self) -> None:
+        store = self._store(3, 5, 2)
+        feature = self._feature(store)
+        ids = torch.tensor([3, 1, 5, 4, 7, 0, 8, 10, 2, 11])
+        _, requested = self._lookup(feature, store, ids)
+        self.assertEqual(
+            sorted(torch.cat(requested).tolist()),
+            sorted(i for i in ids.tolist() if i % 3 != 0),
+        )
 
 
 if __name__ == "__main__":
