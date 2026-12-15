@@ -1,15 +1,19 @@
+from multiprocessing.reduction import ForkingPickler
 from unittest.mock import patch
 
 import torch
 from absl.testing import absltest
 
+from gigl.distributed.dist_dataset import DistDataset
 from gigl.distributed.utils import hot_feature_rows
 from gigl.distributed.utils.hot_feature_rows import (
+    HotFeatureRows,
     edge_share_of_hot_ids,
     find_hot_rows,
     hot_ids_digest,
     select_hot_ids,
 )
+from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE
 from tests.test_assets.test_case import TestCase
 
 
@@ -128,6 +132,30 @@ class EdgeShareTest(TestCase):
             edge_share_of_hot_ids(torch.zeros(4, dtype=torch.int32), torch.tensor([1])),
             0.0,
         )
+
+
+class DistDatasetHotRowsIpcTest(TestCase):
+    def test_hot_rows_survive_the_ipc_handle(self) -> None:
+        dataset = DistDataset(rank=0, world_size=1, edge_dir="out")
+        hot = HotFeatureRows(
+            ids=torch.tensor([2, 5, 9]),
+            rows=torch.arange(12, dtype=torch.uint8).reshape(3, 4),
+        )
+        dataset.hot_feature_rows = {DEFAULT_HOMOGENEOUS_NODE_TYPE: hot}
+        rebuilt = ForkingPickler.loads(ForkingPickler.dumps(dataset))
+        rebuilt_rows = rebuilt.hot_feature_rows
+        assert rebuilt_rows is not None
+        rebuilt_hot = rebuilt_rows[DEFAULT_HOMOGENEOUS_NODE_TYPE]
+        self.assertTrue(torch.equal(rebuilt_hot.ids, hot.ids))
+        self.assertTrue(torch.equal(rebuilt_hot.rows, hot.rows))
+        self.assertTrue(rebuilt_hot.ids.is_shared())
+        self.assertTrue(rebuilt_hot.rows.is_shared())
+
+    def test_dataset_without_hot_rows_round_trips_with_none(self) -> None:
+        dataset = DistDataset(rank=0, world_size=1, edge_dir="out")
+        self.assertIsNone(dataset.hot_feature_rows)
+        rebuilt = ForkingPickler.loads(ForkingPickler.dumps(dataset))
+        self.assertIsNone(rebuilt.hot_feature_rows)
 
 
 if __name__ == "__main__":
