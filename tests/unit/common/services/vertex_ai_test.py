@@ -3,10 +3,11 @@ from unittest.mock import patch
 
 from google.api_core.exceptions import FailedPrecondition
 from google.cloud import aiplatform
-from google.cloud.aiplatform_v1.types import job_state
+from google.cloud.aiplatform_v1.types import env_var, job_state
 
 from gigl.common.services.vertex_ai import (
     PipelineRunStoppedError,
+    VertexAiJobConfig,
     VertexAIService,
     _wait_for_job_to_leave_queue,
 )
@@ -292,3 +293,33 @@ class CancelCustomJobsWithNameTest(TestCase):
             [type(error) for error in raised.exception.exceptions],
             [ConnectionError, PermissionError],
         )
+
+
+class LaunchGraphStoreJobEnvironmentVariablesTest(TestCase):
+    def test_each_pool_gets_its_own_environment_variables(self) -> None:
+        def _job_config(name: str) -> VertexAiJobConfig:
+            return VertexAiJobConfig(
+                job_name="job",
+                container_uri="image",
+                command=["run"],
+                environment_variables=[env_var.EnvVar(name=name, value="x")],
+            )
+
+        with patch.object(aiplatform, "init"):
+            service = VertexAIService(
+                project="p",
+                location="us-central1",
+                service_account="sa",
+                staging_bucket="gs://bucket",
+            )
+        with patch.object(VertexAIService, "_submit_job") as submit_job:
+            service.launch_graph_store_job(
+                compute_pool_job_config=_job_config("COMPUTE_ONLY"),
+                storage_pool_job_config=_job_config("STORAGE_ONLY"),
+            )
+
+        worker_pool_specs = submit_job.call_args.args[0]
+        compute_env_names = [v.name for v in worker_pool_specs[0].container_spec.env]
+        storage_env_names = [v.name for v in worker_pool_specs[2].container_spec.env]
+        self.assertEqual(compute_env_names, ["COMPUTE_ONLY"])
+        self.assertEqual(storage_env_names, ["STORAGE_ONLY"])

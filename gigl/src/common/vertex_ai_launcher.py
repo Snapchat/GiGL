@@ -279,6 +279,8 @@ def _build_job_config(
         vertex_ai_resource_config (VertexAiResourceConfig): Resource configuration including
             machine type, GPU type, replica count, timeout, and scheduling strategy.
         env_vars (list[env_var.EnvVar]): Environment variables to set in the container.
+            ``vertex_ai_resource_config.environment_variables`` is added after these.
+            A user value replaces an entry in ``env_vars`` with the same name.
         labels (Optional[dict[str, str]]): Labels to associate with the job. Defaults to None.
 
     Returns:
@@ -296,12 +298,20 @@ def _build_job_config(
 
     command = command_str.strip().split(" ")
 
+    merged_env_vars: dict[str, str] = {}
+    for variable in env_vars:
+        merged_env_vars[variable.name] = variable.value
+    merged_env_vars.update(vertex_ai_resource_config.environment_variables)
+    merged_env_var_list: list[env_var.EnvVar] = []
+    for name, value in merged_env_vars.items():
+        merged_env_var_list.append(env_var.EnvVar(name=name, value=value))
+
     job_config = VertexAiJobConfig(
         job_name=vertex_ai_job_name,
         container_uri=container_uri,
         command=command,
         args=job_args,
-        environment_variables=env_vars,
+        environment_variables=merged_env_var_list,
         machine_type=vertex_ai_resource_config.machine_type,
         accelerator_type=vertex_ai_resource_config.gpu_type.upper().replace("-", "_"),
         accelerator_count=vertex_ai_resource_config.gpu_limit,

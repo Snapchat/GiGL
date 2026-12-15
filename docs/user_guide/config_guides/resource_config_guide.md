@@ -152,6 +152,20 @@ Training.
           - "projects/my-project/zones/us-central1-a/reservations/my-reservation"
   ```
 
+  Optionally, `environment_variables` sets extra environment variables on every replica of the job. Names must match
+  `[A-Za-z_][A-Za-z0-9_]*`. If a name matches an environment variable that GiGL sets, your value replaces it. This field
+  works the same way in `vertex_ai_inferencer_config`. For a graph store config, set it on `compute_pool` and
+  `graph_store_pool` separately.
+
+  ```yaml
+  trainer_resource_config:
+    vertex_ai_trainer_config:
+      machine_type: "n1-standard-8"
+      num_replicas: 1
+      environment_variables:
+        MY_FLAG: "1"
+  ```
+
 - **Local Trainer Config**: The `local_trainer_config` field of the trainer config just requires `num_workers` which can
   be used for data loaders.
 
