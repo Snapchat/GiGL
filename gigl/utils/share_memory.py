@@ -478,7 +478,7 @@ def _shared_memory_backing_dir() -> str:
     return "/dev/shm"
 
 
-def _shared_memory_shortfall(n_bytes: int) -> Optional[str]:
+def shared_memory_shortfall(n_bytes: int) -> Optional[str]:
     """A human-readable reason a shared allocation of ``n_bytes`` would not fit, or None if it fits.
 
     Returns None when the check cannot be made, so an unreadable mount does not block an allocation
@@ -498,28 +498,13 @@ def _shared_memory_shortfall(n_bytes: int) -> Optional[str]:
     if free_bytes >= needed:
         return None
     return (
-        f"{directory} has {_human_bytes(free_bytes)} free, short of the "
-        f"{_human_bytes(n_bytes)} requested plus a {_human_bytes(_SHARED_MEMORY_RESERVE_BYTES)} "
+        f"{directory} has {human_bytes(free_bytes)} free, short of the "
+        f"{human_bytes(n_bytes)} requested plus a {human_bytes(_SHARED_MEMORY_RESERVE_BYTES)} "
         f"reserve"
     )
 
 
-def shared_memory_shortfall(n_bytes: int) -> Optional[str]:
-    """A human-readable reason a shared allocation of ``n_bytes`` would not fit, or None if it fits."""
-    return _shared_memory_shortfall(n_bytes)
-
-
-def random_access_headroom_reserve_bytes() -> int:
-    """Cgroup headroom to leave free when choosing memory over disk for a scattered destination."""
-    return _random_access_headroom_reserve_bytes()
-
-
 def human_bytes(n_bytes: int) -> str:
-    """A byte count in the unit that makes it readable, for messages."""
-    return _human_bytes(n_bytes)
-
-
-def _human_bytes(n_bytes: int) -> str:
     """A byte count in the unit that makes it readable, so small tensors do not log as "0.0 GiB"."""
     if n_bytes >= 2**30:
         return f"{n_bytes / 2**30:.1f} GiB"
@@ -528,7 +513,7 @@ def _human_bytes(n_bytes: int) -> str:
     return f"{n_bytes} B"
 
 
-def _random_access_headroom_reserve_bytes() -> int:
+def random_access_headroom_reserve_bytes() -> int:
     """Cgroup headroom to leave free when choosing memory over disk for a scattered destination."""
     return _env_bytes(
         "GIGL_RANDOM_ACCESS_HEADROOM_RESERVE_BYTES",
@@ -544,15 +529,15 @@ def _memory_is_the_better_home(n_bytes: int) -> Optional[str]:
     container -- the mount is sized off the machine spec while the cgroup limit can sit well below
     it.
     """
-    shortfall = _shared_memory_shortfall(n_bytes)
+    shortfall = shared_memory_shortfall(n_bytes)
     if shortfall is not None:
         return shortfall
-    reserve = _random_access_headroom_reserve_bytes()
+    reserve = random_access_headroom_reserve_bytes()
     available = available_memory_bytes()
     if available < n_bytes + reserve:
         return (
-            f"only {_human_bytes(available)} of cgroup headroom, short of the "
-            f"{_human_bytes(n_bytes)} requested plus a {_human_bytes(reserve)} reserve"
+            f"only {human_bytes(available)} of cgroup headroom, short of the "
+            f"{human_bytes(n_bytes)} requested plus a {human_bytes(reserve)} reserve"
         )
     return None
 
@@ -593,7 +578,7 @@ def allocate_preshared(
             # scatter writes each destination page once instead of once per chunk -- slower than
             # memory but bounded, and its own progress lines say how it is going
             logger.warning(
-                f"share_memory: {_human_bytes(n_bytes)} {tuple(shape)} {dtype} will be scattered "
+                f"share_memory: {human_bytes(n_bytes)} {tuple(shape)} {dtype} will be scattered "
                 f"into but must live on disk -- {_memory_is_the_better_home(n_bytes)}. The caller "
                 f"is expected to use a banded writer; watch its progress lines rather than "
                 f"assuming a hang"
@@ -605,7 +590,7 @@ def allocate_preshared(
     if n_bytes < _spill_min_bytes() or 0 in shape:
         return torch.empty(shape, dtype=dtype)
 
-    shortfall = _shared_memory_shortfall(n_bytes)
+    shortfall = shared_memory_shortfall(n_bytes)
     if shortfall is not None:
         # Raised, not worked around, because there is NO safe fallback from here.
         #
@@ -623,7 +608,7 @@ def allocate_preshared(
         # So fail here, where the message can name both remedies. Reachable only for tensors at or
         # above the spill threshold, and only when the disk backend was unavailable too.
         raise RuntimeError(
-            f"Cannot allocate {_human_bytes(n_bytes)} {tuple(shape)} {dtype} without risking SIGBUS: "
+            f"Cannot allocate {human_bytes(n_bytes)} {tuple(shape)} {dtype} without risking SIGBUS: "
             f"{shortfall}. Continuing is not safe -- an anonymous tensor this size is relocated into "
             f"the same full mount by graphlearn_torch's Graph.__init__, a few seconds later and "
             f"with no attribution back to here. Either set GIGL_TENSOR_SPILL_DIR to a filesystem with room "
@@ -639,7 +624,7 @@ def allocate_preshared(
         tensor = torch.empty(0, dtype=dtype)
         tensor.set_(storage, 0, tuple(shape), _contiguous_strides(tuple(shape)))
         logger.info(
-            f"share_memory: allocated {_human_bytes(n_bytes)} {tuple(shape)} {dtype} directly in "
+            f"share_memory: allocated {human_bytes(n_bytes)} {tuple(shape)} {dtype} directly in "
             f"shared memory, so share_memory_() will not copy it"
         )
         return tensor
@@ -650,7 +635,7 @@ def allocate_preshared(
         # unavailable -- `_new_shared` is private API and could be renamed -- not for the mount being
         # full. Costs a duplicate, not a SIGBUS.
         logger.warning(
-            f"share_memory: could not preallocate {_human_bytes(n_bytes)} in shared memory "
+            f"share_memory: could not preallocate {human_bytes(n_bytes)} in shared memory "
             f"({type(e).__name__}: {e}); the mount has room, so a later share_memory_() will "
             f"duplicate it rather than fail"
         )
@@ -787,7 +772,7 @@ def release_page_cache(tensor: torch.Tensor) -> bool:
     finally:
         os.close(fd)
     logger.info(
-        f"share_memory: unmapped and requested eviction of {_human_bytes(storage.nbytes())} of "
+        f"share_memory: unmapped and requested eviction of {human_bytes(storage.nbytes())} of "
         f"page cache for {path}; the mapping stays valid and refaults on next read"
     )
     return True

@@ -235,9 +235,9 @@ def resolve_ppr_merge_edge_type_rpcs() -> bool:
 # Costs, per machine, (8 + served row bytes) per kept node in /dev/shm and, in private memory while the nodes are
 # chosen, 4 bytes per node of each type with a count, up to 20 bytes per kept node (selected ids, owners, and the
 # in-degrees read for the edge share), and about 320 MB of fixed chunk temporaries when any type has a count. Read once,
-# by the process that calls build_dataset. Must be identical on every node of a job; build_dataset checks this and raises
-# on every node if not. The check works when every node has the setting set: a node with it unset skips the hot rows
-# steps, so a job with the setting on only some nodes waits until the process group timeout.
+# by the process that calls build_dataset. Must be identical on every node of a job; build_dataset checks this and
+# raises on every node if not. The check works when every node has the setting set: a node with it unset skips the hot
+# rows steps, so a job with the setting on only some nodes waits until the process group timeout.
 HOT_FEATURE_ROWS_ENV: Final[str] = "GIGL_HOT_FEATURE_ROWS"
 
 
