@@ -1,0 +1,134 @@
+from unittest.mock import patch
+
+import torch
+from absl.testing import absltest
+
+from gigl.distributed.utils import hot_feature_rows
+from gigl.distributed.utils.hot_feature_rows import (
+    edge_share_of_hot_ids,
+    find_hot_rows,
+    hot_ids_digest,
+    select_hot_ids,
+)
+from tests.test_assets.test_case import TestCase
+
+
+class SelectHotIdsTest(TestCase):
+    def test_top_k_with_ties_takes_lower_ids(self) -> None:
+        in_degree = torch.tensor([5, 1, 5, 3, 3, 0], dtype=torch.int32)
+        self.assertEqual(select_hot_ids(in_degree, 3).tolist(), [0, 2, 3])
+        self.assertEqual(select_hot_ids(in_degree, 2).tolist(), [0, 2])
+        self.assertEqual(select_hot_ids(in_degree, 4).tolist(), [0, 2, 3, 4])
+
+    def test_all_ties(self) -> None:
+        in_degree = torch.zeros(10, dtype=torch.int32)
+        self.assertEqual(select_hot_ids(in_degree, 4).tolist(), [0, 1, 2, 3])
+
+    def test_all_and_oversized_count(self) -> None:
+        in_degree = torch.tensor([2, 7, 1], dtype=torch.int32)
+        self.assertEqual(select_hot_ids(in_degree, None).tolist(), [0, 1, 2])
+        self.assertEqual(select_hot_ids(in_degree, 3).tolist(), [0, 1, 2])
+        self.assertEqual(select_hot_ids(in_degree, 99).tolist(), [0, 1, 2])
+        self.assertEqual(select_hot_ids(in_degree, None).dtype, torch.int64)
+
+    def test_chunked_selection_matches_a_full_sort(self) -> None:
+        generator = torch.Generator().manual_seed(0)
+        in_degree = torch.randint(
+            0, 20, (1000,), generator=generator, dtype=torch.int32
+        )
+        for count in (1, 17, 250, 999):
+            order = sorted(range(1000), key=lambda node: (-int(in_degree[node]), node))
+            expected = sorted(order[:count])
+            with patch.object(hot_feature_rows, "_SELECTION_CHUNK", 64):
+                self.assertEqual(select_hot_ids(in_degree, count).tolist(), expected)
+
+
+class HotIdsDigestTest(TestCase):
+    def test_equal_ids_have_equal_digests(self) -> None:
+        self.assertEqual(
+            hot_ids_digest(torch.tensor([1, 5, 9])),
+            hot_ids_digest(torch.tensor([1, 5, 9])),
+        )
+
+    def test_a_changed_id_changes_the_digest(self) -> None:
+        self.assertNotEqual(
+            hot_ids_digest(torch.tensor([1, 5, 9])),
+            hot_ids_digest(torch.tensor([1, 5, 10])),
+        )
+
+
+class FindHotRowsTest(TestCase):
+    def test_hits_are_candidate_ids_in_hot_ids(self) -> None:
+        hot_ids = torch.tensor([2, 5, 9])
+        ids = torch.tensor([9, 1, 5, 5, 2, 7])
+        positions, hot_index = find_hot_rows(
+            hot_ids, ids, torch.ones(6, dtype=torch.bool)
+        )
+        self.assertEqual(positions.tolist(), [0, 2, 3, 4])
+        self.assertEqual(hot_index.tolist(), [2, 1, 1, 0])
+
+    def test_non_candidates_are_never_hits(self) -> None:
+        hot_ids = torch.tensor([2, 5, 9])
+        ids = torch.tensor([9, 1, 5, 5, 2, 7])
+        is_candidate = torch.ones(6, dtype=torch.bool)
+        is_candidate[0] = False
+        positions, hot_index = find_hot_rows(hot_ids, ids, is_candidate)
+        self.assertEqual(positions.tolist(), [2, 3, 4])
+        self.assertEqual(hot_index.tolist(), [1, 1, 0])
+
+    def test_ids_above_and_below_every_hot_id_miss(self) -> None:
+        positions, hot_index = find_hot_rows(
+            torch.tensor([5, 9]),
+            torch.tensor([0, 100]),
+            torch.ones(2, dtype=torch.bool),
+        )
+        self.assertEqual(positions.numel(), 0)
+        self.assertEqual(hot_index.numel(), 0)
+
+    def test_empty_hot_ids_and_empty_ids(self) -> None:
+        for hot_ids, ids in [
+            (torch.empty(0, dtype=torch.int64), torch.tensor([1, 2])),
+            (torch.tensor([1, 2]), torch.empty(0, dtype=torch.int64)),
+        ]:
+            positions, hot_index = find_hot_rows(
+                hot_ids, ids, torch.ones(ids.numel(), dtype=torch.bool)
+            )
+            self.assertEqual(positions.dtype, torch.int64)
+            self.assertEqual(hot_index.dtype, torch.int64)
+            self.assertEqual(positions.numel(), 0)
+            self.assertEqual(hot_index.numel(), 0)
+
+    def test_matches_a_set_lookup_on_random_data(self) -> None:
+        generator = torch.Generator().manual_seed(1)
+        ids = torch.randint(0, 500, (1000,), generator=generator)
+        hot_ids = torch.unique(torch.randint(0, 500, (100,), generator=generator))
+        is_candidate = torch.rand(1000, generator=generator) < 0.7
+        hot_set = set(hot_ids.tolist())
+        expected_positions = [
+            position
+            for position, node in enumerate(ids.tolist())
+            if is_candidate[position] and node in hot_set
+        ]
+        positions, hot_index = find_hot_rows(hot_ids, ids, is_candidate)
+        self.assertEqual(positions.tolist(), expected_positions)
+        self.assertEqual(
+            hot_ids[hot_index].tolist(), [int(ids[p]) for p in expected_positions]
+        )
+
+
+class EdgeShareTest(TestCase):
+    def test_share_of_edges(self) -> None:
+        in_degree = torch.tensor([4, 0, 1, 5], dtype=torch.int32)
+        self.assertAlmostEqual(
+            edge_share_of_hot_ids(in_degree, torch.tensor([0, 3])), 0.9
+        )
+
+    def test_no_edges_is_zero(self) -> None:
+        self.assertEqual(
+            edge_share_of_hot_ids(torch.zeros(4, dtype=torch.int32), torch.tensor([1])),
+            0.0,
+        )
+
+
+if __name__ == "__main__":
+    absltest.main()
