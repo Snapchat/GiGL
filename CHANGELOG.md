@@ -32,7 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
-- Building gigl-core from source needs the standalone Asio headers, version 1.28.1 or newer: `libasio-dev` on Ubuntu or
+- Building gigl-core from source needs the standalone Asio headers, version 1.18.1 or newer: `libasio-dev` on Ubuntu or
   Debian, `asio` on Homebrew. `gigl-core/requirements/install_cpp_deps.sh` (run by `make install_dev_deps`) and every
   image install it; CMake fails at configure time, naming the package, when the headers are missing or older by
   @kmontemayor2-sc

@@ -36,7 +36,7 @@ if [ "$(uname)" == "Darwin" ]; then
     exit 1
 fi
 
-# libasio-dev: the standalone Asio headers that gigl-core's CMake build requires (1.28.1 on Ubuntu 24.04).
+# libasio-dev: the standalone Asio headers that gigl-core's CMake build requires (1.18.1 or newer).
 packages=(cmake libasio-dev)
 if [ "$DEV" == "1" ]; then
     # The Makefile format and lint targets use these:
