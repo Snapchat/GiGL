@@ -814,7 +814,7 @@ class ShareMemoryForIpcTest(TestCase):
             # needs n_bytes + the 2 GiB reserve free, so on a container with Docker's default
             # 64 MiB /dev/shm this test would exercise the failure branch instead
             mock.patch.object(
-                share_memory_module, "shared_memory_shortfall", return_value=None
+                share_memory_module, "_shared_memory_shortfall", return_value=None
             ),
         ):
             tensor = allocate_preshared((200_000,), torch.int64)

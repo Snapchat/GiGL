@@ -21,11 +21,11 @@ from parameterized import parameterized
 
 from gigl.distributed.utils import get_free_port
 from gigl.distributed.utils.fused_feature import (
+    CachedFeatureRows,
     FusedDistFeature,
     FusedFeatureStore,
     build_fused_dist_feature,
 )
-from gigl.distributed.utils.hot_feature_rows import HotFeatureRows
 from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE
 from tests.test_assets.test_case import TestCase
 
@@ -668,10 +668,10 @@ class FusedDistFeatureTest(TestCase):
             self.assertEqual(fused_requests, 3)
 
 
-class FusedDistFeatureHotRowsTest(TestCase):
-    """Hot rows serve remote ids from local memory; results match the lookup without them."""
+class FusedDistFeatureCachedRowsTest(TestCase):
+    """Cached rows serve remote ids from local memory; results match the lookup without them."""
 
-    _HOT_IDS = torch.tensor([1, 2, 4, 8])
+    _CACHED_IDS = torch.tensor([1, 2, 4, 8])
 
     def _store(self, raw_columns: int, packed_columns: int, label_columns: int):
         id2index = torch.arange(_NUM_ENTITIES)
@@ -710,12 +710,8 @@ class FusedDistFeatureHotRowsTest(TestCase):
             )
         return feature
 
-    def _hot_rows(self, store: FusedFeatureStore, hot_ids: torch.Tensor):
-        return {
-            DEFAULT_HOMOGENEOUS_NODE_TYPE: HotFeatureRows(
-                ids=hot_ids, rows=store.cpu_get(hot_ids)
-            )
-        }
+    def _cached_rows(self, store: FusedFeatureStore, cached_ids: torch.Tensor):
+        return CachedFeatureRows(ids=cached_ids, rows=store.cpu_get(cached_ids))
 
     def _lookup(
         self,
@@ -752,8 +748,8 @@ class FusedDistFeatureHotRowsTest(TestCase):
             result = feature.async_get(ids, input_type).wait()
         return result, requested
 
-    def _assert_same(self, with_hot, without_hot) -> None:
-        for left, right in zip(with_hot, without_hot):
+    def _assert_same(self, with_cache, without_cache) -> None:
+        for left, right in zip(with_cache, without_cache):
             if left is None:
                 self.assertIsNone(right)
             else:
@@ -766,15 +762,15 @@ class FusedDistFeatureHotRowsTest(TestCase):
             ("raw_packed_labels", 3, 5, 2),
         ]
     )
-    def test_hot_ids_are_not_requested_and_results_match(
+    def test_cached_ids_are_not_requested_and_results_match(
         self, _name: str, raw: int, packed: int, labels: int
     ) -> None:
         store = self._store(raw, packed, labels)
         feature = self._feature(store)
-        # Owners are id % 3: 0 local; 1, 4, 7, 10 and 2, 5, 8, 11 remote. Hot: 1, 2, 4, 8.
+        # Owners are id % 3: 0 local; 1, 4, 7, 10 and 2, 5, 8, 11 remote. Cached: 1, 2, 4, 8.
         ids = torch.tensor([3, 1, 5, 4, 1, 7, 0, 8, 10, 2, 11])
         expected, requested_before = self._lookup(feature, store, ids)
-        feature.attach_hot_rows(self._hot_rows(store, self._HOT_IDS))
+        feature.attach_cached_rows(self._cached_rows(store, self._CACHED_IDS))
         actual, requested_after = self._lookup(feature, store, ids)
         self._assert_same(actual, expected)
         self.assertEqual(
@@ -783,54 +779,36 @@ class FusedDistFeatureHotRowsTest(TestCase):
         )
         requested = torch.cat(requested_after).tolist()
         self.assertEqual(set(requested), {5, 7, 10, 11})
-        self.assertFalse(set(requested) & set(self._HOT_IDS.tolist()))
+        self.assertFalse(set(requested) & set(self._CACHED_IDS.tolist()))
 
-    def test_all_remote_ids_hot_sends_nothing(self) -> None:
+    def test_all_remote_ids_cached_sends_nothing(self) -> None:
         store = self._store(3, 5, 2)
         feature = self._feature(store)
         ids = torch.tensor([3, 1, 2, 4, 1, 0])
         expected, _ = self._lookup(feature, store, ids)
-        feature.attach_hot_rows(self._hot_rows(store, self._HOT_IDS))
+        feature.attach_cached_rows(self._cached_rows(store, self._CACHED_IDS))
         actual, requested = self._lookup(feature, store, ids)
         self.assertEqual(requested, [])
         self._assert_same(actual, expected)
 
-    def test_native_path_also_skips_hot_ids(self) -> None:
+    def test_native_path_also_skips_cached_ids(self) -> None:
         store = self._store(3, 5, 2)
         feature = self._feature(store)
         ids = torch.tensor([3, 1, 5, 4, 1, 7, 0, 8, 10, 2, 11])
         expected, _ = self._lookup(feature, store, ids, native=True)
-        feature.attach_hot_rows(self._hot_rows(store, self._HOT_IDS))
+        feature.attach_cached_rows(self._cached_rows(store, self._CACHED_IDS))
         actual, requested = self._lookup(feature, store, ids, native=True)
         self._assert_same(actual, expected)
         self.assertEqual(set(torch.cat(requested).tolist()), {5, 7, 10, 11})
 
-    def test_wrong_row_width_raises(self) -> None:
+    def test_a_local_id_that_is_also_cached_is_read_from_the_local_store(self) -> None:
         store = self._store(3, 5, 2)
         feature = self._feature(store)
-        wrong = HotFeatureRows(
-            ids=self._HOT_IDS, rows=torch.zeros(4, 3, dtype=torch.uint8)
-        )
-        with self.assertRaises(ValueError):
-            feature.attach_hot_rows({DEFAULT_HOMOGENEOUS_NODE_TYPE: wrong})
-
-    def test_unknown_type_raises(self) -> None:
-        store = self._store(3, 5, 2)
-        feature = self._feature(store)
-        hot = self._hot_rows(store, self._HOT_IDS)[DEFAULT_HOMOGENEOUS_NODE_TYPE]
-        with self.assertRaises(ValueError):
-            feature.attach_hot_rows({"other": hot})
-
-    def test_a_local_id_that_is_also_hot_is_read_from_the_local_store(self) -> None:
-        store = self._store(3, 5, 2)
-        feature = self._feature(store)
-        # Ids 0 and 3 are owned here. Their hot rows are all zeros, so they would show if they were used.
-        hot_ids = torch.tensor([0, 1, 3])
-        hot_rows = store.cpu_get(hot_ids)
-        hot_rows[[0, 2]] = 0
-        feature.attach_hot_rows(
-            {DEFAULT_HOMOGENEOUS_NODE_TYPE: HotFeatureRows(ids=hot_ids, rows=hot_rows)}
-        )
+        # Ids 0 and 3 are owned here. Their cached rows are all zeros, so they would show if they were used.
+        cached_ids = torch.tensor([0, 1, 3])
+        cached_rows = store.cpu_get(cached_ids)
+        cached_rows[[0, 2]] = 0
+        feature.attach_cached_rows(CachedFeatureRows(ids=cached_ids, rows=cached_rows))
         ids = torch.tensor([0, 1, 3, 4])
         expected, _ = self._lookup(self._feature(store), store, ids)
         actual, requested = self._lookup(feature, store, ids)
@@ -840,7 +818,7 @@ class FusedDistFeatureHotRowsTest(TestCase):
     @parameterized.expand(
         [("homogeneous_keys", None), ("default_type_keys", "default")]
     )
-    def test_stores_keyed_by_the_default_type_accept_hot_rows(
+    def test_stores_keyed_by_the_default_type_accept_cached_rows(
         self, _name: str, keyed_by: Optional[str]
     ) -> None:
         # A labeled homogeneous dataset keys its node stores by the default node type.
@@ -854,12 +832,15 @@ class FusedDistFeatureHotRowsTest(TestCase):
         feature = self._feature(stores)
         ids = torch.tensor([3, 1, 5, 4, 1, 7, 0, 8, 10, 2, 11])
         expected, _ = self._lookup(feature, stores, ids, input_type=input_type)
-        feature.attach_hot_rows(self._hot_rows(store, self._HOT_IDS))
+        cached_rows: Any = self._cached_rows(store, self._CACHED_IDS)
+        if keyed_by is not None:
+            cached_rows = {DEFAULT_HOMOGENEOUS_NODE_TYPE: cached_rows}
+        feature.attach_cached_rows(cached_rows)
         actual, requested = self._lookup(feature, stores, ids, input_type=input_type)
         self._assert_same(actual, expected)
         self.assertEqual(set(torch.cat(requested).tolist()), {5, 7, 10, 11})
 
-    def test_one_type_with_hot_rows_and_one_without(self) -> None:
+    def test_one_type_with_cached_rows_and_one_without(self) -> None:
         stores = {"item": self._store(3, 5, 0), "category": self._store(2, 0, 0)}
         feature = self._feature(stores)
         ids = torch.tensor([3, 1, 5, 4, 7, 0, 8, 10, 2, 11])
@@ -867,12 +848,8 @@ class FusedDistFeatureHotRowsTest(TestCase):
             name: self._lookup(feature, stores, ids, input_type=name)[0]
             for name in stores
         }
-        feature.attach_hot_rows(
-            {
-                "item": HotFeatureRows(
-                    ids=self._HOT_IDS, rows=stores["item"].cpu_get(self._HOT_IDS)
-                )
-            }
+        feature.attach_cached_rows(
+            {"item": self._cached_rows(stores["item"], self._CACHED_IDS)}
         )
         item, item_requested = self._lookup(feature, stores, ids, input_type="item")
         category, category_requested = self._lookup(
@@ -883,7 +860,7 @@ class FusedDistFeatureHotRowsTest(TestCase):
         self.assertEqual(set(torch.cat(item_requested).tolist()), {5, 7, 10, 11})
         self.assertEqual(len(torch.cat(category_requested)), 8)
 
-    def test_without_hot_rows_nothing_changes(self) -> None:
+    def test_without_cached_rows_nothing_changes(self) -> None:
         store = self._store(3, 5, 2)
         feature = self._feature(store)
         ids = torch.tensor([3, 1, 5, 4, 7, 0, 8, 10, 2, 11])

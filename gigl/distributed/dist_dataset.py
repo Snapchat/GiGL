@@ -4,7 +4,7 @@ import gc
 import time
 from collections.abc import Mapping, MutableMapping
 from multiprocessing.reduction import ForkingPickler
-from typing import TYPE_CHECKING, Literal, Optional, TypeVar, Union, overload
+from typing import Literal, Optional, TypeVar, Union, overload
 
 import graphlearn_torch as glt
 import torch
@@ -16,6 +16,7 @@ from graphlearn_torch.utils import id2idx
 from gigl.common.logger import Logger
 from gigl.distributed.constants import resolve_rank_local_csr_rows
 from gigl.distributed.utils.degree import compute_and_broadcast_degree_tensor
+from gigl.distributed.utils.fused_feature import CachedFeatureRows
 from gigl.distributed.utils.partition_book import get_ids_on_rank, get_total_ids
 from gigl.src.common.types.graph_data import (  # TODO (mkolodner-sc): Change to use torch_geometric.typing
     EdgeType,
@@ -35,9 +36,6 @@ from gigl.utils.data_splitters import (
     NodeSplitter,
 )
 from gigl.utils.share_memory import share_memory
-
-if TYPE_CHECKING:
-    from gigl.distributed.utils.hot_feature_rows import HotFeatureRows
 
 logger = Logger()
 
@@ -135,7 +133,9 @@ class DistDataset(glt.distributed.DistDataset):
         edge_weights: Optional[
             Union[torch.Tensor, dict[EdgeType, torch.Tensor]]
         ] = None,
-        hot_feature_rows: Optional[dict[NodeType, "HotFeatureRows"]] = None,
+        cached_node_features: Optional[
+            Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]
+        ] = None,
     ) -> None:
         """
         Initializes the fields of the DistDataset class. This function is called upon each serialization of the DistDataset instance.
@@ -168,9 +168,9 @@ class DistDataset(glt.distributed.DistDataset):
                 labels to materialize per anchor node for ABLP label fetching.
             edge_weights: Per-edge sampling weights for this rank's partition.
                 Automatically set during ``build()``; do not pass this manually. (default: ``None``)
-            hot_feature_rows: The node feature rows that every machine keeps, by node type (the default homogeneous
-                node type for homogeneous data). Set once by ``build_dataset`` from ``GIGL_HOT_FEATURE_ROWS``;
-                ``None`` when the setting is unset. Carried by the IPC handle in shared memory. (default: ``None``)
+            cached_node_features: Node feature rows that this machine keeps a copy of though other machines own
+                them, shaped like the node features. Set by ``build_dataset`` from ``num_cached_node_feature_rows``.
+                Carried by the IPC handle in shared memory. (default: ``None``)
         """
         self._rank: int = rank
         self._world_size: int = world_size
@@ -218,9 +218,9 @@ class DistDataset(glt.distributed.DistDataset):
         self._edge_weights: Optional[
             Union[torch.Tensor, dict[EdgeType, torch.Tensor]]
         ] = edge_weights
-        self._hot_feature_rows: Optional[dict[NodeType, "HotFeatureRows"]] = (
-            hot_feature_rows
-        )
+        self._cached_node_features: Optional[
+            Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]
+        ] = cached_node_features
 
     # TODO (mkolodner-sc): Modify so that we don't need to rely on GLT's base variable naming (i.e. partition_idx, num_partitions) in favor of more clear
     # naming (i.e. rank, world_size).
@@ -467,19 +467,24 @@ class DistDataset(glt.distributed.DistDataset):
         return self._edge_weights
 
     @property
-    def hot_feature_rows(self) -> Optional[dict[NodeType, "HotFeatureRows"]]:
-        """The node feature rows kept on this machine, or ``None`` when ``GIGL_HOT_FEATURE_ROWS`` is unset.
+    def cached_node_features(
+        self,
+    ) -> Optional[Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]]:
+        """Node feature rows kept on this machine though other machines own them, or ``None``.
 
-        Keyed by node type; homogeneous data uses the default homogeneous node type.
+        Shaped like the node features: one ``CachedFeatureRows`` for homogeneous data, or one per node type.
         The tensors live in shared memory, so every process that receives the dataset maps the same pages.
         """
-        return self._hot_feature_rows
+        return self._cached_node_features
 
-    @hot_feature_rows.setter
-    def hot_feature_rows(
-        self, new_hot_feature_rows: Optional[dict[NodeType, "HotFeatureRows"]]
+    @cached_node_features.setter
+    def cached_node_features(
+        self,
+        new_cached_node_features: Optional[
+            Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]
+        ],
     ) -> None:
-        self._hot_feature_rows = new_hot_feature_rows
+        self._cached_node_features = new_cached_node_features
 
     @property
     def max_labels_per_anchor_node(self) -> Optional[int]:
@@ -1337,7 +1342,7 @@ class DistDataset(glt.distributed.DistDataset):
         Optional[Union[torch.Tensor, dict[NodeType, torch.Tensor]]],
         Optional[int],
         Optional[Union[torch.Tensor, dict[EdgeType, torch.Tensor]]],
-        Optional[dict[NodeType, "HotFeatureRows"]],
+        Optional[Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]],
     ]:
         """
         Serializes the member variables of the DistDatasetClass
@@ -1366,7 +1371,7 @@ class DistDataset(glt.distributed.DistDataset):
             Optional[Union[torch.Tensor, dict[NodeType, torch.Tensor]]]: Degree tensors
             Optional[int]: Optional per-anchor label cap for ABLP label fetching
             Optional[Union[torch.Tensor, dict[EdgeType, torch.Tensor]]]: Per-edge sampling weights for this rank's partition
-            Optional[dict[NodeType, HotFeatureRows]]: Node feature rows that every machine keeps
+            Optional[Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]]: Cached node feature rows
         """
         # TODO (mkolodner-sc): Investigate moving share_memory calls to the build() function
 
@@ -1377,10 +1382,14 @@ class DistDataset(glt.distributed.DistDataset):
         share_memory(entity=self._node_ids)
         share_memory(entity=self._degree_tensor)
         share_memory(entity=self._edge_weights)
-        if self._hot_feature_rows is not None:
-            for hot_rows in self._hot_feature_rows.values():
-                share_memory(entity=hot_rows.ids)
-                share_memory(entity=hot_rows.rows)
+        cached_rows_by_type: dict[Optional[NodeType], CachedFeatureRows] = {}
+        if isinstance(self._cached_node_features, CachedFeatureRows):
+            cached_rows_by_type[None] = self._cached_node_features
+        elif self._cached_node_features is not None:
+            cached_rows_by_type.update(self._cached_node_features)
+        for cached_rows in cached_rows_by_type.values():
+            share_memory(entity=cached_rows.ids)
+            share_memory(entity=cached_rows.rows)
         ipc_handle = (
             self._rank,
             self._world_size,
@@ -1406,7 +1415,7 @@ class DistDataset(glt.distributed.DistDataset):
             self._degree_tensor,  # Additional field unique to DistDataset class
             self._max_labels_per_anchor_node,  # Additional field unique to DistDataset class
             self._edge_weights,  # Additional field unique to DistDataset class
-            self._hot_feature_rows,  # Additional field unique to DistDataset class
+            self._cached_node_features,  # Additional field unique to DistDataset class
         )
         return ipc_handle
 
@@ -1744,7 +1753,9 @@ def _rebuild_distributed_dataset(
         Optional[Union[torch.Tensor, dict[NodeType, torch.Tensor]]],  # Degree tensors
         Optional[int],  # Optional per-anchor label cap for ABLP label fetching
         Optional[Union[torch.Tensor, dict[EdgeType, torch.Tensor]]],  # edge_weights
-        Optional[dict[NodeType, "HotFeatureRows"]],  # Hot feature rows
+        Optional[
+            Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]
+        ],  # Cached node feature rows
     ],
 ):
     dataset = DistDataset.from_ipc_handle(ipc_handle)

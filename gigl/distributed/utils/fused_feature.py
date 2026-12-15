@@ -11,7 +11,7 @@ of bytes (the node label columns, the float columns reinterpreted as bytes, then
 All stores are CPU stores: GiGL builds every ``Feature`` with ``with_gpu=False``.
 """
 
-from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Final, Iterator, Optional, Union
 
 import torch
@@ -30,16 +30,48 @@ from graphlearn_torch.typing import EdgeType, NodeType
 from graphlearn_torch.utils import ensure_device, get_available_device
 from jaxtyping import Float, Int64, Integer, UInt8
 
-from gigl.distributed.utils.hot_feature_rows import HotFeatureRows, find_hot_rows
 from gigl.distributed.utils.native_feature_lookup import (
     lookup_remote,
     register_type_rows,
     unregister_lookup,
 )
 from gigl.distributed.utils.partition_routing import group_by_partition
-from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE
 
 _NODE_LABEL_DTYPE: Final = torch.int64
+
+
+@dataclass(frozen=True)
+class CachedFeatureRows:
+    """Feature rows of one entity type that a machine keeps a local copy of, though other machines own them.
+
+    Attributes:
+        ids: Sorted, unique global ids.
+        rows: Row ``i`` is the served row (``FusedFeatureStore.cpu_get``) of ``ids[i]``.
+    """
+
+    ids: Int64[torch.Tensor, "num_cached"]
+    rows: UInt8[torch.Tensor, "num_cached row_bytes"]
+
+
+def _find_cached_rows(
+    cached_ids: torch.Tensor, ids: torch.Tensor, is_candidate: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Positions in ``ids`` of the candidate ids that are cached, and the row of each in ``cached_ids``.
+
+    Example:
+        >>> positions, cached_index = _find_cached_rows(
+        ...     torch.tensor([2, 5, 9]), torch.tensor([9, 1, 5]), torch.tensor([True, True, False])
+        ... )
+        >>> positions.tolist(), cached_index.tolist()
+        ([0], [2])
+    """
+    candidate_positions = torch.nonzero(is_candidate).flatten()
+    candidate_ids = ids[candidate_positions]
+    cached_index = torch.searchsorted(cached_ids, candidate_ids).clamp_(
+        max=cached_ids.numel() - 1
+    )
+    is_hit = cached_ids[cached_index] == candidate_ids
+    return candidate_positions[is_hit], cached_index[is_hit]
 
 
 class FusedFeatureStore:
@@ -331,39 +363,21 @@ class FusedDistFeature(DistFeature):
         # GLT's Python callee. Set by the sampler once every rank registered this lookup (``register_native_lookup``).
         self.native_lookup = False
         # Rows served from local memory instead of asking their owners, keyed like ``_stores_by_type``.
-        self._hot_rows: dict[Optional[Union[NodeType, EdgeType]], HotFeatureRows] = {}
+        self._cached_rows: dict[Optional[NodeType], CachedFeatureRows] = {}
 
-    def attach_hot_rows(
-        self, hot_rows_by_type: Mapping[NodeType, HotFeatureRows]
+    def attach_cached_rows(
+        self, cached_rows: Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]
     ) -> None:
-        """Serves the remote ids in ``hot_rows_by_type`` from the given rows instead of asking their owners.
-
-        Homogeneous lookups take the single entry keyed by ``DEFAULT_HOMOGENEOUS_NODE_TYPE``.
+        """Serves the remote ids in ``cached_rows`` from those rows instead of asking their owners.
 
         Args:
-            hot_rows_by_type: The kept rows of each node type.
-
-        Raises:
-            ValueError: If a type has no local store, or its hot row width is not the store's served row width.
+            cached_rows: The rows, shaped like the dataset's node features: one ``CachedFeatureRows`` for homogeneous
+                data, or one per node type.
         """
-        stores = self._stores_by_type()
-        attached: dict[Optional[Union[NodeType, EdgeType]], HotFeatureRows] = {}
-        for node_type, hot_rows in hot_rows_by_type.items():
-            # Homogeneous node stores are keyed by None, except in a labeled homogeneous dataset, whose node stores are
-            # keyed by the default node type like those of heterogeneous data.
-            input_type: Optional[Union[NodeType, EdgeType]] = node_type
-            if node_type == DEFAULT_HOMOGENEOUS_NODE_TYPE and None in stores:
-                input_type = None
-            if input_type not in stores:
-                raise ValueError(f"No local feature store for node type {node_type}.")
-            _, served_row_bytes = stores[input_type].served_columns()
-            if hot_rows.rows.shape[1] != served_row_bytes:
-                raise ValueError(
-                    f"Hot rows of {node_type} are {hot_rows.rows.shape[1]} bytes wide; "
-                    f"the store serves {served_row_bytes}."
-                )
-            attached[input_type] = hot_rows
-        self._hot_rows = attached
+        if isinstance(cached_rows, CachedFeatureRows):
+            self._cached_rows = {None: cached_rows}
+        else:
+            self._cached_rows = dict(cached_rows)
 
     def _stores_by_type(
         self,
@@ -446,7 +460,7 @@ class FusedDistFeature(DistFeature):
         This is ``DistFeature._remote_selecting_get`` with the per-partition mask loop replaced by
         ``group_by_partition``.
 
-        Hot ids are served from the attached rows; only the others are sent.
+        Cached ids are served from the attached rows; only the others are sent.
 
         Lines marked ``# GiGL:`` differ from GLT 0.2.4; everything else is copied.
 
@@ -464,22 +478,22 @@ class FusedDistFeature(DistFeature):
         _, pb = self._get_local_store(input_type)
         ids = ids.to(pb.device)
         partition_ids: Integer[torch.Tensor, "num_ids"] = pb[ids].cpu()
-        # GiGL: remote ids whose rows are kept locally are routed as local, so they are not requested, and are
-        # answered from the kept rows.
-        hot_reply: Optional[
+        # GiGL: remote ids whose rows are cached locally are routed as local, so they are not requested, and are
+        # answered from the cached rows.
+        cached_reply: Optional[
             tuple[
                 UInt8[torch.Tensor, "_num_selected row_bytes"],
                 Int64[torch.Tensor, "_num_selected"],
             ]
         ] = None
-        hot_rows = self._hot_rows.get(input_type)
-        if hot_rows is not None:
-            hit_positions, hot_index = find_hot_rows(
-                hot_rows.ids, ids.cpu(), partition_ids != self.partition_idx
+        cached_rows = self._cached_rows.get(input_type)
+        if cached_rows is not None:
+            hit_positions, cached_index = _find_cached_rows(
+                cached_rows.ids, ids.cpu(), partition_ids != self.partition_idx
             )
             if hit_positions.numel() > 0:
                 partition_ids[hit_positions] = self.partition_idx
-                hot_reply = (hot_rows.rows[hot_index], hit_positions)
+                cached_reply = (cached_rows.rows[cached_index], hit_positions)
         futs: list[
             torch.futures.Future[UInt8[torch.Tensor, "_num_selected row_bytes"]]
         ] = []
@@ -517,9 +531,9 @@ class FusedDistFeature(DistFeature):
                 result = [
                     (fut.wait(), indexes[i]) for i, fut in enumerate(collect_fut.wait())
                 ]
-                # GiGL: the kept rows are one more reply, stitched like any remote one.
-                if hot_reply is not None:
-                    result.append(hot_reply)
+                # GiGL: the cached rows are one more reply, stitched like any remote one.
+                if cached_reply is not None:
+                    result.append(cached_reply)
             except Exception as e:
                 # torch types set_exception as taking the result type, not an exception.
                 res_fut.set_exception(e)  # ty: ignore[invalid-argument-type]

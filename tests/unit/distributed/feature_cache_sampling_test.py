@@ -1,8 +1,8 @@
-"""Hot feature rows must not change a batch, and must be read locally instead of being requested.
+"""Cached node features must not change a batch, and must be read locally instead of being requested.
 
-Each rank of a three-partition graph samples every seed with samplers built before and after the hot rows are
-attached, and the collated batches are compared exactly. The remote node feature ids that each set of samplers sends
-are counted, so the comparison cannot pass with the hot rows silently off.
+Each rank of a three-partition graph samples every seed with samplers built before and after the cache is built, and
+the collated batches are compared exactly. The remote node feature ids that each set of samplers sends
+are counted, so the comparison cannot pass with the cache silently off.
 """
 
 import os
@@ -30,9 +30,8 @@ from gigl.distributed.dist_ppr_sampler import DistPPRNeighborSampler
 from gigl.distributed.sampler import NODE_PACKED_FEATURES_METADATA_KEY
 from gigl.distributed.utils import get_free_ports
 from gigl.distributed.utils.degree import compute_and_broadcast_degree_tensor
-from gigl.distributed.utils.hot_feature_rows import build_hot_feature_rows
+from gigl.distributed.utils.feature_cache import build_cached_node_features
 from gigl.src.common.types.graph_data import NodeType
-from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE
 from tests.test_assets.test_case import TestCase
 from tests.unit.distributed.native_feature_lookup_test import (
     _LARGE_FANOUT,
@@ -46,11 +45,11 @@ from tests.unit.distributed.native_feature_lookup_test import (
     _partition_dataset,
 )
 
-_HOMOGENEOUS_SETTING: dict[str, Optional[int]] = {DEFAULT_HOMOGENEOUS_NODE_TYPE: 20}
-# Types with raw, packed and label stores (a), raw only (a-b), packed and labels (d) and raw and packed (1:e).
-_HETEROGENEOUS_SETTING: dict[str, Optional[int]] = {
+_HOMOGENEOUS_NUM_ROWS = 20
+# Types with raw, packed and label stores (a), raw only (a-b, every node), packed and labels (d) and raw and packed (1:e).
+_HETEROGENEOUS_NUM_ROWS: dict[NodeType, int] = {
     _NODE_A: 10,
-    _NODE_AB: None,
+    _NODE_AB: _NUM_NODES,
     _NODE_D: 10,
     _NODE_E: 5,
 }
@@ -66,7 +65,7 @@ class _Config:
 def _sample_config(
     rank: int, config: _Config, requested_ids: dict[int, int]
 ) -> dict[str, Any]:
-    """Samples every seed with and without hot rows, and returns both sets of batches and the remote ids sent."""
+    """Samples every seed with and without the cache, and returns both sets of batches and the remote ids sent."""
     os.environ[NATIVE_NEIGHBOR_LOOKUP_ENV] = config.native_flag
     dataset = _partition_dataset(rank, "out", True, True, config.heterogeneous)
     degrees = compute_and_broadcast_degree_tensor(dataset.graph, "out")
@@ -130,8 +129,10 @@ def _sample_config(
         for callee_id in node_callee_ids(*without_samplers)
     )
 
-    setting = _HETEROGENEOUS_SETTING if config.heterogeneous else _HOMOGENEOUS_SETTING
-    dataset.hot_feature_rows = build_hot_feature_rows(dataset, setting)
+    num_rows = (
+        _HETEROGENEOUS_NUM_ROWS if config.heterogeneous else _HOMOGENEOUS_NUM_ROWS
+    )
+    dataset.cached_node_features = build_cached_node_features(dataset, num_rows)
     # Sampling workers receive the dataset through its IPC handle.
     rebuilt = ForkingPickler.loads(ForkingPickler.dumps(dataset))
     with_samplers = build_samplers(rebuilt)
@@ -145,17 +146,17 @@ def _sample_config(
     )
 
     labels_only_samplers = build_samplers(rebuilt, collect_features=False)
-    labels_only_hot_rows = [
-        sampler.dist_node_feature._hot_rows for sampler in labels_only_samplers
+    labels_only_cached_rows = [
+        sampler.dist_node_feature._cached_rows for sampler in labels_only_samplers
     ]
     result = {
         "without": without_messages,
         "with": with_messages,
         "without_remote_ids": without_remote_ids,
         "with_remote_ids": with_remote_ids,
-        "labels_only_hot_rows": labels_only_hot_rows,
-        "attached_hot_types": [
-            len(sampler.dist_node_feature._hot_rows) for sampler in with_samplers
+        "labels_only_cached_rows": labels_only_cached_rows,
+        "attached_cached_types": [
+            len(sampler.dist_node_feature._cached_rows) for sampler in with_samplers
         ],
     }
     barrier()
@@ -172,8 +173,6 @@ def _sample_on_partition(
     output: dict,
 ) -> None:
     """Samples every configuration, one after another, in one process group and one RPC group."""
-    # The test graph is tiny, so the container headroom reserve would only make the memory check depend on the machine.
-    os.environ["GIGL_RANDOM_ACCESS_HEADROOM_RESERVE_BYTES"] = "0"
     torch.distributed.init_process_group(
         "gloo",
         init_method=f"tcp://127.0.0.1:{process_group_port}",
@@ -214,11 +213,10 @@ def _sample_on_partition(
     torch.distributed.destroy_process_group()
 
 
+# Native lookup only: the cache is applied before the request path is chosen, and fused_feature_test covers both paths.
 _CONFIGS = [
-    ("homogeneous_python_lookup", _Config(False, "off")),
-    ("homogeneous_native_lookup", _Config(False, "")),
-    ("heterogeneous_python_lookup", _Config(True, "off")),
-    ("heterogeneous_native_lookup", _Config(True, "")),
+    ("homogeneous", _Config(False, "")),
+    ("heterogeneous", _Config(True, "")),
 ]
 _RESULTS: dict[_Config, dict[int, Any]] = {}
 _SPAWN_ERROR: list[BaseException] = []
@@ -247,9 +245,9 @@ def _results(config: _Config) -> dict[int, Any]:
     return _RESULTS[config]
 
 
-class HotFeatureRowsDifferentialTest(TestCase):
+class FeatureCacheDifferentialTest(TestCase):
     @parameterized.expand(_CONFIGS)
-    def test_batches_are_identical_with_hot_rows_on_and_off(
+    def test_batches_are_identical_with_and_without_the_cache(
         self, _name: str, config: _Config
     ) -> None:
         for rank, result in _results(config).items():
@@ -274,24 +272,15 @@ class HotFeatureRowsDifferentialTest(TestCase):
         for result in _results(config).values():
             self.assertGreater(result["without_remote_ids"], 0)
             self.assertLess(result["with_remote_ids"], result["without_remote_ids"])
-            self.assertEqual(
-                result["attached_hot_types"],
-                [
-                    len(
-                        _HETEROGENEOUS_SETTING
-                        if config.heterogeneous
-                        else _HOMOGENEOUS_SETTING
-                    )
-                ]
-                * 2,
-            )
+            expected_types = len(_HETEROGENEOUS_NUM_ROWS) if config.heterogeneous else 1
+            self.assertEqual(result["attached_cached_types"], [expected_types] * 2)
 
     @parameterized.expand(_CONFIGS)
-    def test_labels_only_samplers_ignore_hot_rows(
+    def test_labels_only_samplers_ignore_the_cache(
         self, _name: str, config: _Config
     ) -> None:
         for result in _results(config).values():
-            self.assertEqual(result["labels_only_hot_rows"], [{}, {}])
+            self.assertEqual(result["labels_only_cached_rows"], [{}, {}])
 
 
 if __name__ == "__main__":

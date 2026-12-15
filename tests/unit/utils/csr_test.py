@@ -384,7 +384,7 @@ class ScatterPlacementTest(TestCase):
         this only removes the mount-size dependence.
         """
         return mock.patch(
-            "gigl.utils.share_memory.shared_memory_shortfall", return_value=None
+            "gigl.utils.share_memory._shared_memory_shortfall", return_value=None
         )
 
     def test_a_scattered_destination_prefers_memory_even_when_spilling_is_on(self):

@@ -1,16 +1,13 @@
 from collections import Counter
-from typing import Any, Literal, Optional
 from unittest import mock
-from unittest.mock import Mock, patch
 
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from absl.testing import absltest
-from graphlearn_torch.data import Topology
+from graphlearn_torch.data import Graph, Topology
 from parameterized import param, parameterized
 
-from gigl.distributed.utils import degree
 from gigl.distributed.utils.degree import (
     _INT32_MAX,
     _accumulate_degrees_in_place,
@@ -18,13 +15,10 @@ from gigl.distributed.utils.degree import (
     _compute_degrees_from_topology,
     _get_degree_reduce_context,
     _pad_to_size,
-    all_reduce_in_degree,
     compute_and_broadcast_degree_tensor,
-    count_local_in_degree,
-    in_degree_bytes,
+    compute_global_in_degree,
 )
 from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
-from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE
 from gigl.utils.csr import CompactTopology
 from tests.test_assets.distributed.test_dataset import (
     DEFAULT_HETEROGENEOUS_EDGE_INDICES,
@@ -767,29 +761,13 @@ USER_FOLLOWS_USER: EdgeType = EdgeType(USER, Relation("follows"), USER)
 USER_TO_STORY_POSITIVE_LABEL: EdgeType = EdgeType(
     USER, Relation("to_gigl_positive"), STORY
 )
-
-# Users 0-5 and stories 0-3. User 5 and story 3 each appear only as a far end. The label edges must not be counted.
+# Users 0-5 and stories 0-3. User 5 and story 3 each appear only as a far end.
 _IN_DEGREE_EDGE_INDICES: dict[EdgeType, torch.Tensor] = {
     USER_TO_STORY: torch.tensor([[0, 1, 2, 3, 4, 0, 1, 2], [0, 0, 0, 1, 2, 2, 3, 0]]),
     STORY_TO_USER: torch.tensor([[0, 1, 2, 3, 1, 0], [5, 5, 1, 1, 0, 0]]),
     USER_FOLLOWS_USER: torch.tensor([[0, 1, 2, 3, 4], [1, 1, 1, 0, 5]]),
 }
 _IN_DEGREE_NUM_NODES: dict[NodeType, int] = {USER: 6, STORY: 4}
-_HOMOGENEOUS_EDGE_INDEX: torch.Tensor = torch.tensor(
-    [[0, 1, 2, 3, 0, 4, 1], [1, 2, 1, 1, 3, 1, 0]]
-)
-
-
-def compute_global_in_degree(
-    graph: Any,
-    edge_dir: Literal["in", "out"],
-    node_types: list[NodeType],
-    num_nodes_per_type: dict[NodeType, int],
-) -> dict[NodeType, torch.Tensor]:
-    """The two phases of the global in-degree, one after the other."""
-    return all_reduce_in_degree(
-        count_local_in_degree(graph, edge_dir, node_types, num_nodes_per_type)
-    )
 
 
 def _brute_force_in_degree(
@@ -810,258 +788,63 @@ def _brute_force_in_degree(
     return expected
 
 
-def _rank_partition(
-    edge_index: torch.Tensor, rank: int, world_size: int, contiguous: bool
-) -> torch.Tensor:
-    """The edges of ``edge_index`` that ``rank`` holds: a contiguous block, or every ``world_size``-th edge."""
-    if not contiguous:
-        return edge_index[:, rank::world_size]
-    block = -(-edge_index.size(1) // world_size)
-    return edge_index[:, rank * block : (rank + 1) * block]
+class TestGlobalInDegree(TestCase):
+    """The in-degree on one rank; the sum over ranks is ``_all_reduce_single_degree_tensor``, tested above."""
 
+    def setUp(self) -> None:
+        super().setUp()
+        create_test_process_group()
 
-def _in_degree_scenario(
-    rank: int,
-    world_size: int,
-    edge_dir: Literal["in", "out"],
-    homogeneous: bool,
-    contiguous: bool,
-    chunk: Optional[int],
-    node_types: list[NodeType],
-) -> dict[NodeType, tuple[torch.Tensor, bool]]:
-    """Holds this rank's partition of the edges and returns the global in-degree and whether it is shared."""
-    if homogeneous:
-        dataset = create_homogeneous_dataset(
-            edge_index=_rank_partition(
-                _HOMOGENEOUS_EDGE_INDEX, rank, world_size, contiguous
-            ),
-            edge_dir=edge_dir,
-        )
-    else:
-        edge_indices = {
-            edge_type: _rank_partition(edge_index, rank, world_size, contiguous)
-            for edge_type, edge_index in _IN_DEGREE_EDGE_INDICES.items()
-        }
+    def tearDown(self) -> None:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        super().tearDown()
+
+    @parameterized.expand([param("out"), param("in")])
+    def test_heterogeneous_in_degree_matches_brute_force(self, edge_dir):
+        edge_indices = dict(_IN_DEGREE_EDGE_INDICES)
+        # Label edges are not counted.
         edge_indices[USER_TO_STORY_POSITIVE_LABEL] = torch.tensor([[0, 1], [3, 3]])
         dataset = create_heterogeneous_dataset(
             edge_indices=edge_indices, edge_dir=edge_dir
         )
-    assert dataset.graph is not None
-    num_nodes = (
-        {DEFAULT_HOMOGENEOUS_NODE_TYPE: 5} if homogeneous else _IN_DEGREE_NUM_NODES
-    )
-    with patch(
-        "gigl.distributed.utils.degree._IN_DEGREE_CHUNK",
-        chunk or degree._IN_DEGREE_CHUNK,
-    ):
-        result = compute_global_in_degree(
-            dataset.graph, edge_dir, node_types, num_nodes
-        )
-    return {
-        node_type: (tensor.clone(), tensor.is_shared())
-        for node_type, tensor in result.items()
-    }
+        assert isinstance(dataset.graph, dict)
+        result = compute_global_in_degree(dataset.graph, edge_dir, _IN_DEGREE_NUM_NODES)
+        self.assertEqual(set(result), {USER, STORY})
+        for node_type, num_nodes in _IN_DEGREE_NUM_NODES.items():
+            expected = _brute_force_in_degree(
+                _IN_DEGREE_EDGE_INDICES, node_type, num_nodes, edge_dir
+            )
+            self.assertEqual(result[node_type].dtype, torch.int32)
+            assert_tensor_equality(result[node_type], expected)
 
-
-def _in_degree_worker(
-    rank: int,
-    world_size: int,
-    init_method: str,
-    scenarios: list[dict[str, Any]],
-    results: dict,
-) -> None:
-    """Worker: runs every scenario, one after another, in one process group."""
-    dist.init_process_group(
-        backend="gloo", init_method=init_method, world_size=world_size, rank=rank
-    )
-    try:
-        for index, scenario in enumerate(scenarios):
-            results[(rank, index)] = _in_degree_scenario(rank, world_size, **scenario)
-    finally:
-        dist.destroy_process_group()
-
-
-_WORLD_SIZE = 2
-# The scenarios the tests below read; they run together in one spawn of two ranks.
-_SCENARIOS: list[dict[str, Any]] = [
-    {
-        "edge_dir": "out",
-        "homogeneous": False,
-        "contiguous": False,
-        "chunk": None,
-        "node_types": [USER, STORY],
-    },
-    {
-        "edge_dir": "in",
-        "homogeneous": False,
-        "contiguous": False,
-        "chunk": None,
-        "node_types": [USER, STORY],
-    },
-    {
-        "edge_dir": "out",
-        "homogeneous": True,
-        "contiguous": False,
-        "chunk": None,
-        "node_types": [DEFAULT_HOMOGENEOUS_NODE_TYPE],
-    },
-    {
-        "edge_dir": "in",
-        "homogeneous": True,
-        "contiguous": False,
-        "chunk": None,
-        "node_types": [DEFAULT_HOMOGENEOUS_NODE_TYPE],
-    },
-    {
-        "edge_dir": "out",
-        "homogeneous": False,
-        "contiguous": False,
-        "chunk": 3,
-        "node_types": [USER, STORY],
-    },
-    {
-        "edge_dir": "out",
-        "homogeneous": False,
-        "contiguous": True,
-        "chunk": None,
-        "node_types": [STORY],
-    },
-    {
-        "edge_dir": "out",
-        "homogeneous": False,
-        "contiguous": False,
-        "chunk": None,
-        "node_types": [STORY],
-    },
-]
-_RESULTS: dict[tuple[int, int], dict[NodeType, tuple[torch.Tensor, bool]]] = {}
-_SPAWN_ERROR: list[BaseException] = []
-
-
-def _run_in_degree(
-    edge_dir: Literal["in", "out"] = "out",
-    homogeneous: bool = False,
-    contiguous: bool = False,
-    chunk: Optional[int] = None,
-    node_types: Optional[list[NodeType]] = None,
-) -> dict[int, dict[NodeType, tuple[torch.Tensor, bool]]]:
-    """The global in-degree of a scenario, computed on two gloo ranks that hold different partitions."""
-    if node_types is None:
-        node_types = [DEFAULT_HOMOGENEOUS_NODE_TYPE] if homogeneous else [USER, STORY]
-    wanted = {
-        "edge_dir": edge_dir,
-        "homogeneous": homogeneous,
-        "contiguous": contiguous,
-        "chunk": chunk,
-        "node_types": node_types,
-    }
-    if _SPAWN_ERROR:
-        raise _SPAWN_ERROR[0]
-    if not _RESULTS:
-        try:
-            with mp.Manager() as manager:
-                results = manager.dict()
-                mp.spawn(
-                    fn=_in_degree_worker,
-                    args=(
-                        _WORLD_SIZE,
-                        get_process_group_init_method(),
-                        _SCENARIOS,
-                        results,
-                    ),
-                    nprocs=_WORLD_SIZE,
-                )
-                _RESULTS.update(dict(results))
-        except Exception as error:
-            _SPAWN_ERROR.append(error)
-            raise
-    index = _SCENARIOS.index(wanted)
-    return {rank: _RESULTS[(rank, index)] for rank in range(_WORLD_SIZE)}
-
-
-class TestGlobalInDegree(TestCase):
-    """Tests for the global in-degree of requested node types, over ranks that hold different partitions."""
-
-    @parameterized.expand([param("out"), param("in")])
-    def test_heterogeneous_in_degree_matches_brute_force(self, edge_dir):
-        results = _run_in_degree(edge_dir=edge_dir)
-        for rank_result in results.values():
-            self.assertEqual(set(rank_result.keys()), {USER, STORY})
-            for node_type in (USER, STORY):
-                expected = _brute_force_in_degree(
-                    _IN_DEGREE_EDGE_INDICES,
-                    node_type,
-                    _IN_DEGREE_NUM_NODES[node_type],
-                    edge_dir,
-                )
-                tensor, _ = rank_result[node_type]
-                self.assertEqual(tensor.dtype, torch.int32)
-                self.assert_tensor_equality(tensor, expected)
+    def test_only_requested_types_are_computed(self):
+        dataset = create_heterogeneous_dataset(edge_indices=_IN_DEGREE_EDGE_INDICES)
+        assert isinstance(dataset.graph, dict)
+        result = compute_global_in_degree(dataset.graph, "out", {STORY: 4})
+        self.assertEqual(set(result), {STORY})
 
     @parameterized.expand([param("out"), param("in")])
     def test_homogeneous_in_degree_matches_brute_force(self, edge_dir):
-        results = _run_in_degree(homogeneous=True, edge_dir=edge_dir)
+        edge_index = torch.tensor([[0, 1, 2, 3, 0, 4, 1], [1, 2, 1, 1, 3, 1, 0]])
+        dataset = create_homogeneous_dataset(edge_index=edge_index, edge_dir=edge_dir)
+        assert isinstance(dataset.graph, Graph)
+        result = compute_global_in_degree(dataset.graph, edge_dir, 5)
         # "out" counts the destinations of the edges, "in" their sources.
-        far_ids = _HOMOGENEOUS_EDGE_INDEX[1 if edge_dir == "out" else 0]
-        expected = torch.zeros(5, dtype=torch.int32)
-        for node in far_ids.tolist():
-            expected[node] += 1
-        for rank_result in results.values():
-            self.assertEqual(set(rank_result.keys()), {DEFAULT_HOMOGENEOUS_NODE_TYPE})
-            self.assert_tensor_equality(
-                rank_result[DEFAULT_HOMOGENEOUS_NODE_TYPE][0], expected
-            )
+        far_ids = edge_index[1 if edge_dir == "out" else 0]
+        expected = torch.bincount(far_ids, minlength=5).to(torch.int32)
+        assert_tensor_equality(result, expected)
 
     def test_many_chunks_match_one_chunk(self):
-        one_chunk = _run_in_degree()
-        many_chunks = _run_in_degree(chunk=3)
-        for rank, rank_result in many_chunks.items():
-            for node_type, (tensor, _) in rank_result.items():
-                self.assert_tensor_equality(tensor, one_chunk[rank][node_type][0])
-
-    def test_two_ranks_on_one_host_are_not_divided(self):
-        # Both ranks run on 127.0.0.1 and hold disjoint blocks of the edges: the result is the plain sum.
-        results = _run_in_degree(contiguous=True, node_types=[STORY])
-        # Stories named by the edges are [0, 0, 0, 1, 2, 2, 3, 0] (the label edges are not counted).
-        expected = torch.tensor([4, 1, 2, 1], dtype=torch.int32)
-        for rank_result in results.values():
-            self.assert_tensor_equality(rank_result[STORY][0], expected)
-
-    def test_unrequested_types_are_absent(self):
-        results = _run_in_degree(node_types=[STORY])
-        for rank_result in results.values():
-            self.assertEqual(set(rank_result.keys()), {STORY})
-
-    def test_result_is_not_in_shared_memory(self):
-        results = _run_in_degree()
-        for rank_result in results.values():
-            for _, is_shared in rank_result.values():
-                self.assertFalse(is_shared)
-
-    def test_unknown_type_raises(self):
         dataset = create_heterogeneous_dataset(edge_indices=_IN_DEGREE_EDGE_INDICES)
-        assert dataset.graph is not None
-        with self.assertRaises(ValueError):
-            compute_global_in_degree(
-                dataset.graph, "out", [USER, NodeType("missing")], _IN_DEGREE_NUM_NODES
+        assert isinstance(dataset.graph, dict)
+        one_chunk = compute_global_in_degree(dataset.graph, "out", _IN_DEGREE_NUM_NODES)
+        with mock.patch("gigl.distributed.utils.degree._IN_DEGREE_CHUNK", 3):
+            many_chunks = compute_global_in_degree(
+                dataset.graph, "out", _IN_DEGREE_NUM_NODES
             )
-
-    def test_heterogeneous_topology_without_indices_raises(self):
-        graph = {USER_TO_STORY: Mock(topo=Mock(indices=None))}
-        with self.assertRaises(ValueError):
-            compute_global_in_degree(graph, "out", [STORY], {STORY: 4})
-
-    def test_homogeneous_graph_rejects_other_types(self):
-        dataset = create_homogeneous_dataset(edge_index=_HOMOGENEOUS_EDGE_INDEX)
-        assert dataset.graph is not None
-        with self.assertRaises(ValueError):
-            compute_global_in_degree(dataset.graph, "out", [USER], {USER: 5})
-
-    def test_in_degree_bytes(self):
-        self.assertEqual(
-            in_degree_bytes(_IN_DEGREE_NUM_NODES, [USER, STORY]),
-            4 * 10 + 20 * degree._IN_DEGREE_CHUNK,
-        )
+        for node_type, tensor in many_chunks.items():
+            assert_tensor_equality(tensor, one_chunk[node_type])
 
 
 if __name__ == "__main__":
