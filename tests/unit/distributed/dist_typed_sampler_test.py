@@ -83,6 +83,17 @@ class DistTypedSamplerTest(TestCase):
                 node_types=node_types,
             )
 
+    def test_channels_reject_edge_types_that_are_not_traversable(self) -> None:
+        # An edge type can have an ID without being traversable, for example when it belongs to
+        # a terminal node type.
+        with self.assertRaisesRegex(ValueError, "non-traversable edge types"):
+            build_edge_type_channel_group_edge_type_ids(
+                edge_type_groups=[(STORY_TO_USER,)],
+                edge_type_to_edge_type_id={USER_TO_STORY: 0, STORY_TO_USER: 1},
+                node_type_to_edge_types={USER: [USER_TO_STORY], STORY: []},
+                node_types=[USER, STORY],
+            )
+
     def test_parse_typed_channel_ratios_rejects_more_than_63_channels(
         self,
     ) -> None:

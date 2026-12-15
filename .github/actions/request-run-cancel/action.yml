@@ -1,0 +1,24 @@
+name: "Request a cancel of this run"
+description: |
+  Asks .github/workflows/cancel-ci-run.yml to cancel this run after the current job completes.
+  The current job thus keeps its `failure` result. A direct `gh run cancel` from a running job also
+  cancels that job, and its result changes to `cancelled`.
+  Meant for a step with `if: failure()`. The job must have the `actions: write` permission.
+runs:
+  using: "composite"
+  steps:
+    - name: Dispatch the cancel workflow
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        JOB_NAME: ${{ github.job }}
+      run: |
+        # gh workflow run can only start a workflow file that is on main. If the dispatch fails for that
+        # or any other reason, cancel the run directly: the red X is lost, but the run still fails fast.
+        gh workflow run cancel-ci-run.yml \
+          --ref main \
+          -f run_id="${GITHUB_RUN_ID}" \
+          -f run_attempt="${GITHUB_RUN_ATTEMPT}" \
+          -f job_name="${JOB_NAME}" \
+          || gh run cancel "${GITHUB_RUN_ID}"

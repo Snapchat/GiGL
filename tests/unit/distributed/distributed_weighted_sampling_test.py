@@ -8,9 +8,7 @@ Covers two surfaces:
      and asserting no bad node appears in any sampled subgraph.
 """
 
-import os
 from typing import MutableMapping
-from unittest.mock import patch
 
 import torch
 import torch.multiprocessing as mp
@@ -20,7 +18,6 @@ from torch.multiprocessing import Manager
 from torch_geometric.data import Data, HeteroData
 
 from gigl.common.utils.garbage_collection import freeze_gc
-from gigl.distributed.constants import NATIVE_NEIGHBOR_LOOKUP_ENV
 from gigl.distributed.dist_dataset import DistDataset
 from gigl.distributed.distributed_neighborloader import DistNeighborLoader
 from gigl.distributed.utils.networking import get_free_port
@@ -748,8 +745,6 @@ class DistributedWeightedSamplingTest(TestCase):
     def setUp(self) -> None:
         super().setUp()
         self.enterContext(freeze_gc())
-        # The native neighbor lookup does not support weighted sampling, and the spawned processes inherit this.
-        self.enterContext(patch.dict(os.environ, {NATIVE_NEIGHBOR_LOOKUP_ENV: "off"}))
         self._world_size = 1
 
     def tearDown(self) -> None:

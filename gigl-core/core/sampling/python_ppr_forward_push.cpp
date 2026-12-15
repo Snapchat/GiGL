@@ -106,31 +106,6 @@ static PPRExtractResult extractTypedTopKWithResidualTopUpWrapper(const py::seque
     return result;
 }
 
-static OriginalEdgeExtractResult extractOriginalEdgesFromPPRCachesWrapper(const py::sequence& states,
-                                                                          const py::dict& selectedNodeIdsByNodeTypeId,
-                                                                          bool includeEdgeIds) {
-    std::vector<const PPRForwardPush*> statePtrs;
-    statePtrs.reserve(py::len(states));
-    for (py::handle stateObj : states) {
-        statePtrs.push_back(&stateObj.cast<PPRForwardPush&>());
-    }
-
-    std::unordered_map<int32_t, torch::Tensor> selectedNodeTensorsByNodeTypeId;
-    for (auto item : selectedNodeIdsByNodeTypeId) {
-        selectedNodeTensorsByNodeTypeId[item.first.cast<int32_t>()] = item.second.cast<torch::Tensor>();
-    }
-
-    // Pybind converts the returned map into dict[int, OriginalEdgeExtractTensors];
-    // the optional edge_ids field becomes None when absent. Tensor values are
-    // handles, so no storage is copied across the Python/C++ boundary.
-    OriginalEdgeExtractResult result;
-    {
-        py::gil_scoped_release release;
-        result = extractOriginalEdgesFromPPRCaches(statePtrs, selectedNodeTensorsByNodeTypeId, includeEdgeIds);
-    }
-    return result;
-}
-
 } // namespace gigl
 
 // TORCH_EXTENSION_NAME is set by PyTorch's build system to match the Python
@@ -202,9 +177,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("states"),
           py::arg("channel_target_counts"),
           py::arg("enable_residual_topup"));
+    // pybind11/stl.h converts the states list and the selected-node dict before the call, and
+    // converts the result after it. The C++ extraction only reads the completed states, so it
+    // runs without the GIL. Tensor values are handles, so no storage is copied.
     m.def("extract_original_edges_from_ppr_caches",
-          &gigl::extractOriginalEdgesFromPPRCachesWrapper,
+          &gigl::extractOriginalEdgesFromPPRCaches,
           py::arg("states"),
           py::arg("selected_node_ids_by_node_type_id"),
-          py::arg("include_edge_ids"));
+          py::arg("include_edge_ids"),
+          py::call_guard<py::gil_scoped_release>());
 }

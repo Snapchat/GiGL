@@ -12,7 +12,7 @@ replacement as the encoder in ``LinkPredictionGNN``.
 """
 
 import math
-from typing import Callable, Literal, Optional, Sequence, Union, cast
+from typing import Callable, Final, Literal, Optional, Sequence, Union, cast
 
 import torch
 import torch.nn as nn
@@ -23,7 +23,14 @@ from torch import Tensor
 from torch_geometric.utils import softmax
 
 from gigl.common.logger import Logger
-from gigl.nn.packed_attention import PackedAttentionBias, packed_attention
+from gigl.nn.packed_attention import (
+    PackedAttentionBias,
+    layout_buckets,
+    packed_attention,
+    per_pair_bias_num_cells,
+    per_pair_linear_index,
+    per_pair_sequence_offsets,
+)
 from gigl.src.common.types.graph_data import EdgeType, NodeType
 from gigl.transforms.graph_transformer import (
     HOP_DISTANCE_FEATURE_NAME,
@@ -32,22 +39,35 @@ from gigl.transforms.graph_transformer import (
     PPR_WEIGHT_FEATURE_NAME,
     SequenceAuxiliaryData,
     TokenInputData,
+    build_ppr_sequence_grids,
     concat_tensors,
     get_node_type_offsets,
+    get_sparse_feature_matrices,
+    lookup_csr_values,
     lookup_csr_values_without_host_sync,
     lookup_pairwise_relation_indices,
+    lookup_pairwise_relative_features,
     tensors_to_graph_transformer_input,
     to_homogeneous_edge_index,
+    validate_ppr_sequence_input,
     validate_reserved_anchor_feature_usage,
 )
 from gigl.transforms.sequence_layout import (
     PackedLayout,
     PackedRelationEdges,
     RelationSegment,
+    pack_sequences,
 )
 from gigl.transforms.static_khop import KhopLayoutTooLargeError, pack_khop_layout
 
 logger = Logger()
+
+# The dtypes the CUDA varlen attention kernel supports.
+_PACKED_KERNEL_DTYPES: Final[tuple[torch.dtype, ...]] = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+)
 
 
 def _get_node_type_positional_encodings(
@@ -599,15 +619,26 @@ class GraphTransformerEncoderLayer(nn.Module):
         """Runs the layer on packed tokens (see ``gigl.nn.packed_attention``).
 
         The tokens of each sequence sit back to back in ``x``. Each token attends
-        only to tokens of its own sequence. Requires ``relation_attention_mode``
-        to be ``"none"``, and attention dropout to be off in training.
+        only to tokens of its own sequence.
+
+        With a relation attention mode, the layer adds the per-edge relation scores
+        to a per-layer copy of the ragged ``bias.per_pair``, so attention runs SDPA
+        per length bucket in training. At inference (no gradient) a per-pair bias,
+        pairwise or relation, runs the varlen kernel once per length bucket when
+        the bucket lengths are multiples of 8. With ``first_token_output`` it adds
+        them to the per-key bias instead, and the kernel runs. At inference a
+        per-key-only bias runs the kernel with a stride-0 bias, and training folds
+        it into q and k.
+
+        In training, attention dropout runs SDPA per length bucket, not the varlen
+        kernel.
 
         Args:
             x: ``(tokens, model_dim)`` packed token states.
-            layout: Layout of the sequences in ``x``. With a relation message mode,
-                ``layout.relation_edges`` is required. Its ``target`` indexes the
-                output rows, so with ``first_token_output`` it is the sequence
-                index and the edges into later tokens are left out.
+            layout: Layout of the sequences in ``x``. With a relation attention or
+                message mode, ``layout.relation_edges`` is required. Its ``target``
+                indexes the output rows, so with ``first_token_output`` it is the
+                sequence index and the edges into later tokens are left out.
             first_token_output: Compute only each sequence's first token.
             bias: Optional additive attention bias.
 
@@ -616,21 +647,17 @@ class GraphTransformerEncoderLayer(nn.Module):
             ``first_token_output``.
 
         Raises:
-            ValueError: If ``relation_attention_mode`` is not ``"none"``, if
-                ``layout.relation_edges`` is missing with a relation message mode,
-                or in training with attention dropout.
+            ValueError: If ``layout.relation_edges`` is missing with a relation
+                attention or message mode.
         """
-        if self._relation_attention_mode != "none":
-            raise ValueError(
-                "forward_packed supports relation_attention_mode 'none' only."
-            )
         relation_edges = layout.relation_edges
-        if self._relation_message_mode != "none" and relation_edges is None:
-            raise ValueError("layout.relation_edges is required for relation messages.")
-        if self.training and self._attention_dropout_rate > 0:
+        uses_relation_attention = self._relation_attention_mode != "none"
+        uses_relation_messages = self._relation_message_mode != "none"
+        if (uses_relation_attention or uses_relation_messages) and (
+            relation_edges is None
+        ):
             raise ValueError(
-                "Packed attention does not support attention dropout in training; "
-                "set attention_dropout_rate=0 or use forward."
+                "layout.relation_edges is required for relation attention or messages."
             )
         x_norm = self._attention_norm(x)
         key = self._key_projection(x_norm).view(-1, self._num_heads, self._head_dim)
@@ -645,6 +672,18 @@ class GraphTransformerEncoderLayer(nn.Module):
         query = self._query_projection(query_input).view(
             -1, self._num_heads, self._head_dim
         )
+        if (
+            uses_relation_attention
+            and relation_edges is not None
+            and relation_edges.segments
+        ):
+            bias = self._relation_attention_pair_bias(
+                query, key, layout, relation_edges, bias, first_token_output
+            )
+        if self.training:
+            dropout_p = self._attention_dropout_rate
+        else:
+            dropout_p = 0.0
         attention_output = packed_attention(
             query,
             key,
@@ -652,10 +691,11 @@ class GraphTransformerEncoderLayer(nn.Module):
             layout,
             query_is_first_token=first_token_output,
             bias=bias,
+            dropout_p=dropout_p,
         ).reshape(-1, self._num_heads * self._head_dim)
         x = residual + self._dropout(self._output_projection(attention_output))
         if relation_edges is not None:
-            if relation_edges.segments:
+            if relation_edges.segments and uses_relation_messages:
                 edge_queries = None
                 edge_keys = None
                 if self._relation_message_mode == "edge_type_attention":
@@ -678,6 +718,125 @@ class GraphTransformerEncoderLayer(nn.Module):
                 # (which breaks DDP on the next iteration).
                 x = x + self._zero_relation_parameter_dependency(x)
         return x + self._ffn(self._ffn_norm(x))
+
+    def _relation_attention_pair_bias(
+        self,
+        query: Tensor,
+        key: Tensor,
+        layout: PackedLayout,
+        relation_edges: PackedRelationEdges,
+        bias: Optional[PackedAttentionBias],
+        first_token_output: bool,
+    ) -> PackedAttentionBias:
+        """Adds the relation attention scores of the edges to the attention bias.
+
+        Each edge adds its per-head score at (target query, source key) of its
+        sequence, on top of ``bias`` when that is set.
+
+        The incoming ``bias`` is never written. It is shared by every layer, and the
+        per-layer recompute of ``GraphTransformerEncoder._run_packed_layer`` runs
+        the layer twice on it. A write into ``bias`` would carry this layer's
+        scores into the next layers and into the recompute, which gives wrong
+        outputs and gradients without any autograd error. Scores are summed out
+        of place onto ``bias.per_pair``, and in place only onto a buffer this
+        method allocated.
+
+        With ``first_token_output`` the only query row that is read is row 0 of
+        each sequence's block, which is a per-key bias. The scores then go into a
+        new ``per_key`` and no per-pair buffer is built. ``packed_attention`` folds
+        row 0 of ``bias.per_pair`` into the per-key bias itself.
+
+        Args:
+            query: ``(query rows, num_heads, head_dim)`` queries. Rows are indexed
+                by ``relation_edges.target``.
+            key: ``(tokens, num_heads, head_dim)`` keys, indexed by
+                ``relation_edges.source``.
+            layout: Layout of the sequences.
+            relation_edges: Non-empty relation edges.
+            bias: Optional incoming bias. It is not modified.
+            first_token_output: Whether only each sequence's first token is queried;
+                ``relation_edges.target`` is then the sequence index.
+
+        Returns:
+            With ``first_token_output``, a bias whose ``per_key`` includes the
+            scores and whose ``per_pair`` is ``bias.per_pair``. Otherwise a bias
+            whose ``per_pair`` is a new flat tensor with the scores added, and
+            whose ``per_key`` is ``bias.per_key``.
+        """
+        target = relation_edges.target
+        source = relation_edges.source
+        scores = self._relation_attention_scores(
+            query[target], key[source], relation_edges.segments
+        )  # [num_edges, num_heads]
+        per_key = None
+        per_pair = None
+        if bias is not None:
+            per_key = bias.per_key
+            per_pair = bias.per_pair
+        if first_token_output:
+            score_dtype = query.dtype
+            if per_key is not None:
+                score_dtype = per_key.dtype
+            relation_per_key = query.new_zeros(
+                layout.flat_index.numel(), self._num_heads, dtype=score_dtype
+            ).index_add_(0, source, scores.to(score_dtype))
+            if per_key is not None:
+                relation_per_key = relation_per_key + per_key
+            return PackedAttentionBias(per_key=relation_per_key, per_pair=per_pair)
+        sequence_offset, sequence_bucket_len = per_pair_sequence_offsets(
+            layout, self._num_heads
+        )
+        heads = torch.arange(self._num_heads, device=query.device)
+        cells = per_pair_linear_index(
+            sequence_offset,
+            sequence_bucket_len,
+            layout.sequence_id[target].unsqueeze(1),
+            heads.unsqueeze(0),
+            layout.position[target].unsqueeze(1),
+            layout.position[source].unsqueeze(1),
+        )  # [num_edges, num_heads]
+        if per_pair is None:
+            per_pair = query.new_zeros(per_pair_bias_num_cells(layout, self._num_heads))
+            per_pair.index_add_(0, cells.flatten(), scores.to(per_pair.dtype).flatten())
+        else:
+            per_pair = per_pair.index_add(
+                0, cells.flatten(), scores.to(per_pair.dtype).flatten()
+            )
+        return PackedAttentionBias(per_key=per_key, per_pair=per_pair)
+
+    def _relation_attention_scores(
+        self,
+        selected_query: Float[Tensor, "num_edges num_heads head_dim"],
+        selected_key: Float[Tensor, "num_edges num_heads head_dim"],
+        segments: Sequence[RelationSegment],
+    ) -> Float[Tensor, "num_edges num_heads"]:
+        """Scores every edge's query and key under its relation.
+
+        Args:
+            selected_query: ``(num_edges, num_heads, head_dim)`` query of each
+                edge's target, grouped by relation.
+            selected_key: ``(num_edges, num_heads, head_dim)`` key of each edge's
+                source, in the same order.
+            segments: ``(relation, start, end)`` edge range of every relation.
+
+        Returns:
+            ``(num_edges, num_heads)`` per-head score of each edge.
+        """
+        # ``split`` rather than slicing: the gradient of a slice is a full-size
+        # zero tensor per relation, while split's gradient is one concatenation.
+        segment_sizes = [end - start for _, start, end in segments]
+        scores: list[Tensor] = []
+        for (relation, _, _), relation_query, relation_key in zip(
+            segments,
+            selected_query.split(segment_sizes),
+            selected_key.split(segment_sizes),
+        ):
+            scores.append(
+                self._compute_relation_attention_scores(
+                    relation_query, relation_key, relation
+                )
+            )
+        return torch.cat(scores)
 
     def _forward_query_prefix(
         self,
@@ -887,25 +1046,6 @@ class GraphTransformerEncoderLayer(nn.Module):
             is_causal=False,
         )
 
-    def _build_relation_attention_bias(
-        self,
-        query: Tensor,
-        key: Tensor,
-        pairwise_relation_indices: Tensor,
-    ) -> Optional[Tensor]:
-        if pairwise_relation_indices.numel() == 0:
-            return None
-
-        batch_size, _, query_len, _ = query.shape
-        key_len = key.size(2)
-        empty_bias = query.new_zeros((batch_size, self._num_heads, query_len, key_len))
-        return self._add_relation_attention_bias(
-            attn_bias=empty_bias,
-            query=query,
-            key=key,
-            pairwise_relation_indices=pairwise_relation_indices,
-        )
-
     def _add_relation_attention_bias(
         self,
         attn_bias: Optional[Tensor],
@@ -933,49 +1073,18 @@ class GraphTransformerEncoderLayer(nn.Module):
         else:
             attn_bias = attn_bias.clone()
 
-        attn_bias_by_position = attn_bias.permute(0, 2, 3, 1)
         query_by_position = query.transpose(1, 2)
         key_by_position = key.transpose(1, 2)
-
-        unique_relation_indices, relation_counts = torch.unique_consecutive(
-            relation_indices,
-            return_counts=True,
+        scores = self._relation_attention_scores(
+            query_by_position[batch_indices, query_indices],
+            key_by_position[batch_indices, key_indices],
+            _get_relation_segments(relation_indices),
         )
-        relation_start = 0
-        for relation_idx_tensor, relation_count_tensor in zip(
-            unique_relation_indices,
-            relation_counts,
-        ):
-            relation_idx = int(relation_idx_tensor.item())
-            relation_end = relation_start + int(relation_count_tensor.item())
-            relation_batch_indices = batch_indices[relation_start:relation_end]
-            relation_query_indices = query_indices[relation_start:relation_end]
-            relation_key_indices = key_indices[relation_start:relation_end]
-
-            selected_query = query_by_position[
-                relation_batch_indices,
-                relation_query_indices,
-            ]
-            selected_key = key_by_position[
-                relation_batch_indices,
-                relation_key_indices,
-            ]
-            relation_scores = self._compute_relation_attention_scores(
-                selected_query=selected_query,
-                selected_key=selected_key,
-                relation_idx=relation_idx,
-            )
-            attn_bias_by_position.index_put_(
-                (
-                    relation_batch_indices,
-                    relation_query_indices,
-                    relation_key_indices,
-                ),
-                relation_scores.to(dtype=attn_bias.dtype),
-                accumulate=True,
-            )
-            relation_start = relation_end
-
+        attn_bias.permute(0, 2, 3, 1).index_put_(
+            (batch_indices, query_indices, key_indices),
+            scores.to(attn_bias.dtype),
+            accumulate=True,
+        )
         return attn_bias
 
     def _compute_relation_attention_scores(
@@ -990,11 +1099,11 @@ class GraphTransformerEncoderLayer(nn.Module):
             relation_matrices = self._relation_attention_matrices.to(
                 dtype=selected_query.dtype
             )
-            relation_scores = torch.einsum(
-                "ehd,hdf,ehf->eh",
-                selected_query,
-                relation_matrices[relation_idx],
-                selected_key,
+            relation_scores = (
+                (selected_query.transpose(0, 1) @ relation_matrices[relation_idx])
+                .transpose(0, 1)
+                .mul(selected_key)
+                .sum(dim=-1)
             )
         elif self._relation_attention_mode == "edge_type_hgt":
             if self._relation_hgt_attention_matrices is None:
@@ -1007,11 +1116,10 @@ class GraphTransformerEncoderLayer(nn.Module):
             relation_priors = self._relation_hgt_attention_priors.to(
                 dtype=selected_query.dtype
             )
-            hgt_scores = torch.einsum(
-                "ehd,df,ehf->eh",
-                selected_query,
-                relation_matrices[relation_idx],
-                selected_key,
+            hgt_scores = (
+                (selected_query @ relation_matrices[relation_idx])
+                .mul(selected_key)
+                .sum(dim=-1)
             )
             base_scores = (selected_query * selected_key).sum(dim=-1)
             relation_scores = relation_priors[relation_idx] * hgt_scores - base_scores
@@ -1328,18 +1436,21 @@ class GraphTransformerEncoder(nn.Module):
             ``AddHeteroHopDistanceEncoding`` stored on ``data``, so they give the
             same hops for any transform settings.
 
-            Without the attribute, the padded path raises. The packed path then
-            computes the hop from the sequence layout, which equals
-            ``AddHeteroHopDistanceEncoding(is_undirected=False,
-            sampling_direction=<this encoder's>, h_max >= hop_distance)``.
+            Without the attribute, the padded path raises. With ``"khop"``
+            sequences, the packed path then computes the hop from the sequence
+            layout, which equals ``AddHeteroHopDistanceEncoding(is_undirected=False,
+            sampling_direction=<this encoder's>, h_max >= hop_distance)``. With
+            ``"ppr"`` sequences the layout holds no hop, so the packed path also
+            raises.
 
             A batch whose k-hop layout is too large falls back to the padded
             path, and that batch raises if the attribute is missing. Add the
             transform to the pipeline unless every batch is sure to fit the
             layout budget.
 
-            An embedding for ``hop_distance`` needs more than ``hop_distance``
-            entries on a ``khop`` config.
+            With ``"khop"`` sequences, an embedding for ``hop_distance`` needs
+            more than ``hop_distance`` entries. With ``"ppr"`` sequences the
+            values come from the batch and the size is not checked.
         anchor_based_input_embedding_dict: Optional ModuleDict mapping a subset
             of ``anchor_based_input_attr_names`` to per-attribute embedding
             layers. These attributes are treated as discrete indices and their
@@ -1405,30 +1516,56 @@ class GraphTransformerEncoder(nn.Module):
     Notes:
         Packed backend: on CUDA, the encoder runs on packed tokens (one
         ``[tokens, hid_dim]`` buffer and a varlen attention kernel, so no FLOPs go
-        to padding) when the config meets all of these:
-          - ``sequence_construction_method="khop"``
-          - ``relation_attention_mode`` and ``relation_message_mode`` are ``"none"``
-          - no attention biases
-          - ``"hop_distance"`` is the only anchor-based input, if any
-          - ``hid_dim // num_heads`` is divisible by 8
-          - ``hop_distance <= 4``
-          - ``attention_dropout_rate == 0``
+        to padding) unless ``sequence_construction_method="khop"`` and
+        ``hop_distance > 4``. PPR sequences, their ``ppr_weight`` and
+        ``ppr_relation_features``, and sinusoidal sequence positions all run on
+        packed tokens.
 
-        Every other config, and every CPU run, uses padded sequences. A batch whose
-        k-hop candidate set is too large for the packed layout also runs padded;
+        Below, "training" means that autograd is recording, that is, gradients are
+        enabled and an input requires grad. It is not ``module.training``, except
+        for attention dropout, which is active only in ``module.training``.
+
+        With ``attention_dropout_rate > 0``, training attention runs SDPA per length
+        bucket on the GPU, and eval attention runs the varlen kernel. With pairwise
+        attention biases, training attention runs SDPA per length bucket on every
+        layer that queries all tokens. At inference those layers run the varlen
+        kernel once per length bucket with that bucket's bias, when the bucket
+        lengths are multiples of 8. The last ``anchor_only`` layer runs the kernel
+        with row 0 of the bias as a per-key bias. Relation attention
+        (``edge_type_bilinear``, ``edge_type_hgt``) adds the per-edge relation
+        scores to a per-layer copy of the length-bucketed per-pair bias, so in
+        training those layers also run SDPA per length bucket, and at inference
+        the kernel per bucket. The last ``anchor_only`` layer adds the scores to the
+        per-key bias instead and runs the kernel. A per-key-only bias runs the
+        kernel with a stride-0 bias at inference, without widening the head dim.
+        Training folds it into q and k.
+
+        Every other config uses padded sequences. So does every CPU run, and
+        every CUDA run in a dtype other than float16, bfloat16 and float32, which
+        the varlen kernel needs. A batch whose k-hop candidate set is too large for the packed layout also runs padded;
         these batches are counted, and a warning is logged on the 1st, 2nd, 4th,
         ... occurrence. The reasons a config cannot be packed are logged at
         construction.
 
         Both paths give the same embeddings and gradients up to float error. With
-        ``dropout_rate > 0`` the train-mode dropout masks differ between paths, but
-        follow the same distribution.
+        ``dropout_rate > 0`` or ``attention_dropout_rate > 0`` the train-mode
+        dropout masks differ between paths, but follow the same distribution.
 
         The packed path reads ``hop_distance`` from the batch attribute, like the
-        padded path. Only when the batch has no attribute does it compute the hop
-        from the layout (the first-reach directed hop in ``sampling_direction``).
+        padded path. Only when a ``"khop"`` batch has no attribute does it compute
+        the hop from the layout (the first-reach directed hop in
+        ``sampling_direction``).
 
-        The packed path costs two host reads per batch.
+        Host reads: a ``"khop"`` config with no anchor attribute other than
+        ``hop_distance``, no pairwise bias and no relation messages keeps a fixed
+        number of host reads per batch, also when it reads the batch's
+        ``hop_distance``. Relation messages add reads. Each anchor attribute
+        other than ``hop_distance`` is looked up in its sparse CSR matrix, which
+        adds a host read and data-dependent shapes. Each pairwise attention bias
+        adds an ``.any()`` and a ``nonzero`` host read, also with data-dependent
+        shapes. The PPR sequence builder reads the longest candidate list and uses
+        boolean masks. Such configs, and every ``"ppr"`` config, do not
+        whole-encoder compile and have no fixed host-read count.
 
         This encoder uses ``nn.LazyLinear`` for node-level PE fusion. If you wrap
         it with ``DistributedDataParallel``, run one representative no-grad
@@ -1778,40 +1915,24 @@ class GraphTransformerEncoder(nn.Module):
     def _packed_unsupported_reasons(self) -> list[str]:
         """Lists why this config cannot run on packed tokens; empty if it can."""
         unsupported_reasons: list[str] = []
-        if self._sequence_construction_method != "khop":
-            unsupported_reasons.append("sequence_construction_method is not 'khop'")
-        if self._relation_attention_mode != "none":
-            unsupported_reasons.append("relation_attention_mode is not 'none'")
-        if self._anchor_based_attention_bias_attr_names:
-            unsupported_reasons.append("anchor-based attention biases are set")
-        if self._pairwise_attention_bias_attr_names:
-            unsupported_reasons.append("pairwise attention biases are set")
-        if not set(self._anchor_based_input_attr_names) <= {HOP_DISTANCE_FEATURE_NAME}:
-            unsupported_reasons.append(
-                "anchor-based inputs other than hop_distance are set"
-            )
-        # The CUDA memory-efficient varlen kernel only has aligned variants for
-        # head dims divisible by 8. For other dims, the padded path's SDPA picks
-        # a different kernel.
-        if (self._hid_dim // self._num_heads) % 8 != 0:
-            unsupported_reasons.append(
-                "head dim (hid_dim // num_heads) is not divisible by 8"
-            )
-        # Packed memory is O(anchors * width ** hop_distance), and the candidate
-        # budget sends batches over it to the padded path. Past four hops nearly
-        # every batch would exceed it.
-        if self._hop_distance > 4:
+        # Packed k-hop memory is O(anchors * width ** hop_distance), and the
+        # candidate budget sends batches over it to the padded path. Past four
+        # hops nearly every batch would exceed it. PPR sequences do not grow
+        # with hop_distance.
+        if self._sequence_construction_method == "khop" and self._hop_distance > 4:
             unsupported_reasons.append("hop_distance is above 4")
-        # The varlen kernel's dropout has not been tested against the padded
-        # path's per-head, per-sequence masks. Reporting dropout as unsupported
-        # keeps training and eval on the same path.
-        if self._attention_dropout_rate > 0:
-            unsupported_reasons.append("attention_dropout_rate is above 0")
         return unsupported_reasons
 
-    def _use_packed_backend(self, device: torch.device) -> bool:
-        """Returns whether this forward runs on packed tokens (supported config, on CUDA)."""
-        return self._supports_packed_backend and device.type == "cuda"
+    def _use_packed_backend(self, device: torch.device, dtype: torch.dtype) -> bool:
+        """Returns whether this forward runs on packed tokens.
+
+        Needs a supported config, CUDA, and a dtype the varlen kernel supports.
+        """
+        return (
+            self._supports_packed_backend
+            and device.type == "cuda"
+            and dtype in _PACKED_KERNEL_DTYPES
+        )
 
     def forward(
         self,
@@ -1919,10 +2040,12 @@ class GraphTransformerEncoder(nn.Module):
             else:
                 num_anchor_nodes = projected_x_dict[anchor_node_type].size(0)
 
-        if num_anchor_nodes > 0 and self._use_packed_backend(device):
+        if self._use_packed_backend(device, projected_x_dict[anchor_node_type].dtype):
             packed_embeddings = self._encode_packed(
                 projected_x_dict=projected_x_dict,
                 edge_index_dict=edge_index_dict,
+                edge_attr_dict=edge_attr_dict,
+                ppr_is_expanded_dict=ppr_is_expanded_dict,
                 anchor_node_type=anchor_node_type,
                 num_anchor_nodes=num_anchor_nodes,
                 anchor_node_ids=anchor_node_ids,
@@ -1931,10 +2054,12 @@ class GraphTransformerEncoder(nn.Module):
             )
             if packed_embeddings is not None:
                 return packed_embeddings
-            if (
+            hop_distance_is_used = (
                 HOP_DISTANCE_FEATURE_NAME in self._anchor_based_input_attr_names
-                and not hasattr(data, HOP_DISTANCE_FEATURE_NAME)
-            ):
+                or HOP_DISTANCE_FEATURE_NAME
+                in self._anchor_based_attention_bias_attr_names
+            )
+            if hop_distance_is_used and not hasattr(data, HOP_DISTANCE_FEATURE_NAME):
                 raise ValueError(
                     "This batch's k-hop layout is too large for the packed path, "
                     "so it runs on padded sequences, which read the "
@@ -2096,6 +2221,8 @@ class GraphTransformerEncoder(nn.Module):
         self,
         projected_x_dict: dict[NodeType, Tensor],
         edge_index_dict: dict[tuple[str, str, str], Tensor],
+        edge_attr_dict: dict[tuple[str, str, str], Tensor],
+        ppr_is_expanded_dict: dict[tuple[str, str, str], Tensor],
         anchor_node_type: NodeType,
         num_anchor_nodes: int,
         anchor_node_ids: Optional[Tensor],
@@ -2103,6 +2230,10 @@ class GraphTransformerEncoder(nn.Module):
         data: torch_geometric.data.hetero_data.HeteroData,
     ) -> Optional[Tensor]:
         """Encodes the anchors on packed tokens.
+
+        With ``sequence_construction_method="ppr"``, ``_build_packed_ppr_layout``
+        builds the layout from the batch's PPR edges instead, and the rest is the
+        same. The example below is the k-hop case.
 
         ``_build_packed_layout`` calls ``pack_khop_layout``
         (``gigl.transforms.static_khop``), which decides which nodes each anchor
@@ -2166,36 +2297,63 @@ class GraphTransformerEncoder(nn.Module):
         tokens instead, and ``_packed_neighbor_readout`` adds each anchor's
         attention-weighted neighbors to it.
 
+        With no anchors, returns an empty ``[0, out_dim]`` tensor before building a
+        layout.
+
+        The layout sorts the sequences by length, so the anchors are permuted to
+        match and ``_packed_readout`` restores the caller's order.
+
         Returns:
-            ``[num_anchor_nodes, out_dim]`` embeddings after the final norm, the readout
-            and the output projection, or None if the batch's k-hop candidate set is
-            too large to lay out. The caller then runs the padded path.
+            ``[num_anchor_nodes, out_dim]`` embeddings in anchor order after the final
+            norm, the readout and the output projection, or None if the batch's k-hop
+            candidate set is too large to lay out. The caller then runs the padded
+            path.
         """
-        node_type_offsets = get_node_type_offsets(projected_x_dict)
         node_features = concat_tensors(list(projected_x_dict.values()), dim=0)
-        edge_index = to_homogeneous_edge_index(
-            edge_index_dict=edge_index_dict,
-            node_type_offsets=node_type_offsets,
-            device=device,
-        )
+        if num_anchor_nodes == 0:
+            return self._project_output(
+                node_features.new_empty(0, node_features.size(-1))
+            )
+        node_type_offsets = get_node_type_offsets(projected_x_dict)
         if anchor_node_ids is not None:
             anchor_local_indices = anchor_node_ids.to(device)
         else:
             anchor_local_indices = torch.arange(num_anchor_nodes, device=device)
         anchor_node_index = node_type_offsets[anchor_node_type] + anchor_local_indices
-        layout = self._build_packed_layout(
-            edge_index=edge_index,
-            num_nodes=node_features.size(0),
-            anchor_indices=anchor_node_index,
-            edge_index_dict=edge_index_dict,
-            node_type_offsets=node_type_offsets,
-        )
+        if self._sequence_construction_method == "ppr":
+            layout: Optional[PackedLayout] = self._build_packed_ppr_layout(
+                edge_index_dict=edge_index_dict,
+                edge_attr_dict=edge_attr_dict,
+                ppr_is_expanded_dict=ppr_is_expanded_dict,
+                node_type_offsets=node_type_offsets,
+                num_nodes=node_features.size(0),
+                anchor_indices=anchor_node_index,
+                data=data,
+            )
+        else:
+            edge_index = to_homogeneous_edge_index(
+                edge_index_dict=edge_index_dict,
+                node_type_offsets=node_type_offsets,
+                device=device,
+            )
+            layout = self._build_packed_layout(
+                edge_index=edge_index,
+                num_nodes=node_features.size(0),
+                anchor_indices=anchor_node_index,
+                edge_index_dict=edge_index_dict,
+                node_type_offsets=node_type_offsets,
+            )
         if layout is None:
             return None
+        if layout.sequence_order is not None:
+            anchor_node_index = anchor_node_index[layout.sequence_order]
         x = self._packed_token_inputs(
             node_features[layout.node_index], layout, anchor_node_index, data
         )
-        bias = self._packed_attention_bias(layout)
+        if self._sequence_positional_encoding_table is not None:
+            position_table = cast(Tensor, self._sequence_positional_encoding_table)
+            x = x + position_table[layout.position].to(x.dtype)
+        bias = self._packed_attention_bias(layout, anchor_node_index, data)
         x = self._run_packed_layers(x, layout, bias)
         return self._project_output(self._packed_readout(x, layout))
 
@@ -2217,9 +2375,9 @@ class GraphTransformerEncoder(nn.Module):
             node_type_offsets: Offset of each node type in the homogeneous ids.
 
         Returns:
-            The layout, with ``relation_edges`` set when a relation message mode
-            is on, or None if the batch's k-hop candidate set is too large to lay
-            out.
+            The layout, with ``relation_edges`` set when a relation attention or
+            message mode is on, or None if the batch's k-hop candidate set is too
+            large to lay out.
         """
         if self._prioritize_hop_order:
             ordering = "hop"
@@ -2234,11 +2392,12 @@ class GraphTransformerEncoder(nn.Module):
                 max_seq_len=self._max_seq_len,
                 sampling_direction=self._sampling_direction,
                 ordering=ordering,
+                sort_by_length=True,
             )
         except KhopLayoutTooLargeError as error:
             self._record_packed_fallback(error)
             return None
-        if self._relation_message_mode == "none":
+        if not self._relation_attention_edge_types:
             return layout
         return layout._replace(
             relation_edges=self._build_packed_relation_edges(
@@ -2249,6 +2408,174 @@ class GraphTransformerEncoder(nn.Module):
             )
         )
 
+    def _build_packed_ppr_layout(
+        self,
+        edge_index_dict: dict[tuple[str, str, str], Tensor],
+        edge_attr_dict: dict[tuple[str, str, str], Tensor],
+        ppr_is_expanded_dict: dict[tuple[str, str, str], Tensor],
+        node_type_offsets: dict[NodeType, int],
+        num_nodes: int,
+        anchor_indices: Tensor,
+        data: torch_geometric.data.hetero_data.HeteroData,
+    ) -> PackedLayout:
+        """Builds the packed PPR layout of the anchors.
+
+        ``build_ppr_sequence_grids`` picks each anchor's tokens, as on the padded
+        path, so both paths see the same sequences, PPR features and relation
+        filter. ``pack_sequences`` then packs the grids, sorted by length like the
+        k-hop layout. The PPR weight and relation features go into ``token_attrs``.
+        The per-token expansion bitmask goes to the relation edge lookup, which uses
+        it to filter the relation edges.
+
+        Args:
+            edge_index_dict: Batch edges by edge type.
+            edge_attr_dict: Edge features by edge type.
+            ppr_is_expanded_dict: Per-edge ``ppr_is_expanded`` flags by edge type.
+            node_type_offsets: Offset of each node type in the homogeneous ids.
+            num_nodes: Number of nodes over all node types.
+            anchor_indices: Homogeneous node id of each anchor.
+            data: The batch, read for ``ppr_relation_channel_masks``.
+
+        Returns:
+            The layout, with ``relation_edges`` set when a relation attention or
+            message mode is on.
+        """
+        validate_ppr_sequence_input(edge_index_dict, edge_attr_dict)
+        token_attr_names = set(self._anchor_based_attention_bias_attr_names) | set(
+            self._anchor_based_input_attr_names
+        )
+        grids = build_ppr_sequence_grids(
+            edge_index_dict=edge_index_dict,
+            edge_attr_dict=edge_attr_dict,
+            ppr_is_expanded_dict=ppr_is_expanded_dict,
+            node_type_offsets=node_type_offsets,
+            anchor_indices=anchor_indices,
+            num_nodes=num_nodes,
+            max_seq_len=self._max_seq_len,
+            include_anchor_first=True,
+            device=anchor_indices.device,
+            return_edge_weights=PPR_WEIGHT_FEATURE_NAME in token_attr_names,
+            return_relation_features=PPR_RELATION_FEATURES_NAME in token_attr_names,
+            return_expanded_token_mask=bool(self._relation_attention_edge_types),
+        )
+        attr_grids: dict[str, Tensor] = {}
+        if grids.ppr_weight is not None:
+            attr_grids[PPR_WEIGHT_FEATURE_NAME] = grids.ppr_weight
+        if grids.ppr_relation_features is not None:
+            attr_grids[PPR_RELATION_FEATURES_NAME] = grids.ppr_relation_features
+        layout = pack_sequences(
+            grids.valid_mask.sum(dim=1),
+            self._max_seq_len,
+            node_grid=grids.node_index,
+            attr_grids=attr_grids,
+            sort_by_length=True,
+        )
+        if not self._relation_attention_edge_types:
+            return layout
+        # The layout sorts the sequences by length, so its grid rows are in packed
+        # order, while the mask is still in anchor order. The relation edge lookup
+        # indexes the mask by grid row, so permute it to match.
+        expanded_token_mask = grids.expanded_token_mask
+        if expanded_token_mask is not None and layout.sequence_order is not None:
+            expanded_token_mask = expanded_token_mask[layout.sequence_order]
+        relation_channel_masks = None
+        # Check membership first: a missing-attribute lookup on HeteroData runs
+        # a regex, which torch.compile guards on.
+        if "ppr_relation_channel_masks" in data:
+            relation_channel_masks = data.ppr_relation_channel_masks
+        return layout._replace(
+            relation_edges=self._build_packed_relation_edges(
+                edge_index_dict=edge_index_dict,
+                node_type_offsets=node_type_offsets,
+                num_nodes=num_nodes,
+                layout=layout,
+                expanded_token_mask=expanded_token_mask,
+                relation_channel_masks=relation_channel_masks,
+            )
+        )
+
+    def _packed_anchor_relative_features(
+        self,
+        attr_names: Sequence[str],
+        layout: PackedLayout,
+        anchor_node_index: Int64[Tensor, "num_sequences"],
+        data: torch_geometric.data.hetero_data.HeteroData,
+    ) -> Float[Tensor, "num_tokens num_columns"]:
+        """Looks up each token's value of the anchor-relative attributes.
+
+        The hop distance comes from the batch's ``hop_distance`` attribute when it
+        has one, with no host read. Any other attribute in ``layout.token_attrs``
+        comes from the layout: the hop distance of a k-hop layout when the batch
+        has no attribute, and ``ppr_weight`` and ``ppr_relation_features`` of a
+        PPR layout. Any other attribute is a sparse CSR matrix on the batch,
+        indexed by (anchor, token node). It is looked up with
+        ``lookup_csr_values``, which reads the longest row's length back from the
+        device and has data-dependent shapes.
+
+        Args:
+            attr_names: Attributes to look up, one output column each.
+            layout: Layout of the sequences.
+            anchor_node_index: Homogeneous node id of each sequence's anchor.
+            data: The batch holding the sparse attributes.
+
+        Returns:
+            ``[num_tokens, num_columns]`` values, one column per attribute and
+            ``num_features`` columns for ``ppr_relation_features``. 0 where a
+            matrix has no entry.
+
+        Raises:
+            ValueError: If a sparse attribute is not on ``data``, or if a PPR
+                attribute was not computed for the layout.
+        """
+        if self._sequence_construction_method == "ppr":
+            for name in (PPR_WEIGHT_FEATURE_NAME, PPR_RELATION_FEATURES_NAME):
+                if name in attr_names and name not in layout.token_attrs:
+                    raise ValueError(
+                        f"'{name}' has no values: with max_seq_len="
+                        f"{self._max_seq_len} the PPR sequences have no room for "
+                        "neighbors beyond the anchor. Use max_seq_len > 1 or drop "
+                        f"'{name}' from the anchor-based attributes."
+                    )
+        sparse_attr_names = [
+            name for name in attr_names if name not in layout.token_attrs
+        ]
+        matrices: dict[str, Tensor] = {}
+        if sparse_attr_names:
+            graph_attr_dict = {
+                name: getattr(data, name) for name in sparse_attr_names if name in data
+            }
+            matrices = dict(
+                zip(
+                    sparse_attr_names,
+                    get_sparse_feature_matrices(
+                        graph_attr_dict=graph_attr_dict,
+                        attr_names=sparse_attr_names,
+                        missing_attr_error_prefix="Anchor-based attribute",
+                    ),
+                )
+            )
+        columns: list[Tensor] = []
+        for name in attr_names:
+            batch_hop: Optional[Tensor] = None
+            if name == HOP_DISTANCE_FEATURE_NAME:
+                batch_hop = self._packed_batch_hop_distance(
+                    data, anchor_node_index[layout.sequence_id], layout.node_index
+                )
+            if batch_hop is not None:
+                values = batch_hop.float()
+            elif name in layout.token_attrs:
+                values = layout.token_attrs[name].float()
+            else:
+                values = lookup_csr_values(
+                    csr_matrix=matrices[name],
+                    row_indices=anchor_node_index[layout.sequence_id],
+                    col_indices=layout.node_index,
+                )
+            if values.dim() == 1:
+                values = values.unsqueeze(-1)
+            columns.append(values)
+        return torch.cat(columns, dim=-1)
+
     def _packed_token_inputs(
         self,
         x: Float[Tensor, "tokens hid_dim"],
@@ -2256,34 +2583,159 @@ class GraphTransformerEncoder(nn.Module):
         anchor_node_index: Int64[Tensor, "num_sequences"],
         data: torch_geometric.data.hetero_data.HeteroData,
     ) -> Float[Tensor, "tokens hid_dim"]:
-        """Adds the hop distance input to the packed token features.
+        """Adds the anchor-relative inputs to the packed token features.
 
-        The hop comes from the batch's ``hop_distance`` attribute when it has one,
-        else from the layout.
+        Attributes with an embedding add the embedding of their value. The others
+        are concatenated and go through the token projection.
 
-        An embedding is added when the hop distance has one. Otherwise the hop
-        distance is a continuous input and goes through the token projection.
+        Args:
+            x: Token features.
+            layout: Layout of the sequences.
+            anchor_node_index: Homogeneous node id of each sequence's anchor.
+            data: The batch holding the sparse attributes.
+
+        Returns:
+            ``x`` plus the anchor-relative input contributions, same shape.
         """
-        if HOP_DISTANCE_FEATURE_NAME not in self._anchor_based_input_attr_names:
-            return x
-        token_hop = self._packed_batch_hop_distance(
-            data, anchor_node_index[layout.sequence_id], layout.node_index
-        )
-        if token_hop is None:
-            token_hop = layout.token_attrs[HOP_DISTANCE_FEATURE_NAME]
         embedding_dict = self._anchor_based_input_embedding_dict
-        if embedding_dict is not None and HOP_DISTANCE_FEATURE_NAME in embedding_dict:
-            return x + embedding_dict[HOP_DISTANCE_FEATURE_NAME](token_hop).to(x.dtype)
-        # A hop distance without an embedding is a continuous input, so the
-        # constructor created the projection.
-        token_projection = cast(nn.Module, self._token_input_projection)
-        return x + token_projection(token_hop.unsqueeze(-1).to(x.dtype))
+        if embedding_dict is not None:
+            for attr_name, embedding_layer in embedding_dict.items():
+                indices = self._packed_anchor_relative_features(
+                    [attr_name], layout, anchor_node_index, data
+                )
+                x = x + embedding_layer(indices.squeeze(-1).long()).to(x.dtype)
+        if self._continuous_anchor_input_attr_names:
+            continuous = self._packed_anchor_relative_features(
+                self._continuous_anchor_input_attr_names,
+                layout,
+                anchor_node_index,
+                data,
+            )
+            token_projection = cast(nn.Module, self._token_input_projection)
+            x = x + token_projection(continuous.to(x.dtype))
+        return x
 
     def _packed_attention_bias(
-        self, layout: PackedLayout
+        self,
+        layout: PackedLayout,
+        anchor_node_index: Int64[Tensor, "num_sequences"],
+        data: torch_geometric.data.hetero_data.HeteroData,
     ) -> Optional[PackedAttentionBias]:
-        """The attention bias shared by every layer, or None for no bias."""
-        return None
+        """The attention bias shared by every layer, or None for no bias.
+
+        Args:
+            layout: Layout of the sequences.
+            anchor_node_index: Homogeneous node id of each sequence's anchor.
+            data: The batch holding the sparse attributes.
+
+        Returns:
+            A per-key bias from the anchor-relative attention-bias attributes and
+            a per-pair bias from the pairwise attention-bias attributes, each None
+            when there are no such attributes, or None when there is neither.
+
+        Raises:
+            ValueError: If a pairwise attention-bias attribute is not on ``data``.
+        """
+        per_key = None
+        projection = self._anchor_pe_attention_bias_projection
+        if projection is not None:
+            features = self._packed_anchor_relative_features(
+                self._anchor_based_attention_bias_attr_names,
+                layout,
+                anchor_node_index,
+                data,
+            )
+            per_key = projection(features.to(projection.weight.dtype))
+        per_pair = None
+        if self._pairwise_pe_attention_bias_projection is not None:
+            per_pair = self._packed_pairwise_bias(layout, data)
+        if per_key is None and per_pair is None:
+            return None
+        return PackedAttentionBias(per_key=per_key, per_pair=per_pair)
+
+    def _packed_pairwise_bias(
+        self,
+        layout: PackedLayout,
+        data: torch_geometric.data.hetero_data.HeteroData,
+    ) -> Float[Tensor, "num_pair_cells"]:
+        """The pairwise attention bias of every sequence, one block per length bucket.
+
+        Each bucket's block is built from that bucket's node grid, so the cost
+        follows the bucket lengths and not ``max_seq_len``.
+        The block keeps the projection's output dtype.
+
+        Args:
+            layout: Layout of the sequences.
+            data: The batch holding the sparse attributes.
+
+        Returns:
+            The flat ``PackedAttentionBias.per_pair`` bias: for each bucket in
+            order, its row-major ``[bucket_sequences, num_heads, bucket_len,
+            bucket_len]`` block.
+
+        Raises:
+            ValueError: If a pairwise attention-bias attribute is not on ``data``,
+                or no pairwise features were found.
+        """
+        projection = cast(nn.Linear, self._pairwise_pe_attention_bias_projection)
+        names = self._pairwise_attention_bias_attr_names
+        matrices = get_sparse_feature_matrices(
+            graph_attr_dict={
+                name: getattr(data, name) for name in names if name in data
+            },
+            attr_names=names,
+            missing_attr_error_prefix="Pairwise attention bias attribute",
+        )
+        node_grid, valid_mask = self._layout_grids(layout)
+        blocks: list[Tensor] = []
+        for bucket in layout_buckets(layout):
+            bucket_len = bucket.bucket_len
+            features, nonmissing_indices = lookup_pairwise_relative_features(
+                node_index_sequences=node_grid[
+                    bucket.first_sequence : bucket.end_sequence, :bucket_len
+                ],
+                valid_mask=valid_mask[
+                    bucket.first_sequence : bucket.end_sequence, :bucket_len
+                ],
+                csr_matrices=matrices,
+                attr_names=names,
+                device=layout.node_index.device,
+            )
+            if features is None:
+                raise ValueError(
+                    "Pairwise attention biases are configured, but no pairwise "
+                    "features were found."
+                )
+            projected = projection(features.to(projection.weight.dtype))
+            block = projected.permute(0, 3, 1, 2).reshape(-1)
+            if nonmissing_indices is not None and nonmissing_indices.numel() > 0:
+                nonmissing_bias = cast(Tensor, self._pairwise_nonmissing_attention_bias)
+                num_pairs = nonmissing_indices.size(0)
+                heads = torch.arange(self._num_heads, device=block.device)
+                rows = (
+                    nonmissing_indices[:, 0:1] * self._num_heads + heads
+                ) * bucket_len + nonmissing_indices[:, 1:2]
+                cells = rows * bucket_len + nonmissing_indices[:, 2:3]
+                block = block.index_add(
+                    0,
+                    cells.flatten(),
+                    nonmissing_bias.to(block.dtype)
+                    .expand(num_pairs, self._num_heads)
+                    .flatten(),
+                )
+            blocks.append(block)
+        if len(blocks) == 1:
+            # Every block is already flat; skip the copy torch.cat would make.
+            per_pair = blocks[0]
+        else:
+            per_pair = torch.cat(blocks)
+        expected_cells = per_pair_bias_num_cells(layout, self._num_heads)
+        if per_pair.numel() != expected_cells:
+            raise ValueError(
+                f"Pairwise bias has {per_pair.numel()} cells but the layout needs "
+                f"{expected_cells}."
+            )
+        return per_pair
 
     def _run_packed_layers(
         self,
@@ -2319,16 +2771,13 @@ class GraphTransformerEncoder(nn.Module):
             relation_edges = layout.relation_edges
             if first_token_output and relation_edges is not None:
                 relation_edges = relation_edges.anchor_edges
-            layer_kwargs: dict[str, PackedAttentionBias] = {}
-            if bias is not None:
-                layer_kwargs["bias"] = bias
             x = self._run_packed_layer(
                 cast(GraphTransformerEncoderLayer, encoder_layer),
                 x,
                 layout,
                 first_token_output,
                 relation_edges,
-                **layer_kwargs,
+                bias=bias,
             )
         if anchor_only and num_layers == 0:
             return x[layout.cu_seqlens[:-1].long()]
@@ -2346,12 +2795,14 @@ class GraphTransformerEncoder(nn.Module):
             layout: Layout of the sequences in ``x``.
 
         Returns:
-            One embedding per sequence.
+            One embedding per sequence, in the caller's anchor order.
         """
         x = self._final_norm(x)
-        if self._readout_mode == "anchor_only":
+        if self._readout_mode != "anchor_only":
+            x = self._packed_neighbor_readout(x, layout)
+        if layout.sequence_order is None:
             return x
-        return self._packed_neighbor_readout(x, layout)
+        return x.new_empty(x.shape).index_copy(0, layout.sequence_order, x)
 
     def _packed_neighbor_readout(
         self,
@@ -2400,8 +2851,7 @@ class GraphTransformerEncoder(nn.Module):
 
         A subclass can override this to wrap the call, for example in
         ``torch.utils.checkpoint.checkpoint``. The layer reads no host values,
-        so it can be recomputed. ``_run_packed_layers`` passes ``bias`` only when
-        there is one.
+        so it can be recomputed.
 
         Args:
             layer: The layer to run.
@@ -2419,72 +2869,85 @@ class GraphTransformerEncoder(nn.Module):
             bias=bias,
         )
 
+    def _layout_grids(
+        self, layout: PackedLayout
+    ) -> tuple[Int64[Tensor, "num_sequences max_seq_len"], Tensor]:
+        """The layout's tokens on the padded grid.
+
+        Returns:
+            ``[num_sequences, max_seq_len]`` homogeneous node ids, -1 in padding,
+            and the boolean mask of the non-padding positions.
+        """
+        device = layout.node_index.device
+        num_sequences = layout.cu_seqlens.numel() - 1
+        node_index = torch.full(
+            (num_sequences * layout.max_seq_len,), -1, dtype=torch.long, device=device
+        )
+        node_index[layout.flat_index] = layout.node_index
+        node_index = node_index.view(num_sequences, layout.max_seq_len)
+        lengths = layout.cu_seqlens[1:] - layout.cu_seqlens[:-1]
+        valid_mask = torch.arange(
+            layout.max_seq_len, device=device
+        ) < lengths.unsqueeze(1)
+        return node_index, valid_mask
+
     def _build_packed_relation_edges(
         self,
         edge_index_dict: dict[tuple[str, str, str], Tensor],
         node_type_offsets: dict[NodeType, int],
         num_nodes: int,
         layout: PackedLayout,
+        expanded_token_mask: Optional[Tensor] = None,
+        relation_channel_masks: Optional[dict[tuple[str, str, str], int]] = None,
     ) -> PackedRelationEdges:
         """Matches the batch's edges to packed token pairs.
 
         Uses the padded path's edge matcher on the layout, so the edges are the
-        ones it would give the padded sequences: those between two kept tokens
-        whose target (``"in"`` sampling) or source (``"out"``) is fewer than
-        ``hop_distance`` hops from the anchor.
+        ones it would give the padded sequences. For k-hop sequences these are
+        the edges between two kept tokens whose target (``"in"`` sampling) or
+        source (``"out"``) is fewer than ``hop_distance`` hops from the anchor.
+        For PPR sequences, ``expanded_token_mask`` and ``relation_channel_masks``
+        drop the edges of tokens the anchor did not expand.
 
         Args:
             edge_index_dict: Batch edges by edge type.
             node_type_offsets: Offset of each node type in the homogeneous ids.
             num_nodes: Number of nodes over all node types.
-            layout: Layout of the packed tokens, with ``hop_distance`` in
-                ``token_attrs``.
+            layout: Layout of the packed tokens. A k-hop layout has
+                ``hop_distance`` in ``token_attrs``.
+            expanded_token_mask: PPR only: ``[num_sequences, max_seq_len]``
+                bitmask of the channels in which the anchor pushed each token.
+            relation_channel_masks: PPR only: the channels allowed to fetch each
+                edge type, for typed PPR.
 
         Returns:
             The edges into every token, grouped by relation.
         """
         device = layout.node_index.device
-        num_sequences = layout.cu_seqlens.numel() - 1
-        grid_size = num_sequences * layout.max_seq_len
-        node_index = torch.full((grid_size,), -1, dtype=torch.long, device=device)
-        node_index[layout.flat_index] = layout.node_index
-        node_index = node_index.view(num_sequences, layout.max_seq_len)
-        hop_index = torch.zeros(grid_size, dtype=torch.long, device=device)
-        hop_index[layout.flat_index] = layout.token_attrs[HOP_DISTANCE_FEATURE_NAME]
-        hop_index = hop_index.view(num_sequences, layout.max_seq_len)
-        lengths = layout.cu_seqlens[1:] - layout.cu_seqlens[:-1]
-        valid_mask = torch.arange(
-            layout.max_seq_len, device=device
-        ) < lengths.unsqueeze(1)
-        # Sorted batch * num_nodes + node keys of the tokens fewer than hop_distance
-        # hops out; the rest sort last as a key no edge has.
-        batch_node_keys = (
-            torch.arange(num_sequences, device=device).unsqueeze(1) * num_nodes
-            + node_index
-        )
-        frontier_keys, _ = (
-            torch.where(
-                valid_mask & (hop_index < self._hop_distance),
-                batch_node_keys,
-                torch.iinfo(torch.long).max,
+        node_index, valid_mask = self._layout_grids(layout)
+        frontier_keys = None
+        if self._sequence_construction_method == "khop":
+            frontier_keys = self._packed_khop_frontier_keys(
+                layout, node_index, valid_mask, num_nodes
             )
-            .flatten()
-            .sort()
+        # The callers return early when there are no relation edge types, so the
+        # lookup returns a tensor.
+        relation_edges = cast(
+            Tensor,
+            lookup_pairwise_relation_indices(
+                edge_index_dict=edge_index_dict,
+                node_index_sequences=node_index,
+                valid_mask=valid_mask,
+                relation_edge_types=self._relation_attention_edge_types,
+                node_type_offsets=node_type_offsets,
+                num_nodes=num_nodes,
+                device=device,
+                expanded_token_mask=expanded_token_mask,
+                relation_channel_masks=relation_channel_masks,
+                frontier_batch_node_keys=frontier_keys,
+                sampling_direction=self._sampling_direction,
+            ),
         )
-        relation_edges = lookup_pairwise_relation_indices(
-            edge_index_dict=edge_index_dict,
-            node_index_sequences=node_index,
-            valid_mask=valid_mask,
-            relation_edge_types=self._relation_attention_edge_types,
-            node_type_offsets=node_type_offsets,
-            num_nodes=num_nodes,
-            device=device,
-            frontier_batch_node_keys=frontier_keys,
-            sampling_direction=self._sampling_direction,
-        )
-        if relation_edges is None:
-            raise ValueError("Relation edge types are not initialized.")
-
         first_tokens = layout.cu_seqlens[:-1].long()
         batch_indices, target_positions, source_positions, relations = (
             relation_edges.unbind(dim=1)
@@ -2520,6 +2983,51 @@ class GraphTransformerEncoder(nn.Module):
                 edges, layout, anchor_order, anchor_bounds
             ),
         )
+
+    def _packed_khop_frontier_keys(
+        self,
+        layout: PackedLayout,
+        node_index: Tensor,
+        valid_mask: Tensor,
+        num_nodes: int,
+    ) -> Tensor:
+        """Builds the sorted frontier keys of the k-hop tokens.
+
+        A frontier token is fewer than ``hop_distance`` hops out. Its key is
+        ``sequence * num_nodes + node``. The other grid cells, padding included,
+        sort last as a key that no edge has.
+
+        Args:
+            layout: Layout of the packed tokens, with ``hop_distance`` in
+                ``token_attrs``.
+            node_index: ``[num_sequences, max_seq_len]`` node id grid.
+            valid_mask: ``[num_sequences, max_seq_len]`` real-token mask.
+            num_nodes: Number of nodes over all node types.
+
+        Returns:
+            ``[num_sequences * max_seq_len]`` sorted keys, one per grid cell.
+        """
+        device = layout.node_index.device
+        num_sequences = layout.cu_seqlens.numel() - 1
+        hop_index = torch.zeros(
+            num_sequences * layout.max_seq_len, dtype=torch.long, device=device
+        )
+        hop_index[layout.flat_index] = layout.token_attrs[HOP_DISTANCE_FEATURE_NAME]
+        hop_index = hop_index.view(num_sequences, layout.max_seq_len)
+        batch_node_keys = (
+            torch.arange(num_sequences, device=device).unsqueeze(1) * num_nodes
+            + node_index
+        )
+        frontier_keys, _ = (
+            torch.where(
+                valid_mask & (hop_index < self._hop_distance),
+                batch_node_keys,
+                torch.iinfo(torch.long).max,
+            )
+            .flatten()
+            .sort()
+        )
+        return frontier_keys
 
     def _get_sequence_positional_encoding(
         self,
