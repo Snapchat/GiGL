@@ -63,48 +63,13 @@ class _Config:
     native_flag: str
 
 
-def _sample_on_partition(
-    rank: int,
-    rpc_port: int,
-    process_group_port: int,
-    config: _Config,
-    output: dict,
-) -> None:
-    """Samples every seed with and without hot rows, and records both sets of batches and the remote ids sent."""
+def _sample_config(
+    rank: int, config: _Config, requested_ids: dict[int, int]
+) -> dict[str, Any]:
+    """Samples every seed with and without hot rows, and returns both sets of batches and the remote ids sent."""
     os.environ[NATIVE_NEIGHBOR_LOOKUP_ENV] = config.native_flag
-    torch.distributed.init_process_group(
-        "gloo",
-        init_method=f"tcp://127.0.0.1:{process_group_port}",
-        rank=rank,
-        world_size=_NUM_PARTITIONS,
-    )
-    init_worker_group(world_size=_NUM_PARTITIONS, rank=rank)
-    init_rpc(master_addr="127.0.0.1", master_port=rpc_port, num_rpc_threads=4)
     dataset = _partition_dataset(rank, "out", True, True, config.heterogeneous)
     degrees = compute_and_broadcast_degree_tensor(dataset.graph, "out")
-
-    # Ids requested from other partitions, by the callee id of the lookup that asked.
-    requested_ids: dict[int, int] = {}
-    original_python_request = fused_feature_module.rpc_request_async
-    original_native_request = fused_feature_module.lookup_remote
-
-    def spy_python_request(worker_name, callee_id, args=None, kwargs=None):
-        assert args is not None
-        requested_ids[callee_id] = requested_ids.get(callee_id, 0) + len(args[0])
-        return original_python_request(worker_name, callee_id, args=args, kwargs=kwargs)
-
-    def spy_native_request(worker_name, lookup_id, input_type, ids):
-        requested_ids[lookup_id] = requested_ids.get(lookup_id, 0) + len(ids)
-        return original_native_request(worker_name, lookup_id, input_type, ids)
-
-    spies = [
-        mock.patch.object(
-            fused_feature_module, "rpc_request_async", spy_python_request
-        ),
-        mock.patch.object(fused_feature_module, "lookup_remote", spy_native_request),
-    ]
-    for spy in spies:
-        spy.start()
 
     def build_samplers(
         data: Any, collect_features: bool = True
@@ -183,7 +148,7 @@ def _sample_on_partition(
     labels_only_hot_rows = [
         sampler.dist_node_feature._hot_rows for sampler in labels_only_samplers
     ]
-    output[rank] = {
+    result = {
         "without": without_messages,
         "with": with_messages,
         "without_remote_ids": without_remote_ids,
@@ -196,26 +161,55 @@ def _sample_on_partition(
     barrier()
     for sampler in (*without_samplers, *with_samplers):
         sampler.shutdown_loop()
+    return result
+
+
+def _sample_on_partition(
+    rank: int,
+    rpc_port: int,
+    process_group_port: int,
+    configs: list[_Config],
+    output: dict,
+) -> None:
+    """Samples every configuration, one after another, in one process group and one RPC group."""
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{process_group_port}",
+        rank=rank,
+        world_size=_NUM_PARTITIONS,
+    )
+    init_worker_group(world_size=_NUM_PARTITIONS, rank=rank)
+    init_rpc(master_addr="127.0.0.1", master_port=rpc_port, num_rpc_threads=4)
+
+    # Ids requested from other partitions, by the callee id of the lookup that asked.
+    requested_ids: dict[int, int] = {}
+    original_python_request = fused_feature_module.rpc_request_async
+    original_native_request = fused_feature_module.lookup_remote
+
+    def spy_python_request(worker_name, callee_id, args=None, kwargs=None):
+        assert args is not None
+        requested_ids[callee_id] = requested_ids.get(callee_id, 0) + len(args[0])
+        return original_python_request(worker_name, callee_id, args=args, kwargs=kwargs)
+
+    def spy_native_request(worker_name, lookup_id, input_type, ids):
+        requested_ids[lookup_id] = requested_ids.get(lookup_id, 0) + len(ids)
+        return original_native_request(worker_name, lookup_id, input_type, ids)
+
+    spies = [
+        mock.patch.object(
+            fused_feature_module, "rpc_request_async", spy_python_request
+        ),
+        mock.patch.object(fused_feature_module, "lookup_remote", spy_native_request),
+    ]
+    for spy in spies:
+        spy.start()
+
+    for index, config in enumerate(configs):
+        output[(index, rank)] = _sample_config(rank, config, requested_ids)
     for spy in spies:
         spy.stop()
     shutdown_rpc()
     torch.distributed.destroy_process_group()
-
-
-_RESULTS: dict[_Config, dict[int, Any]] = {}
-
-
-def _results(config: _Config) -> dict[int, Any]:
-    """Runs the ranks once per configuration; the tests of a configuration share the result."""
-    if config not in _RESULTS:
-        output = mp.Manager().dict()
-        mp.spawn(
-            _sample_on_partition,
-            args=(*get_free_ports(num_ports=2), config, output),
-            nprocs=_NUM_PARTITIONS,
-        )
-        _RESULTS[config] = dict(output)
-    return _RESULTS[config]
 
 
 _CONFIGS = [
@@ -224,6 +218,24 @@ _CONFIGS = [
     ("heterogeneous_python_lookup", _Config(True, "off")),
     ("heterogeneous_native_lookup", _Config(True, "")),
 ]
+_RESULTS: dict[_Config, dict[int, Any]] = {}
+
+
+def _results(config: _Config) -> dict[int, Any]:
+    """The result of a configuration on every rank; all configurations run together, once."""
+    if not _RESULTS:
+        configs = [config for _, config in _CONFIGS]
+        output = mp.Manager().dict()
+        mp.spawn(
+            _sample_on_partition,
+            args=(*get_free_ports(num_ports=2), configs, output),
+            nprocs=_NUM_PARTITIONS,
+        )
+        for index, known in enumerate(configs):
+            _RESULTS[known] = {
+                rank: output[(index, rank)] for rank in range(_NUM_PARTITIONS)
+            }
+    return _RESULTS[config]
 
 
 class HotFeatureRowsDifferentialTest(TestCase):
@@ -265,7 +277,7 @@ class HotFeatureRowsDifferentialTest(TestCase):
                 * 2,
             )
 
-    @parameterized.expand(_CONFIGS[:1] + _CONFIGS[3:])
+    @parameterized.expand(_CONFIGS)
     def test_labels_only_samplers_ignore_hot_rows(
         self, _name: str, config: _Config
     ) -> None:
