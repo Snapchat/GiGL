@@ -9,7 +9,9 @@
 #include <thread>
 #include <vector>
 
+using gigl::gatherFeatureColumns;
 using gigl::lookupFeatureRows;
+using gigl::makeFeatureColumns;
 using gigl::makeFeatureRows;
 using gigl::RegisteredFeatureRows;
 using gigl::registerFeatureRows;
@@ -242,6 +244,126 @@ TEST(FeatureLookupTest, RejectsMalformedIds) {
 
     EXPECT_THROW(lookupFeatureRows(rows, torch::tensor(std::vector<int32_t>{0, 1}, torch::kInt)), c10::Error);
     EXPECT_THROW(lookupFeatureRows(rows, torch::zeros({2, 2}, torch::kLong)), c10::Error);
+}
+
+// Store of float32 [4, 3] values whose row r is {r, r + 0.5, -r}, where id i is row 3 - i.
+torch::Tensor gatherValues() {
+    std::vector<float> values;
+    for (int64_t row = 0; row < 4; ++row) {
+        const auto rowValue = static_cast<float>(row);
+        values.insert(values.end(), {rowValue, rowValue + 0.5F, -rowValue});
+    }
+    return torch::tensor(values, torch::kFloat).reshape({4, 3});
+}
+
+gigl::RegisteredFeatureColumns gatherColumns() {
+    return makeFeatureColumns(gatherValues(), torch::tensor(Vec{3, 2, 1, 0}, torch::kLong), std::nullopt);
+}
+
+TEST(FeatureLookupTest, GatherFeatureColumnsWritesRowsAtTheGivenDestinationRows) {
+    const gigl::RegisteredFeatureColumns columns = gatherColumns();
+    const std::vector<int64_t> idValues{0, 2};
+    const std::vector<int64_t> destinationRows{4, 1};
+    constexpr int64_t kStrideBytes = 20;
+    torch::Tensor destination = torch::zeros({6, kStrideBytes}, torch::kUInt8);
+    uint8_t* destinationPtr = destination.data_ptr<uint8_t>();
+
+    gatherFeatureColumns(columns,
+                         idValues.data(),
+                         /*idCount=*/2,
+                         destinationRows.data(),
+                         destinationPtr + 4,
+                         /*destinationRowStrideBytes=*/kStrideBytes);
+
+    torch::Tensor expected = torch::zeros({6, kStrideBytes}, torch::kUInt8);
+    const torch::Tensor valueBytes = gatherValues().view(torch::kUInt8).reshape({4, 12});
+    expected[4].slice(0, 4, 16).copy_(valueBytes[3]);
+    expected[1].slice(0, 4, 16).copy_(valueBytes[1]);
+    EXPECT_TRUE(torch::equal(destination, expected));
+}
+
+TEST(FeatureLookupTest, GatherFeatureColumnsWithoutDestinationRowsWritesInOrder) {
+    const gigl::RegisteredFeatureColumns columns = gatherColumns();
+    const std::vector<int64_t> idValues{0, 2};
+    constexpr int64_t kStrideBytes = 20;
+    torch::Tensor destination = torch::zeros({6, kStrideBytes}, torch::kUInt8);
+    uint8_t* destinationPtr = destination.data_ptr<uint8_t>();
+
+    gatherFeatureColumns(columns,
+                         idValues.data(),
+                         /*idCount=*/2,
+                         /*destinationRows=*/nullptr,
+                         destinationPtr + 4,
+                         /*destinationRowStrideBytes=*/kStrideBytes);
+
+    torch::Tensor expected = torch::zeros({6, kStrideBytes}, torch::kUInt8);
+    const torch::Tensor valueBytes = gatherValues().view(torch::kUInt8).reshape({4, 12});
+    expected[0].slice(0, 4, 16).copy_(valueBytes[3]);
+    expected[1].slice(0, 4, 16).copy_(valueBytes[1]);
+    EXPECT_TRUE(torch::equal(destination, expected));
+}
+
+TEST(FeatureLookupTest, GatherFeatureColumnsCopiesEveryDtypeBytewise) {
+    for (const torch::ScalarType dtype : {torch::kFloat, torch::kHalf, torch::kBFloat16, torch::kLong, torch::kUInt8}) {
+        const torch::Tensor values = torch::arange(10, torch::kFloat).reshape({5, 2}).to(dtype);
+        const gigl::RegisteredFeatureColumns columns = makeFeatureColumns(values, std::nullopt, /*idOffset=*/10);
+        const std::vector<int64_t> idValues{14, 10};
+        torch::Tensor destination = torch::zeros({2, columns.rowBytes}, torch::kUInt8);
+
+        gatherFeatureColumns(columns,
+                             idValues.data(),
+                             /*idCount=*/2,
+                             /*destinationRows=*/nullptr,
+                             destination.data_ptr<uint8_t>(),
+                             /*destinationRowStrideBytes=*/columns.rowBytes);
+
+        const torch::Tensor expected = values.index_select(0, ids({4, 0})).contiguous().view(torch::kUInt8);
+        EXPECT_TRUE(torch::equal(destination.reshape({-1}), expected.reshape({-1})));
+    }
+}
+
+TEST(FeatureLookupTest, GatherFeatureColumnsRejectsIdsLikeLookupFeatureRows) {
+    torch::Tensor destination = torch::zeros({4, 16}, torch::kUInt8);
+    uint8_t* destinationPtr = destination.data_ptr<uint8_t>();
+    auto gather = [&](const gigl::RegisteredFeatureColumns& columns, int64_t id) {
+        const std::vector<int64_t> idValues{id};
+        gatherFeatureColumns(columns,
+                             idValues.data(),
+                             /*idCount=*/1,
+                             /*destinationRows=*/nullptr,
+                             destinationPtr,
+                             /*destinationRowStrideBytes=*/16);
+    };
+    const torch::Tensor values = torch::zeros({4, 2}, torch::kFloat);
+
+    // An id past a 4-entry mapping.
+    const gigl::RegisteredFeatureColumns mapped =
+        makeFeatureColumns(values, torch::tensor(Vec{0, 1, 2, 3}, torch::kLong), std::nullopt);
+    EXPECT_NO_THROW(gather(mapped, 3));
+    EXPECT_THROW(gather(mapped, 4), c10::Error);
+    // An id below the offset.
+    const gigl::RegisteredFeatureColumns offset = makeFeatureColumns(values, std::nullopt, /*idOffset=*/10);
+    EXPECT_NO_THROW(gather(offset, 10));
+    EXPECT_THROW(gather(offset, 9), c10::Error);
+    // A mapped row past the values.
+    const gigl::RegisteredFeatureColumns pastValues =
+        makeFeatureColumns(values, torch::tensor(Vec{0, 4}, torch::kLong), std::nullopt);
+    EXPECT_THROW(gather(pastValues, 1), c10::Error);
+    // A zero-width store still checks its ids.
+    const gigl::RegisteredFeatureColumns zeroWidth = makeFeatureColumns(
+        torch::empty({4, 0}, torch::kFloat), torch::tensor(Vec{0, 1, 2, 3}, torch::kLong), std::nullopt);
+    EXPECT_NO_THROW(gather(zeroWidth, 3));
+    EXPECT_THROW(gather(zeroWidth, 7), c10::Error);
+}
+
+TEST(FeatureLookupTest, MakeFeatureColumnsRejectsWhatMakeFeatureRowsRejects) {
+    const torch::Tensor values = torch::zeros({4, 2}, torch::kFloat);
+    const torch::Tensor mapping = torch::tensor(Vec{0, 1, 2, 3}, torch::kLong);
+    EXPECT_THROW(makeFeatureColumns(torch::zeros({4}, torch::kFloat), mapping, std::nullopt), c10::Error);
+    EXPECT_THROW(makeFeatureColumns(torch::zeros({2, 4}, torch::kFloat).t(), mapping, std::nullopt), c10::Error);
+    EXPECT_THROW(makeFeatureColumns(values, mapping, /*idOffset=*/0), c10::Error);
+    EXPECT_THROW(makeFeatureColumns(values, std::nullopt, std::nullopt), c10::Error);
+    EXPECT_THROW(makeFeatureColumns(values, std::nullopt, /*idOffset=*/-1), c10::Error);
 }
 
 TEST(FeatureLookupTest, MakeFeatureRowsRejectsInvalidInputs) {

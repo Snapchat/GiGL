@@ -56,6 +56,30 @@ void checkDenseCpuTensor(const torch::Tensor& tensor, int64_t dim, const char* n
 
 } // namespace
 
+RegisteredFeatureColumns makeFeatureColumns(const torch::Tensor& values,
+                                            const std::optional<torch::Tensor>& idToRow,
+                                            const std::optional<int64_t>& idOffset) {
+    checkDenseCpuTensor(values, /*dim=*/2, "values");
+    // The gather copies stored bytes, so a lazily negated or conjugated view would be served unresolved.
+    const bool hasLazyFlag = values.is_neg() || values.is_conj();
+    TORCH_CHECK(!hasLazyFlag, "registerFeatureRows: values must not be a negated or conjugated view");
+    RegisteredFeatureColumns columns;
+    columns.values = values;
+    columns.byteOffset = 0;
+    columns.rowBytes = values.size(1) * static_cast<int64_t>(values.element_size());
+    TORCH_CHECK(idToRow.has_value() != idOffset.has_value(),
+                "registerFeatureRows: a store must have exactly one of an id-to-row mapping and an id offset");
+    if (idToRow.has_value()) {
+        checkDenseCpuTensor(*idToRow, /*dim=*/1, "id_to_rows");
+        TORCH_CHECK(idToRow->scalar_type() == torch::kInt64, "registerFeatureRows: id_to_rows must be int64");
+        columns.idToRow = *idToRow;
+    }
+    // A non-negative offset keeps id - offset from overflowing once id >= offset is checked.
+    TORCH_CHECK(idOffset.value_or(0) >= 0, "registerFeatureRows: id offsets must be >= 0");
+    columns.idOffset = idOffset;
+    return columns;
+}
+
 RegisteredFeatureRows makeFeatureRows(const std::vector<torch::Tensor>& values,
                                       const std::vector<std::optional<torch::Tensor>>& idToRows,
                                       const std::vector<std::optional<int64_t>>& idOffsets,
@@ -69,31 +93,13 @@ RegisteredFeatureRows makeFeatureRows(const std::vector<torch::Tensor>& values,
     rows.servedRowBytes = servedRowBytes;
     rows.paddingOffset = 0;
     for (size_t i = 0; i < values.size(); ++i) {
-        const torch::Tensor& value = values[i];
-        checkDenseCpuTensor(value, 2, "values");
-        // The gather copies stored bytes, so a lazily negated or conjugated view would be served unresolved.
-        const bool hasLazyFlag = value.is_neg() || value.is_conj();
-        TORCH_CHECK(!hasLazyFlag, "registerFeatureRows: values must not be a negated or conjugated view");
-        RegisteredFeatureColumns columns;
-        columns.values = value;
+        RegisteredFeatureColumns columns = makeFeatureColumns(values[i], idToRows[i], idOffsets[i]);
         columns.byteOffset = byteOffsets[i];
-        columns.rowBytes = value.size(1) * static_cast<int64_t>(value.element_size());
         // Adjacent stores leave no byte of a served row unwritten except the padding, which the lookup zeroes.
         TORCH_CHECK(columns.byteOffset == rows.paddingOffset,
                     "registerFeatureRows: each store must start where the previous one ends, the first at byte 0");
         TORCH_CHECK(columns.byteOffset + columns.rowBytes <= servedRowBytes,
                     "registerFeatureRows: a store's columns end past served_row_bytes");
-        const std::optional<torch::Tensor>& idToRow = idToRows[i];
-        TORCH_CHECK(idToRow.has_value() != idOffsets[i].has_value(),
-                    "registerFeatureRows: a store must have exactly one of an id-to-row mapping and an id offset");
-        if (idToRow.has_value()) {
-            checkDenseCpuTensor(*idToRow, 1, "id_to_rows");
-            TORCH_CHECK(idToRow->scalar_type() == torch::kInt64, "registerFeatureRows: id_to_rows must be int64");
-            columns.idToRow = *idToRow;
-        }
-        // A non-negative offset keeps id - offset from overflowing once id >= offset is checked.
-        TORCH_CHECK(idOffsets[i].value_or(0) >= 0, "registerFeatureRows: id offsets must be >= 0");
-        columns.idOffset = idOffsets[i];
         rows.paddingOffset = columns.byteOffset + columns.rowBytes;
         rows.columns.push_back(std::move(columns));
     }
@@ -125,6 +131,56 @@ void unregisterFeatureRows(int64_t lookupId) {
     }
 }
 
+void gatherFeatureColumns(const RegisteredFeatureColumns& columns,
+                          const int64_t* ids,
+                          int64_t idCount,
+                          const int64_t* destinationRows,
+                          uint8_t* destination,
+                          int64_t destinationRowStrideBytes) {
+    // Single-threaded, as lookupNeighbors is: requests are served concurrently on the RPC thread pool, and one
+    // request is one partition's share of a batch, so a per-request thread fan-out would compete with the other
+    // RPC threads for the same cores.
+    const auto* valuePtr = static_cast<const uint8_t*>(columns.values.data_ptr());
+    const int64_t valueRowCount = columns.values.size(0);
+    const int64_t* idToRowPtr = nullptr;
+    int64_t idToRowCount = 0;
+    int64_t idOffset = 0;
+    if (columns.idToRow.has_value()) {
+        idToRowPtr = columns.idToRow->data_ptr<int64_t>();
+        idToRowCount = columns.idToRow->size(0);
+    } else if (columns.idOffset.has_value()) {
+        // makeFeatureColumns sets exactly one of the two.
+        idOffset = *columns.idOffset;
+    }
+    for (int64_t i = 0; i < idCount; ++i) {
+        int64_t row = ids[i];
+        if (idToRowPtr != nullptr) {
+            const bool idInRange = row >= 0 && row < idToRowCount;
+            TORCH_CHECK(idInRange,
+                        "lookupFeatureRows: id ",
+                        row,
+                        " is out of range for an id-to-row mapping of ",
+                        idToRowCount,
+                        " ids");
+            row = idToRowPtr[row];
+        } else {
+            const bool idAtOrPastOffset = row >= idOffset;
+            TORCH_CHECK(idAtOrPastOffset, "lookupFeatureRows: id ", row, " is below the store's id offset ", idOffset);
+            row -= idOffset;
+        }
+        const bool rowInRange = row >= 0 && row < valueRowCount;
+        TORCH_CHECK(
+            rowInRange, "lookupFeatureRows: row ", row, " is out of range for a store of ", valueRowCount, " rows");
+        // A zero-width store still checks the id, as cpu_get does; it has no bytes to copy.
+        if (columns.rowBytes > 0) {
+            const int64_t destinationRow = destinationRows != nullptr ? destinationRows[i] : i;
+            std::memcpy(destination + destinationRow * destinationRowStrideBytes,
+                        valuePtr + row * columns.rowBytes,
+                        static_cast<size_t>(columns.rowBytes));
+        }
+    }
+}
+
 torch::Tensor lookupFeatureRows(int64_t lookupId, const std::string& typeKey, const torch::Tensor& ids) {
     // The registry lock is held only to copy the shared_ptr, so a replaced registration cannot free tensors under an
     // in-flight lookup.
@@ -149,49 +205,13 @@ torch::Tensor lookupFeatureRows(const RegisteredFeatureRows& rows, const torch::
     torch::Tensor output = torch::empty({idCount, servedRowBytes}, torch::kUInt8);
     auto* outputPtr = output.data_ptr<uint8_t>();
 
-    // Single-threaded, as lookupNeighbors is: requests are served concurrently on the RPC thread pool, and one
-    // request is one partition's share of a batch, so a per-request thread fan-out would compete with the other
-    // RPC threads for the same cores.
     for (const RegisteredFeatureColumns& columns : rows.columns) {
-        const auto* valuePtr = static_cast<const uint8_t*>(columns.values.data_ptr());
-        const int64_t valueRowCount = columns.values.size(0);
-        const int64_t* idToRowPtr = nullptr;
-        int64_t idToRowCount = 0;
-        int64_t idOffset = 0;
-        if (columns.idToRow.has_value()) {
-            idToRowPtr = columns.idToRow->data_ptr<int64_t>();
-            idToRowCount = columns.idToRow->size(0);
-        } else if (columns.idOffset.has_value()) {
-            // makeFeatureRows sets exactly one of the two.
-            idOffset = *columns.idOffset;
-        }
-        for (int64_t i = 0; i < idCount; ++i) {
-            int64_t row = idPtr[i];
-            if (idToRowPtr != nullptr) {
-                const bool idInRange = row >= 0 && row < idToRowCount;
-                TORCH_CHECK(idInRange,
-                            "lookupFeatureRows: id ",
-                            row,
-                            " is out of range for an id-to-row mapping of ",
-                            idToRowCount,
-                            " ids");
-                row = idToRowPtr[row];
-            } else {
-                const bool idAtOrPastOffset = row >= idOffset;
-                TORCH_CHECK(
-                    idAtOrPastOffset, "lookupFeatureRows: id ", row, " is below the store's id offset ", idOffset);
-                row -= idOffset;
-            }
-            const bool rowInRange = row >= 0 && row < valueRowCount;
-            TORCH_CHECK(
-                rowInRange, "lookupFeatureRows: row ", row, " is out of range for a store of ", valueRowCount, " rows");
-            // A zero-width store still checks the id, as cpu_get does; it has no bytes to copy.
-            if (columns.rowBytes > 0) {
-                std::memcpy(outputPtr + i * servedRowBytes + columns.byteOffset,
-                            valuePtr + row * columns.rowBytes,
-                            static_cast<size_t>(columns.rowBytes));
-            }
-        }
+        gatherFeatureColumns(columns,
+                             idPtr,
+                             idCount,
+                             /*destinationRows=*/nullptr,
+                             outputPtr + columns.byteOffset,
+                             /*destinationRowStrideBytes=*/servedRowBytes);
     }
     const int64_t paddingBytes = servedRowBytes - rows.paddingOffset;
     if (paddingBytes > 0) {

@@ -143,6 +143,12 @@ install_gigl_lib_deps() {
     else
         "${UV}" sync ${extra_deps_clause[@]} --group gigl-core-build-backend --group glt-build-backend --locked --no-install-package gigl-core
     fi
+    if is_running_on_mac;
+    then
+        # gigl-core's CMake build requires the Asio headers. On Linux they come from libasio-dev, which
+        # gigl-core/requirements/install_cpp_deps.sh and the images install.
+        brew install asio
+    fi
     "${UV}" pip install --no-build-isolation ./gigl-core/
 
     # Taken from https://stackoverflow.com/questions/59895/how-do-i-get-the-directory-where-a-bash-script-is-located-from-within-the-script

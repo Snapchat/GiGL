@@ -43,6 +43,25 @@ struct RegisteredFeatureRows {
     int64_t paddingOffset;  // bytes from here to servedRowBytes are zero
 };
 
+// The checks makeFeatureRows runs on one store: values 2-D, CPU, contiguous, not a negated or conjugated view;
+// exactly one of idToRow (1-D int64 CPU contiguous) and idOffset (>= 0). byteOffset is 0 and rowBytes is
+// values.size(1) * values.element_size(). Throws c10::Error with the "registerFeatureRows:" messages of today.
+RegisteredFeatureColumns makeFeatureColumns(const torch::Tensor& values,
+                                            const std::optional<torch::Tensor>& idToRow,
+                                            const std::optional<int64_t>& idOffset);
+
+// For i in [0, idCount): copies the rowBytes bytes of the row of ids[i] to
+// destination + row(i) * destinationRowStrideBytes, where row(i) = destinationRows ? destinationRows[i] : i.
+// columns.byteOffset is ignored: the caller adds it to destination. Same id checks, order and c10::Error messages as
+// lookupFeatureRows; a zero-width store checks ids and copies nothing. Does not check destination bounds.
+// Single-threaded. Never allocates.
+void gatherFeatureColumns(const RegisteredFeatureColumns& columns,
+                          const int64_t* ids,
+                          int64_t idCount,
+                          const int64_t* destinationRows,
+                          uint8_t* destination,
+                          int64_t destinationRowStrideBytes);
+
 // Validates the stores of one entity type and returns them as a RegisteredFeatureRows. The i-th store is values[i],
 // mapped by idToRows[i] or idOffsets[i] (exactly one of the two), at byte byteOffsets[i] of a servedRowBytes-wide row.
 // Stores must be 2-D, on the CPU, contiguous and not lazily negated or conjugated views, and id offsets must be

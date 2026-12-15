@@ -27,8 +27,10 @@ reversal is needed since both follow the original edge direction.
 """
 
 import heapq
+import os
 from collections import defaultdict
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
+from unittest import mock
 
 import networkx as nx
 import torch
@@ -39,6 +41,7 @@ from graphlearn_torch.typing import reverse_edge_type
 from parameterized import param, parameterized
 from torch_geometric.data import Data, HeteroData
 
+from gigl.distributed.constants import PPR_NEIGHBOR_TRANSPORT_ENV
 from gigl.distributed.dist_ablp_neighborloader import DistABLPLoader
 from gigl.distributed.distributed_neighborloader import DistNeighborLoader
 from gigl.distributed.sampler_options import PPRSamplerOptions
@@ -46,6 +49,9 @@ from gigl.distributed.utils.dist_typed_sampler import TypedPPRChannelKey
 from gigl.types.graph import (
     DEFAULT_HOMOGENEOUS_EDGE_TYPE,
     DEFAULT_HOMOGENEOUS_NODE_TYPE,
+)
+from tests.test_assets.distributed.multi_partition_graph import (
+    start_native_neighbor_server_if_tcp,
 )
 from tests.test_assets.distributed.test_dataset import (
     STORY,
@@ -397,7 +403,7 @@ def _run_ppr_loader_correctness_check(
     create_test_process_group()
 
     dataset = create_homogeneous_dataset(edge_index=_TEST_EDGE_INDEX, edge_dir=edge_dir)
-
+    start_native_neighbor_server_if_tcp(dataset)
     # This dataset has no edge features, so with_edge is derived as False. PPR
     # outputs come from metadata (ppr_edge_index/ppr_edge_attr), not sampled edge
     # ids, so with_edge must not affect the PPR results verified below.
@@ -513,7 +519,7 @@ def _run_ppr_hetero_loader_correctness_check(
     dataset = create_heterogeneous_dataset(
         edge_indices=_TEST_HETERO_EDGE_INDICES, edge_dir=edge_dir
     )
-
+    start_native_neighbor_server_if_tcp(dataset)
     node_ids = dataset.node_ids
     assert isinstance(node_ids, dict)
 
@@ -583,6 +589,7 @@ def _run_typed_ppr_loader_shape_check(_: int) -> None:
         edge_indices=_TEST_HETERO_EDGE_INDICES,
         edge_dir="out",
     )
+    start_native_neighbor_server_if_tcp(dataset)
     node_ids = dataset.node_ids
     assert isinstance(node_ids, dict)
 
@@ -677,7 +684,7 @@ def _run_ppr_ablp_loader_correctness_check(
         edge_indices=_TEST_HETERO_EDGE_INDICES,
         edge_dir=edge_dir,
     )
-
+    start_native_neighbor_server_if_tcp(dataset)
     train_node_ids = dataset.train_node_ids
     if train_node_ids is None or isinstance(train_node_ids, torch.Tensor):
         raise TypeError(
@@ -787,7 +794,7 @@ def _run_ppr_labeled_homogeneous_ablp_loader_check(_: int) -> None:
         supervision_edge_type=DEFAULT_HOMOGENEOUS_EDGE_TYPE,
         edge_dir="out",
     )
-
+    start_native_neighbor_server_if_tcp(dataset)
     train_node_ids = dataset.train_node_ids
     assert isinstance(train_node_ids, dict)
 
@@ -839,7 +846,7 @@ def _run_ppr_destination_only_node_type(_: int) -> None:
         edge_indices={USER_TO_STORY: edge_index},
         edge_dir="out",
     )
-
+    start_native_neighbor_server_if_tcp(dataset)
     loader = DistNeighborLoader(
         dataset=dataset,
         num_neighbors=[],
@@ -878,6 +885,7 @@ def _run_ppr_loader_preserves_original_edges_for_selected_nodes(_: int) -> None:
         edge_indices={USER_TO_STORY: edge_index},
         edge_dir="out",
     )
+    start_native_neighbor_server_if_tcp(dataset)
     node_ids = dataset.node_ids
     assert isinstance(node_ids, dict)
 
@@ -956,7 +964,7 @@ def _run_ppr_ablp_label_edges_do_not_affect_anchor_ppr(_: int) -> None:
         },
         edge_dir="out",
     )
-
+    start_native_neighbor_server_if_tcp(dataset)
     train_node_ids = dataset.train_node_ids
     assert isinstance(train_node_ids, dict)
 
@@ -1118,6 +1126,7 @@ def _run_ppr_ablp_co_seeded_positive_does_not_change_anchor_relation_edges(
         },
         edge_dir=edge_dir,
     )
+    start_native_neighbor_server_if_tcp(dataset)
     typed_channel_ratios: Optional[dict[TypedPPRChannelKey, float]] = None
     if typed:
         typed_channel_ratios = {
@@ -1192,6 +1201,31 @@ def _run_ppr_ablp_co_seeded_positive_does_not_change_anchor_relation_edges(
 # ---------------------------------------------------------------------------
 # Test class
 # ---------------------------------------------------------------------------
+_TRANSPORTS = [param("rpc", transport="rpc"), param("tcp", transport="tcp")]
+
+
+def _on_both_transports(cases: list[param]) -> list[param]:
+    """Crosses each case with the ``rpc`` and ``tcp`` transports, suffixing the case name with the transport."""
+    crossed: list[param] = []
+    for case in cases:
+        for transport in ("rpc", "tcp"):
+            crossed.append(
+                param(
+                    f"{case.args[0]}_{transport}",
+                    *case.args[1:],
+                    **case.kwargs,
+                    transport=transport,
+                )
+            )
+    return crossed
+
+
+def _spawn_on_transport(transport: str, fn: Callable[..., None], args: tuple) -> None:
+    """Runs ``fn`` in a spawned process with ``GIGL_PPR_NEIGHBOR_TRANSPORT`` set to ``transport``."""
+    with mock.patch.dict(os.environ, {PPR_NEIGHBOR_TRANSPORT_ENV: transport}):
+        mp.spawn(fn=fn, args=args)
+
+
 class DistPPRSamplerTest(TestCase):
     def setUp(self) -> None:
         super().setUp()
@@ -1202,89 +1236,122 @@ class DistPPRSamplerTest(TestCase):
         super().tearDown()
 
     @parameterized.expand(
-        [
-            param("edge_dir_in", edge_dir="in"),
-            param("edge_dir_out", edge_dir="out"),
-        ]
+        _on_both_transports(
+            [
+                param("edge_dir_in", edge_dir="in"),
+                param("edge_dir_out", edge_dir="out"),
+            ]
+        )
     )
-    def test_ppr_sampler_correctness_homogeneous(self, _, edge_dir: str) -> None:
+    def test_ppr_sampler_correctness_homogeneous(
+        self, _, edge_dir: str, transport: str
+    ) -> None:
         """Verify PPR scores match NetworkX pagerank on a small homogeneous graph."""
-        mp.spawn(
-            fn=_run_ppr_loader_correctness_check,
-            args=(_TEST_ALPHA, _TEST_MAX_PPR_NODES, edge_dir),
+        _spawn_on_transport(
+            transport,
+            _run_ppr_loader_correctness_check,
+            (_TEST_ALPHA, _TEST_MAX_PPR_NODES, edge_dir),
         )
 
     @parameterized.expand(
-        [
-            param("edge_dir_in", edge_dir="in"),
-            param("edge_dir_out", edge_dir="out"),
-        ]
+        _on_both_transports(
+            [
+                param("edge_dir_in", edge_dir="in"),
+                param("edge_dir_out", edge_dir="out"),
+            ]
+        )
     )
-    def test_ppr_sampler_correctness_heterogeneous(self, _, edge_dir: str) -> None:
+    def test_ppr_sampler_correctness_heterogeneous(
+        self, _, edge_dir: str, transport: str
+    ) -> None:
         """Verify PPR scores match NetworkX pagerank on a heterogeneous bipartite graph."""
-        mp.spawn(
-            fn=_run_ppr_hetero_loader_correctness_check,
-            args=(_TEST_ALPHA, _TEST_MAX_PPR_NODES, edge_dir),
+        _spawn_on_transport(
+            transport,
+            _run_ppr_hetero_loader_correctness_check,
+            (_TEST_ALPHA, _TEST_MAX_PPR_NODES, edge_dir),
         )
 
     @parameterized.expand(
-        [
-            param("edge_dir_in", edge_dir="in"),
-            param("edge_dir_out", edge_dir="out"),
-        ]
+        _on_both_transports(
+            [
+                param("edge_dir_in", edge_dir="in"),
+                param("edge_dir_out", edge_dir="out"),
+            ]
+        )
     )
-    def test_ppr_sampler_ablp_correctness(self, _, edge_dir: str) -> None:
+    def test_ppr_sampler_ablp_correctness(
+        self, _, edge_dir: str, transport: str
+    ) -> None:
         """Verify PPR scores through DistABLPLoader on a heterogeneous graph."""
-        mp.spawn(
-            fn=_run_ppr_ablp_loader_correctness_check,
-            args=(_TEST_ALPHA, _TEST_MAX_PPR_NODES, edge_dir),
+        _spawn_on_transport(
+            transport,
+            _run_ppr_ablp_loader_correctness_check,
+            (_TEST_ALPHA, _TEST_MAX_PPR_NODES, edge_dir),
         )
 
-    def test_ppr_sampler_destination_only_node_type(self) -> None:
+    @parameterized.expand(_TRANSPORTS)
+    def test_ppr_sampler_destination_only_node_type(
+        self, _: str, transport: str
+    ) -> None:
         """Verify PPR output includes destination-only node types."""
-        mp.spawn(fn=_run_ppr_destination_only_node_type, args=())
+        _spawn_on_transport(transport, _run_ppr_destination_only_node_type, ())
 
-    def test_ppr_sampler_can_preserve_original_edges_for_selected_nodes(self) -> None:
+    @parameterized.expand(_TRANSPORTS)
+    def test_ppr_sampler_can_preserve_original_edges_for_selected_nodes(
+        self, _: str, transport: str
+    ) -> None:
         """Verify PPR can retain original hetero edges over selected nodes."""
-        mp.spawn(
-            fn=_run_ppr_loader_preserves_original_edges_for_selected_nodes,
-            args=(),
+        _spawn_on_transport(
+            transport,
+            _run_ppr_loader_preserves_original_edges_for_selected_nodes,
+            (),
         )
 
-    def test_typed_ppr_sampler_loader_outputs_channel_attrs(self) -> None:
+    @parameterized.expand(_TRANSPORTS)
+    def test_typed_ppr_sampler_loader_outputs_channel_attrs(
+        self, _: str, transport: str
+    ) -> None:
         """Verify typed PPR runs end-to-end through the loader."""
-        mp.spawn(fn=_run_typed_ppr_loader_shape_check, args=())
+        _spawn_on_transport(transport, _run_typed_ppr_loader_shape_check, ())
 
-    def test_ppr_sampler_ablp_ignores_label_edges_for_anchor_ppr(self) -> None:
+    @parameterized.expand(_TRANSPORTS)
+    def test_ppr_sampler_ablp_ignores_label_edges_for_anchor_ppr(
+        self, _: str, transport: str
+    ) -> None:
         """Verify ABLP label edges are excluded from anchor-seed PPR walks."""
-        mp.spawn(fn=_run_ppr_ablp_label_edges_do_not_affect_anchor_ppr, args=())
+        _spawn_on_transport(
+            transport, _run_ppr_ablp_label_edges_do_not_affect_anchor_ppr, ()
+        )
 
     # One case per edge direction and channel mode under the cap, plus one without
-    # a cap; each case spawns a process, so the full cross product is not run.
+    # a cap, each on both transports; each case spawns a process, so the full cross
+    # product is not run.
     @parameterized.expand(
-        [
-            param(
-                "untyped_channels_when_the_fetch_cap_is_hit_edge_dir_in",
-                typed=False,
-                max_fetch_iterations=1,
-                edge_dir="in",
-                expected_story_1_flag=0,
-            ),
-            param(
-                "untyped_channels_without_a_fetch_cap_edge_dir_in",
-                typed=False,
-                max_fetch_iterations=None,
-                edge_dir="in",
-                expected_story_1_flag=1,
-            ),
-            param(
-                "typed_channels_when_the_fetch_cap_is_hit_edge_dir_out",
-                typed=True,
-                max_fetch_iterations=1,
-                edge_dir="out",
-                expected_story_1_flag=0,
-            ),
-        ]
+        _on_both_transports(
+            [
+                param(
+                    "untyped_channels_when_the_fetch_cap_is_hit_edge_dir_in",
+                    typed=False,
+                    max_fetch_iterations=1,
+                    edge_dir="in",
+                    expected_story_1_flag=0,
+                ),
+                param(
+                    "untyped_channels_without_a_fetch_cap_edge_dir_in",
+                    typed=False,
+                    max_fetch_iterations=None,
+                    edge_dir="in",
+                    expected_story_1_flag=1,
+                ),
+                param(
+                    "typed_channels_when_the_fetch_cap_is_hit_edge_dir_out",
+                    typed=True,
+                    max_fetch_iterations=1,
+                    edge_dir="out",
+                    expected_story_1_flag=0,
+                ),
+            ]
+        )
     )
     def test_ppr_sampler_ablp_co_seeded_positive_does_not_change_anchor_relation_edges(
         self,
@@ -1293,16 +1360,21 @@ class DistPPRSamplerTest(TestCase):
         max_fetch_iterations: Optional[int],
         edge_dir: Literal["in", "out"],
         expected_story_1_flag: int,
+        transport: str,
     ) -> None:
         """Verify a co-seeded ABLP positive does not change its anchor's relation edges."""
-        mp.spawn(
-            fn=_run_ppr_ablp_co_seeded_positive_does_not_change_anchor_relation_edges,
-            args=(typed, max_fetch_iterations, edge_dir, expected_story_1_flag),
+        _spawn_on_transport(
+            transport,
+            _run_ppr_ablp_co_seeded_positive_does_not_change_anchor_relation_edges,
+            (typed, max_fetch_iterations, edge_dir, expected_story_1_flag),
         )
 
-    def test_ppr_sampler_homogeneous_ablp(self) -> None:
+    @parameterized.expand(_TRANSPORTS)
+    def test_ppr_sampler_homogeneous_ablp(self, _: str, transport: str) -> None:
         """Verify PPR handles homogeneous ABLP seed dictionaries."""
-        mp.spawn(fn=_run_ppr_labeled_homogeneous_ablp_loader_check, args=())
+        _spawn_on_transport(
+            transport, _run_ppr_labeled_homogeneous_ablp_loader_check, ()
+        )
 
 
 if __name__ == "__main__":

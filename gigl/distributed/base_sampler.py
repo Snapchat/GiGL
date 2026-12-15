@@ -1,15 +1,28 @@
 import asyncio
+import os
 import queue
+import socket
+import time
 import traceback
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Dict, Final, Iterator, Literal, Optional, Union, cast
+from typing import (
+    TYPE_CHECKING,
+    Dict,
+    Final,
+    Iterator,
+    Literal,
+    Optional,
+    Union,
+    cast,
+)
 
 import torch
 from graphlearn_torch.channel import ChannelBase, SampleMessage
 from graphlearn_torch.data import Feature, Graph
 from graphlearn_torch.distributed import DistDataset
 from graphlearn_torch.distributed import DistNeighborSampler as GLTDistNeighborSampler
+from graphlearn_torch.distributed.dist_context import get_context
 from graphlearn_torch.distributed.dist_feature import DistFeature
 from graphlearn_torch.distributed.dist_graph import DistGraph
 from graphlearn_torch.distributed.dist_neighbor_sampler import (
@@ -48,7 +61,9 @@ from jaxtyping import Int64, Integer
 
 from gigl.common.logger import Logger
 from gigl.distributed.constants import (
+    FEATURE_TRANSPORT_ENV,
     NATIVE_NEIGHBOR_LOOKUP_ENV,
+    FeatureTransport,
     resolve_native_neighbor_lookup,
 )
 from gigl.distributed.sampler import (
@@ -58,8 +73,10 @@ from gigl.distributed.sampler import (
     POSITIVE_LABEL_METADATA_KEY,
     ABLPNodeSamplerInput,
 )
+from gigl.distributed.utils.feature_fetch_timings import FeatureFetchTimings
 from gigl.distributed.utils.fused_feature import (
     FusedDistFeature,
+    FusedFeatureStore,
     build_fused_dist_feature,
 )
 from gigl.distributed.utils.native_neighbor_lookup import (
@@ -69,9 +86,21 @@ from gigl.distributed.utils.native_neighbor_lookup import (
     register_partition_csr,
 )
 from gigl.distributed.utils.partition_routing import group_by_partition
+from gigl.distributed.utils.rpc_stats import (
+    EventLoopLagProbe,
+    payload_bytes,
+    sampling_rpc_stats_enabled,
+)
 from gigl.distributed.utils.sampling_errors import (
     SAMPLING_ERROR_KEY,
     encode_sampling_error,
+)
+from gigl.distributed.utils.sampling_stats import (
+    FrontierStats,
+    SamplingStats,
+    sampling_frontier_stats_enabled,
+    sampling_stats_every_n_batches,
+    tensor_map_bytes,
 )
 from gigl.utils.csr import (
     CompactTopology,
@@ -79,6 +108,12 @@ from gigl.utils.csr import (
     to_local_compressed_ids,
 )
 from gigl.utils.data_splitters import PADDING_NODE
+
+if TYPE_CHECKING:
+    from gigl.distributed.utils.native_feature_fetch import (
+        AsyncFeatureFetchClient,
+        FeatureTransportChoice,
+    )
 
 logger = Logger()
 
@@ -119,6 +154,27 @@ def _stable_unique_preserve_order(nodes: torch.Tensor) -> torch.Tensor:
     )
     stable_order = torch.argsort(first_positions)
     return unique_nodes[stable_order]
+
+
+@dataclass(frozen=True)
+class FeatureRequest:
+    """One feature lookup of a batch: the ids of one node or edge type.
+
+    Attributes:
+        kind: Whether the ids are node ids or edge ids.
+        entity_type: The node or edge type, or ``None`` for homogeneous data.
+        ids: The ids to look up, 1-D int64.
+        with_node_labels: Whether to also read the node labels; true for the seed node type and for homogeneous nodes.
+    """
+
+    kind: Literal["node", "edge"]
+    entity_type: Optional[Union[NodeType, EdgeType]]
+    ids: torch.Tensor
+    with_node_labels: bool
+
+
+# (raw matrix, packed sidecar rows or None, node label rows or None), as FusedDistFeature.async_get resolves.
+FetchedFeatureRows = tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]
 
 
 @dataclass
@@ -309,6 +365,18 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         """
         collect_features = kwargs.get("collect_features", False)
         data = kwargs.get("data")
+        feature_transport: Optional[FeatureTransport] = kwargs.pop(
+            "feature_transport", None
+        )
+        # Checked before anything is started or registered, so a sampler that cannot work leaves nothing behind.
+        if (
+            feature_transport is FeatureTransport.TCP
+            and not resolve_native_neighbor_lookup()
+        ):
+            raise ValueError(
+                f"{FEATURE_TRANSPORT_ENV}=tcp needs {NATIVE_NEIGHBOR_LOOKUP_ENV} on: the servers' addresses are "
+                "exchanged in the native feature lookup check."
+            )
         # GLT would otherwise build its own DistFeature objects, and register an RPC callee for each, that this class
         # never uses. Re-check this against GLT's constructor on upgrades:
         # https://github.com/alibaba/graphlearn-for-pytorch/blob/88ff111ac0d9e45c6c9d2d18cfc5883dca07e9f9/graphlearn_torch/python/distributed/dist_neighbor_sampler.py#L159-L172
@@ -318,42 +386,84 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
 
         self.dist_node_feature: Optional[FusedDistFeature] = None
         self.dist_edge_feature: Optional[FusedDistFeature] = None
+        # Set by _enable_native_feature_lookup_on_all_ranks when the feature transport is tcp and there are features.
+        self._feature_fetch_client: Optional["AsyncFeatureFetchClient"] = None
+        self._feature_type_index_by_key: dict[str, int] = {}
         # GLT built its own label DistFeature that this class never uses, since labels travel in the fused node lookup.
         # Its RPC callee stays registered so callee ids match on every rank.
         self.dist_node_labels = None
         if data is not None:
-            # GLT always fetches node labels and gates only features on collect_features, so the fused node lookup is
-            # built whenever there is data and holds just the labels when features are off.
-            node_features = None
-            node_packed_features = None
-            if collect_features:
-                node_features = data.node_features
-                node_packed_features = data.node_packed_features
-            self.dist_node_feature = build_fused_dist_feature(
-                data.num_partitions,
-                data.partition_idx,
-                node_features,
-                node_packed_features,
-                data.node_feat_pb,
-                self.rpc_router,
-                self.device,
-                node_labels=data.node_labels,
+            self.dist_node_feature, self.dist_edge_feature = (
+                self._build_fused_feature_lookups(data, collect_features)
             )
-        if collect_features and data is not None:
-            if self.with_edge:
-                self.dist_edge_feature = build_fused_dist_feature(
-                    data.num_partitions,
-                    data.partition_idx,
-                    data.edge_features,
-                    data.edge_packed_features,
-                    data.edge_feat_pb,
-                    self.rpc_router,
-                    self.device,
-                )
         # GiGL: the native neighbor lookup's switch also serves remote feature requests natively. How registration and
         # remote reads fit together: gigl/distributed/utils/native_feature_lookup.py.
         if self._native_neighbor_lookup:
-            self._enable_native_feature_lookup_on_all_ranks()
+            self._enable_native_feature_lookup_on_all_ranks(feature_transport)
+
+        # Opt-in sampling statistics (``GIGL_SAMPLING_STATS_EVERY_N_BATCHES``). ``None`` keeps every hook on its untimed
+        # path. Why the statistics exist and what they report: gigl/distributed/utils/sampling_stats.py.
+        self._stats: Optional[SamplingStats] = None
+        self._frontier_stats: Optional[FrontierStats] = None
+        self._loop_lag_probe: Optional[EventLoopLagProbe] = None
+        # Whether the RPC statistics of gigl/distributed/utils/rpc_stats.py are on; only ever True with ``_stats`` set.
+        self._rpc_stats_enabled = False
+        every_n_batches = sampling_stats_every_n_batches()
+        if every_n_batches > 0:
+            self._stats = SamplingStats(
+                "GLT_SAMPLING_STATS",
+                every_n_batches=every_n_batches,
+                scope=f"worker={get_context().rank} pid={os.getpid()} host={socket.gethostname()}",
+            )
+            if sampling_frontier_stats_enabled():
+                self._frontier_stats = FrontierStats(self._stats)
+            if sampling_rpc_stats_enabled():
+                self._rpc_stats_enabled = True
+                self._loop_lag_probe = EventLoopLagProbe(self._stats)
+
+    def _build_fused_feature_lookups(
+        self, data: DistDataset, collect_features: bool
+    ) -> tuple[Optional[FusedDistFeature], Optional[FusedDistFeature]]:
+        """Builds the fused node and edge feature lookups of this sampler.
+
+        Reads ``rpc_router``, ``device`` and ``with_edge``, so it runs after ``_init_glt_sampler``.
+
+        Args:
+            data: The sampler's partition.
+            collect_features: Whether the batches carry features.
+
+        Returns:
+            The node lookup and the edge lookup, each ``None`` if there is no store of the kind to look up.
+        """
+        # GLT always fetches node labels and gates only features on collect_features, so the fused node lookup is
+        # built whenever there is data and holds just the labels when features are off.
+        node_features = None
+        node_packed_features = None
+        if collect_features:
+            node_features = data.node_features
+            node_packed_features = data.node_packed_features
+        node_feature = build_fused_dist_feature(
+            data.num_partitions,
+            data.partition_idx,
+            node_features,
+            node_packed_features,
+            data.node_feat_pb,
+            self.rpc_router,
+            self.device,
+            node_labels=data.node_labels,
+        )
+        edge_feature = None
+        if collect_features and self.with_edge:
+            edge_feature = build_fused_dist_feature(
+                data.num_partitions,
+                data.partition_idx,
+                data.edge_features,
+                data.edge_packed_features,
+                data.edge_feat_pb,
+                self.rpc_router,
+                self.device,
+            )
+        return node_feature, edge_feature
 
     def _init_glt_sampler(
         self,
@@ -533,6 +643,26 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         ConcurrentEventLoop.__init__(self, self.concurrency)
         self._loop.call_soon_threadsafe(ensure_device, self.device)
 
+    def start_loop(self) -> None:
+        """Starts the event-loop thread and, when RPC statistics are on, the loop-lag probe on it."""
+        super().start_loop()
+        if self._loop_lag_probe is not None:
+            self._loop_lag_probe.start(self._loop)
+
+    def shutdown_loop(self) -> None:
+        """Stops the loop-lag probe, then waits for pending tasks and stops the event loop.
+
+        With the tcp feature transport, the feature client is shut down first, so a fetch in flight fails and cannot
+        hold up the wait for pending tasks, and closed after the loop has stopped.
+        """
+        if self._loop_lag_probe is not None:
+            self._loop_lag_probe.stop()
+        if self._feature_fetch_client is not None:
+            self._feature_fetch_client.client.shutdown()
+        super().shutdown_loop()
+        if self._feature_fetch_client is not None:
+            self._feature_fetch_client.close()
+
     def _prepare_sample_loop_inputs(
         self,
         inputs: NodeSamplerInput,
@@ -665,11 +795,21 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
 
         Lines marked ``# GiGL:`` differ from GLT 0.2.4; everything else is copied.
         """
+        stats = self._stats
+        batch_start = 0.0
+        if stats is not None:
+            batch_start = time.perf_counter()
         # GiGL: the try/except surfaces failures instead of hanging the loader. GLT has no error handling here.
         try:
             sampler_output = await async_func(*args, **kwargs)
             # GiGL: GLT calls the misspelled _colloate_fn here.
-            res = await self._collate_fn(sampler_output)
+            if stats is None:
+                res = await self._collate_fn(sampler_output)
+            else:
+                sample_done = time.perf_counter()
+                res = await self._collate_fn(sampler_output)
+                stats.add("sample_ms", (sample_done - batch_start) * 1e3)
+                stats.add("collate_ms", (time.perf_counter() - sample_done) * 1e3)
         except Exception:
             logger.exception(
                 "Sampling coroutine failed; forwarding error to the loader."
@@ -692,8 +832,138 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             raise  # channel-less mode: propagates via run_task / torch RPC
         if self.channel is None:
             return res
-        self.channel.send(res)
+        if stats is None:
+            self.channel.send(res)
+            return None
+        with stats.timer("send_ms"):
+            self.channel.send(res)
+        stats.add("msg_mb", tensor_map_bytes(res) / 2**20)
+        stats.add("batch_ms", (time.perf_counter() - batch_start) * 1e3)
+        stats.batch_done()
         return None
+
+    def _fused_store(self, request: FeatureRequest) -> FusedFeatureStore:
+        """The fused store of the request's node or edge type in this sampler's fused feature lookup.
+
+        Args:
+            request: The lookup.
+
+        Returns:
+            The store, or the lookup's only store for homogeneous data.
+        """
+        feature = self.dist_node_feature
+        if request.kind == "edge":
+            feature = self.dist_edge_feature
+        assert feature is not None
+        local_feature = feature.local_feature
+        if isinstance(local_feature, dict):
+            return local_feature[request.entity_type]
+        return local_feature
+
+    async def _fetch_features(
+        self, requests: list[FeatureRequest]
+    ) -> list[FetchedFeatureRows]:
+        """Looks up the feature rows of every request of one batch.
+
+        Every collated batch reads its features through this method, so a subclass can change how they travel.
+
+        With the tcp feature transport, one native fetch serves every request, and the rows of other partitions come
+        from their native servers.
+        Otherwise this starts every lookup on the fused feature stores before awaiting any, then awaits them together.
+        Either way the await is timed as ``collate_wait_ms`` when sampling statistics are on.
+
+        Args:
+            requests: The lookups of the batch, node types first and then edge types.
+
+        Returns:
+            One ``(raw rows, packed rows or None, node label rows or None)`` per request, in request order.
+
+        Raises:
+            RuntimeError: With the tcp transport, if the fetch fails.
+        """
+        if self._feature_fetch_client is not None:
+            return await self._fetch_features_over_tcp(
+                self._feature_fetch_client, requests
+            )
+        futures: list[asyncio.Future[FetchedFeatureRows]] = []
+        timings: Optional[FeatureFetchTimings] = None
+        if self._stats is not None:
+            timings = FeatureFetchTimings()
+        for request in requests:
+            if request.kind == "node":
+                feature = self.dist_node_feature
+            else:
+                feature = self.dist_edge_feature
+            assert feature is not None
+            if timings is None:
+                # Called exactly as without statistics, so a lookup with the older signature keeps working.
+                lookup = feature.async_get(request.ids, request.entity_type)
+            else:
+                lookup = feature.async_get(
+                    request.ids, request.entity_type, timings=timings
+                )
+            futures.append(wrap_torch_future(lookup))
+        # ``timings`` is only ``None`` when ``_stats`` is, the second test narrows its type.
+        if self._stats is None or timings is None:
+            return list(await asyncio.gather(*futures))
+        issue_end_seconds = time.perf_counter()
+        with self._stats.timer("collate_wait_ms"):
+            values = list(await asyncio.gather(*futures))
+        # Reported only after every lookup succeeded, so a failed batch reports no ``feat_*`` keys, as on tcp.
+        timings.report(self._stats, issue_end_seconds)
+        return values
+
+    async def _fetch_features_over_tcp(
+        self, client: "AsyncFeatureFetchClient", requests: list[FeatureRequest]
+    ) -> list[FetchedFeatureRows]:
+        """The tcp branch of ``_fetch_features``: one native fetch for all requests.
+
+        The native client routes every id by the partition book of its type, so an id is only ever asked of its owner.
+        This matters because the id-to-row tables of a partition map the ids it does not own to row 0.
+
+        Args:
+            client: The feature fetch client of this sampler.
+            requests: The lookups of the batch.
+
+        Returns:
+            One ``(raw rows, packed rows or None, node label rows or None)`` per request, in request order.
+
+        Raises:
+            RuntimeError: If the fetch fails.
+        """
+        # Imported here so a job that never uses the tcp transport never loads the native extension.
+        from gigl.distributed.utils.native_feature_fetch import (
+            feature_type_key,
+            store_mask,
+        )
+
+        items: list[tuple[int, int, torch.Tensor]] = []
+        for request in requests:
+            fused_store = self._fused_store(request)
+            type_index = self._feature_type_index_by_key[
+                feature_type_key(request.kind, request.entity_type)
+            ]
+            mask = store_mask(fused_store, request.with_node_labels)
+            items.append((type_index, mask, request.ids))
+        future = client.start_fetch(items)
+        if self._stats is None:
+            completion = await future
+        else:
+            with self._stats.timer("collate_wait_ms"):
+                completion = await future
+            # A failed fetch raised at the await above, so these maps are only read for a successful completion.
+            for key, value in completion.stats.items():
+                self._stats.add(key, value)
+            for key, count in client.client.take_counters().items():
+                self._stats.add(key, count)
+        values: list[FetchedFeatureRows] = []
+        for request, rows in zip(requests, completion.rows_by_item, strict=True):
+            node_labels, raw, packed = rows
+            if raw is None:
+                # As FusedFeatureStore.__getitem__ for a store without raw features.
+                raw = torch.empty(request.ids.numel(), 0, dtype=torch.float32)
+            values.append((raw, packed, node_labels))
+        return values
 
     async def _collate_fn(
         self,
@@ -743,9 +1013,11 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             for k, v in output.metadata.items():
                 result_map[f"#META.{k}"] = v
 
-        # GiGL: futs, node_label_keys, packed_keys and request_features issue the lookups together.
-        # GLT awaits each inline.
-        futs: dict[str, asyncio.Future[torch.Tensor]] = {}
+        # GiGL: requests, result_keys, node_label_keys, packed_keys and request_features collect the lookups of the
+        # batch, which _fetch_features issues together. GLT awaits each inline.
+        requests: list[FeatureRequest] = []
+        # Result key of each request's raw matrix, in request order.
+        result_keys: list[str] = []
         # Result key of each fused lookup's raw matrix -> result key of its node label rows, for lookups that return
         # node labels.
         node_label_keys: dict[str, str] = {}
@@ -753,16 +1025,24 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         packed_keys: dict[str, str] = {}
 
         def request_features(
-            feature: FusedDistFeature,
+            kind: Literal["node", "edge"],
             ids: torch.Tensor,
             entity_type: Optional[Union[NodeType, EdgeType]],
             raw_key: str,
             packed_key: str,
             node_labels_key: Optional[str] = None,
         ) -> None:
-            futs[raw_key] = wrap_torch_future(
-                feature.async_get(ids.to(torch.long), entity_type)
+            if self._stats is not None:
+                self._stats.add(f"feature_rows.{raw_key}", ids.numel())
+            requests.append(
+                FeatureRequest(
+                    kind=kind,
+                    entity_type=entity_type,
+                    ids=ids.to(torch.long),
+                    with_node_labels=node_labels_key is not None,
+                )
             )
+            result_keys.append(raw_key)
             packed_keys[raw_key] = packed_key
             if node_labels_key is not None:
                 node_label_keys[raw_key] = node_labels_key
@@ -804,7 +1084,7 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                         ].has_features:
                             continue
                         request_features(
-                            self.dist_node_feature,
+                            "node",
                             nodes,
                             ntype,
                             f"{as_str(ntype)}.nfeats",
@@ -829,7 +1109,7 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                         reverse_edge_type(etype) if self.edge_dir == "out" else etype
                     )
                     request_features(
-                        self.dist_edge_feature,
+                        "edge",
                         eids,
                         etype,
                         f"{as_str(result_edge_type)}.efeats",
@@ -854,7 +1134,7 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             # GiGL: homogeneous node labels, node features and edge features go through request_features.
             if self.dist_node_feature is not None:
                 request_features(
-                    self.dist_node_feature,
+                    "node",
                     output.node,
                     None,
                     "nfeats",
@@ -863,7 +1143,7 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                 )
             if self.dist_edge_feature is not None:
                 request_features(
-                    self.dist_edge_feature,
+                    "edge",
                     result_map["eids"],
                     None,
                     "efeats",
@@ -872,9 +1152,9 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             if output.batch is not None:
                 result_map["batch"] = output.batch
 
-        # GiGL: one gather over all requests. Packed sidecar rows go to their #META. keys.
-        values = await asyncio.gather(*futs.values())
-        for result_key, value in zip(futs, values):
+        # GiGL: one call for all requests. Packed sidecar rows go to their #META. keys.
+        values = await self._fetch_features(requests)
+        for result_key, value in zip(result_keys, values):
             value, packed, node_labels = value
             if packed is not None:
                 result_map[packed_keys[result_key]] = packed
@@ -1001,7 +1281,9 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                 f"Set {NATIVE_NEIGHBOR_LOOKUP_ENV}=off to run without it."
             )
 
-    def _enable_native_feature_lookup_on_all_ranks(self) -> None:
+    def _enable_native_feature_lookup_on_all_ranks(
+        self, feature_transport: Optional[FeatureTransport]
+    ) -> None:
         """Registers this partition's feature stores for native requests, and raises on every rank if any rank cannot.
 
         Each rank registers its fused node and edge feature lookups, then sends why it could not register each one
@@ -1017,13 +1299,23 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         ``GIGL_NATIVE_NEIGHBOR_LOOKUP`` is on. Like ``_enable_native_neighbor_lookup_on_all_ranks`` it is a collective
         that every process in the sampling RPC group must call in the same order, and it is never on the per-batch path.
 
+        The same ``all_gather`` carries each rank's feature transport choice (``None`` for ``rpc``). After the checks
+        above, a separate pass over the gathered choices raises on every rank if the choices differ, if a rank with
+        ``tcp`` cannot use it, or if the feature schemas or the server addresses do not fit together; with ``tcp`` and
+        no problem it builds this sampler's feature fetch client.
+
         Example:
             With 3 ranks, if rank 1's edge feature tensor is not contiguous, all 3 ranks raise a ``RuntimeError`` that
             names rank 1 and the C++ error "values must be contiguous".
 
+        Args:
+            feature_transport: ``None`` or ``RPC`` to fetch remote feature rows with torch RPC, ``TCP`` to fetch them
+                from the native servers.
+
         Raises:
             RuntimeError: If any rank cannot register a feature lookup that some rank has, or if another rank's
-                collective is not this all-ranks check, as when ranks build samplers in different orders.
+                collective is not this all-ranks check, as when ranks build samplers in different orders, or if the
+                feature transport choices cannot be used together.
         """
         features: dict[str, Optional[FusedDistFeature]] = {
             "node": self.dist_node_feature,
@@ -1036,7 +1328,27 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                 failure_reasons[kind] = feature.register_native_lookup()
         # Tagged, so a rank whose collectives are out of order with this one's fails loudly here. A process with the
         # switch set differently already fails at the native neighbor lookup's check.
-        gathered = all_gather((_NATIVE_FEATURE_LOOKUP_GATHER_TAG, failure_reasons))
+        # Imported only for tcp, so a job that never uses it never loads the native extension.
+        transport_choice: Optional["FeatureTransportChoice"] = None
+        if feature_transport is FeatureTransport.TCP:
+            # Any failure here, the import included, is this rank's problem, reported to every rank by the gather.
+            try:
+                from gigl.distributed.utils.native_feature_fetch import (
+                    feature_transport_choice,
+                )
+
+                transport_choice = feature_transport_choice(self.data, self.device)
+            except Exception as error:
+                logger.exception("The tcp feature transport cannot be set up")
+                transport_choice = (
+                    self.data.partition_idx,
+                    self.data.native_neighbor_server_address,
+                    f"the tcp feature transport cannot be set up: {type(error).__name__}: {error}",
+                    None,
+                )
+        gathered = all_gather(
+            (_NATIVE_FEATURE_LOOKUP_GATHER_TAG, failure_reasons, transport_choice)
+        )
         for worker_name, value in gathered.items():
             if not (
                 isinstance(value, tuple)
@@ -1068,6 +1380,59 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         for feature in features.values():
             if feature is not None:
                 feature.native_lookup = True
+        self._set_up_feature_transport(
+            {worker_name: value[2] for worker_name, value in gathered.items()}
+        )
+
+    def _set_up_feature_transport(
+        self, choices_by_worker: dict[str, Optional["FeatureTransportChoice"]]
+    ) -> None:
+        """Checks the feature transport choices of every worker and builds the feature fetch client for ``tcp``.
+
+        Every rank sees the same choices, so every rank takes the same branch and raises the same error.
+
+        Args:
+            choices_by_worker: Per worker, ``None`` for ``rpc``, else its ``feature_transport_choice``.
+
+        Raises:
+            RuntimeError: If the choices differ, or ``tcp`` cannot be used.
+        """
+        names_by_worker: dict[str, str] = {}
+        tcp_choices_by_worker: dict[str, "FeatureTransportChoice"] = {}
+        for worker_name, choice in choices_by_worker.items():
+            if choice is None:
+                names_by_worker[worker_name] = "rpc"
+            else:
+                names_by_worker[worker_name] = "tcp"
+                tcp_choices_by_worker[worker_name] = choice
+        if len(set(names_by_worker.values())) > 1:
+            described: list[str] = []
+            for worker_name, name in names_by_worker.items():
+                described.append(f"{worker_name}: {name}")
+            raise RuntimeError(
+                f"{FEATURE_TRANSPORT_ENV} must be identical on every process; got "
+                + ", ".join(described)
+            )
+        if not tcp_choices_by_worker:
+            return
+        try:
+            from gigl.distributed.utils.native_feature_fetch import (
+                build_feature_fetch_client,
+                resolve_feature_peers,
+            )
+        except ImportError as error:
+            # This rank reported its own problem in the gather; name it here instead of a raw ImportError.
+            raise RuntimeError(
+                f"The tcp feature transport cannot be used: gigl_core failed to import on this rank "
+                f"({type(error).__name__}: {error}); see {FEATURE_TRANSPORT_ENV}"
+            ) from error
+
+        peers = resolve_feature_peers(
+            tcp_choices_by_worker, self.data.partition_idx, self.data.num_partitions
+        )
+        built = build_feature_fetch_client(self.data, peers)
+        if built is not None:
+            self._feature_fetch_client, self._feature_type_index_by_key = built
 
     def _hop_src_ntype(self, etype: Optional[EdgeType]) -> Optional[NodeType]:
         """The node type of a hop's source nodes: the edge type's anchor end for ``edge_dir``, ``None`` if homogeneous."""
@@ -1163,6 +1528,10 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                 )
             return cached_outputs
 
+        stats = self._stats
+        issue_start = 0.0
+        if stats is not None:
+            issue_start = time.perf_counter()
         node_pb_all = self.dist_graph.node_pb
         srcs_by_etype_on_device: dict[Optional[EdgeType], torch.Tensor] = {}
         # The (edge type, ids, orders) of each local lookup, run after the remote requests are sent.
@@ -1198,6 +1567,14 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
 
         # One RPC per remote partition, carrying every edge type routed there.
         rpc_requests = list(requests_by_partition.items())
+        frontier_stats = self._frontier_stats
+        if frontier_stats is not None:
+            for _, requests in rpc_requests:
+                frontier_stats.record_request(sum(ids.numel() for _, ids in requests))
+            frontier_stats.record_round(
+                len(rpc_requests),
+                sum(p_ids.numel() for _, p_ids, _ in local_requests),
+            )
 
         # GLT's callee replies with ``NeighborOutput``s; the native lookup with the tuples of their fields.
         futs: list[
@@ -1230,6 +1607,21 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                     )
                 )
 
+        local_start = 0.0
+        if stats is not None:
+            local_start = time.perf_counter()
+            stats.add("nbr_issue_ms", (local_start - issue_start) * 1e3)
+            stats.add("nbr_rounds", 1)
+            if self._rpc_stats_enabled:
+                stats.add("nbr_rpc_count", len(rpc_requests))
+                stats.add(
+                    "nbr_req_mb",
+                    sum(
+                        payload_bytes([ids for _, ids in requests])
+                        for _, requests in rpc_requests
+                    )
+                    / 2**20,
+                )
         # The local lookups run while the remote requests are in flight.
         local_results: dict[Optional[EdgeType], list[PartialNeighborOutput]] = (
             defaultdict(list)
@@ -1241,6 +1633,11 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                 )
             )
 
+        wait_start = 0.0
+        if stats is not None:
+            wait_start = time.perf_counter()
+            if self._rpc_stats_enabled:
+                stats.add("nbr_local_ms", (wait_start - local_start) * 1e3)
         remote_outputs: dict[tuple[int, Optional[EdgeType]], NeighborOutput] = {}
         if futs:
             res_fut_list = await wrap_torch_future(torch.futures.collect_all(futs))
@@ -1252,7 +1649,13 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                     if self._native_neighbor_lookup:
                         reply = NeighborOutput(*reply)
                     remote_outputs[(pidx, etype)] = reply
+                    if stats is not None and self._rpc_stats_enabled:
+                        stats.add("nbr_reply_mb", payload_bytes(reply) / 2**20)
 
+        stitch_start = 0.0
+        if stats is not None:
+            stitch_start = time.perf_counter()
+            stats.add("nbr_wait_ms", (stitch_start - wait_start) * 1e3)
         results: dict[Optional[EdgeType], NeighborOutput] = {}
         for etype, srcs in srcs_by_etype_on_device.items():
             partition_results = list(local_results[etype])
@@ -1273,6 +1676,8 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                     )
                 )
             results[etype] = self._stitch_sample_results(srcs, partition_results)
+        if stats is not None and self._rpc_stats_enabled:
+            stats.add("nbr_stitch_ms", (time.perf_counter() - stitch_start) * 1e3)
         return results
 
     async def _sample_from_nodes(

@@ -4,6 +4,7 @@ from unittest import mock
 import torch
 from absl.testing import absltest
 
+from gigl.common import UriFactory
 from gigl.common.utils.feature_quantization.lossless_compression import (
     FEATURE_COMPRESSION_ENV,
 )
@@ -18,6 +19,25 @@ from tests.test_assets.test_case import TestCase
 
 
 class BuildStorageDatasetTest(TestCase):
+    def test_storage_build_never_starts_a_native_neighbor_server(self) -> None:
+        with mock.patch(
+            "gigl.distributed.graph_store.storage_utils.build_dataset"
+        ) as build_dataset:
+            with (
+                mock.patch(
+                    "gigl.distributed.graph_store.storage_utils.GbmlConfigPbWrapper"
+                ),
+                mock.patch(
+                    "gigl.distributed.graph_store.storage_utils.convert_pb_to_serialized_graph_metadata"
+                ),
+            ):
+                build_storage_dataset(
+                    UriFactory.create_uri("gs://unused/task_config.yaml"),
+                    sample_edge_direction="out",
+                    tf_record_uri_pattern=".*data.tfrecord$",
+                )
+        self.assertIs(build_dataset.call_args.kwargs["native_neighbor_server"], False)
+
     def setUp(self) -> None:
         # A process group on a free port lets the factory pick free dataset building ports.
         create_test_process_group()

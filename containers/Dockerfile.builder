@@ -19,6 +19,7 @@ RUN apt-get update && apt-get install && apt-get install -y \
     openjdk-11-jdk \
     git \
     cmake \
+    libasio-dev \
     sudo \
     build-essential \
     curl \

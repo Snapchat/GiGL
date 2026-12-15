@@ -30,10 +30,20 @@ from gigl.common.logger import Logger
 from gigl.common.utils.decorator import tf_on_cpu
 from gigl.common.utils.garbage_collection import freeze_gc
 from gigl.common.utils.parse import str_to_bool
-from gigl.distributed.constants import DEFAULT_MASTER_DATA_BUILDING_PORT
+from gigl.distributed.constants import (
+    DEFAULT_MASTER_DATA_BUILDING_PORT,
+    FeatureTransport,
+    NeighborTransport,
+    native_server_feature_budget_bytes,
+    native_server_feature_threads,
+    native_server_write_stall_timeout_seconds,
+    resolve_feature_transport,
+    resolve_ppr_neighbor_transport,
+)
 from gigl.distributed.dist_context import DistributedContext
 from gigl.distributed.dist_dataset import DistDataset
 from gigl.distributed.dist_partitioner import DistPartitioner
+from gigl.distributed.native_neighbor_server import start_native_neighbor_server
 from gigl.distributed.utils import (
     get_free_ports_from_master_node,
     get_internal_ip_from_master_node,
@@ -485,6 +495,7 @@ def build_dataset(
     retain_edge_ids: bool = False,
     excluded_edge_types: Optional[Sequence[EdgeType]] = None,
     process_group_timeout: Optional[datetime.timedelta] = None,
+    native_neighbor_server: Optional[bool] = None,
 ) -> DistDataset:
     """
     Launches a spawned process for building and returning a DistDataset instance provided some
@@ -548,6 +559,10 @@ def build_dataset(
             A process group the caller already initialized keeps its own timeout.
 
             RPC timeouts, such as those of the partitioner, are unaffected.
+        native_neighbor_server (Optional[bool]): Whether to start this machine's native neighbor fetch server in this
+            process once the dataset is built. ``None`` starts it when ``GIGL_PPR_NEIGHBOR_TRANSPORT`` or
+            ``GIGL_FEATURE_TRANSPORT`` is ``tcp``. Graph Store storage builds pass ``False``. The server's address is
+            stored in the returned dataset.
 
     Node and edge feature columns are losslessly compressed unless the ``GIGL_FEATURE_COMPRESSION`` environment variable is
     ``off`` (case-insensitive). ``on`` compresses: every column that is integral on all ranks (for example
@@ -590,6 +605,25 @@ def build_dataset(
         raise ValueError(
             f"process_group_timeout must be positive, got {process_group_timeout}"
         )
+
+    # Resolved first, so that a bad flag fails before the dataset is built. Both flags are resolved before either is
+    # compared, so an invalid one raises even when the other is "tcp".
+    serve_features = False
+    if native_neighbor_server is None:
+        neighbor_transport = resolve_ppr_neighbor_transport()
+        feature_transport = resolve_feature_transport()
+        native_neighbor_server = (
+            neighbor_transport is NeighborTransport.TCP
+            or feature_transport is FeatureTransport.TCP
+        )
+        serve_features = feature_transport is FeatureTransport.TCP
+    elif native_neighbor_server:
+        serve_features = resolve_feature_transport() is FeatureTransport.TCP
+    if native_neighbor_server:
+        # The server reads these when it starts, after the build; resolving them now makes a bad value fail early.
+        native_server_feature_threads()
+        native_server_feature_budget_bytes()
+        native_server_write_stall_timeout_seconds()
 
     if splitter is not None:
         logger.info(f"Received splitter {type(splitter)}.")
@@ -679,6 +713,9 @@ def build_dataset(
     )
 
     output_dataset: DistDataset = output_dict["dataset"]
+
+    if native_neighbor_server:
+        start_native_neighbor_server(output_dataset, serve_features=serve_features)
 
     logger.info(
         f"Dataset Building finished on rank {node_rank} of {node_world_size}, which took {time.time() - dataset_building_start_time:.2f} seconds"

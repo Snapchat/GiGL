@@ -19,8 +19,10 @@ The reference is a power iteration of the kernel's push rather than NetworkX's
 while a terminal node absorbs it.
 """
 
+import os
 from collections import defaultdict
-from typing import Final, Literal
+from typing import Callable, Final, Literal
+from unittest import mock
 
 import torch
 import torch.multiprocessing as mp
@@ -30,6 +32,7 @@ from graphlearn_torch.typing import reverse_edge_type
 from parameterized import param, parameterized
 from torch_geometric.data import HeteroData
 
+from gigl.distributed.constants import PPR_NEIGHBOR_TRANSPORT_ENV
 from gigl.distributed.dist_ablp_neighborloader import DistABLPLoader
 from gigl.distributed.dist_dataset import DistDataset
 from gigl.distributed.dist_ppr_sampler import (
@@ -42,6 +45,9 @@ from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
 from gigl.types.graph import (
     DEFAULT_HOMOGENEOUS_EDGE_TYPE,
     DEFAULT_HOMOGENEOUS_NODE_TYPE,
+)
+from tests.test_assets.distributed.multi_partition_graph import (
+    start_native_neighbor_server_if_tcp,
 )
 from tests.test_assets.distributed.test_dataset import (
     STORY,
@@ -247,6 +253,7 @@ def _run_terminal_hub(_: int, edge_dir: EdgeDirection) -> None:
     dataset = create_heterogeneous_dataset(
         edge_indices=_EDGE_INDICES, edge_dir=edge_dir
     )
+    start_native_neighbor_server_if_tcp(dataset)
     hub_owned_output_edge_types: list[EdgeType] = []
     for edge_type in _EDGE_INDICES:
         if _anchor_node_type(edge_type, edge_dir) == HUB:
@@ -341,6 +348,7 @@ def _run_ablp_loader(_: int) -> None:
         edge_indices=_EDGE_INDICES,
         edge_dir="out",
     )
+    start_native_neighbor_server_if_tcp(dataset)
     train_node_ids = dataset.train_node_ids
     assert isinstance(train_node_ids, dict)
     loader = DistABLPLoader(
@@ -379,6 +387,7 @@ def _run_ablp_loader(_: int) -> None:
 def _run_empty_options_equal_default(_: int) -> None:
     create_test_process_group()
     dataset = create_heterogeneous_dataset(edge_indices=_EDGE_INDICES, edge_dir="out")
+    start_native_neighbor_server_if_tcp(dataset)
     for include_sampled_edges in (False, True):
         default_options = PPRSamplerOptions(
             alpha=_ALPHA,
@@ -421,6 +430,7 @@ def _run_loaders_reject_invalid_filters(_: int) -> None:
     hetero_dataset = create_heterogeneous_dataset(
         edge_indices=_EDGE_INDICES, edge_dir="out"
     )
+    start_native_neighbor_server_if_tcp(hetero_dataset)
     invalid_options: list[tuple[PPRSamplerOptions, str]] = [
         (
             PPRSamplerOptions(
@@ -448,6 +458,7 @@ def _run_loaders_reject_invalid_filters(_: int) -> None:
     homogeneous_dataset = create_homogeneous_dataset(
         edge_index=torch.tensor([[0, 1, 1, 2], [1, 0, 2, 1]])
     )
+    start_native_neighbor_server_if_tcp(homogeneous_dataset)
     for options in (
         PPRSamplerOptions(
             traversal_options=PPRTraversalOptions(
@@ -482,13 +493,15 @@ def _run_loaders_reject_invalid_filters(_: int) -> None:
         supervision_edge_type=DEFAULT_HOMOGENEOUS_EDGE_TYPE,
         edge_dir="out",
     )
+    start_native_neighbor_server_if_tcp(labeled_homogeneous_dataset)
     labeled_train_node_ids = labeled_homogeneous_dataset.train_node_ids
     assert isinstance(labeled_train_node_ids, dict)
     try:
+        input_nodes = labeled_train_node_ids[DEFAULT_HOMOGENEOUS_NODE_TYPE]  # ty: ignore[invalid-argument-type] TODO(ty-torch-keyed-access): fix ty false positives for torch-backed keyed container access.
         DistABLPLoader(
             dataset=labeled_homogeneous_dataset,
             num_neighbors=[],
-            input_nodes=labeled_train_node_ids[DEFAULT_HOMOGENEOUS_NODE_TYPE],  # ty: ignore[invalid-argument-type] TODO(ty-torch-keyed-access): fix ty false positives for torch-backed keyed container access.
+            input_nodes=input_nodes,
             sampler_options=PPRSamplerOptions(
                 traversal_options=PPRTraversalOptions(
                     terminal_node_types=(DEFAULT_HOMOGENEOUS_NODE_TYPE,)
@@ -511,6 +524,7 @@ def _run_loaders_reject_invalid_filters(_: int) -> None:
         edge_indices=_EDGE_INDICES,
         edge_dir="out",
     )
+    start_native_neighbor_server_if_tcp(ablp_dataset)
     ablp_train_node_ids = ablp_dataset.train_node_ids
     assert isinstance(ablp_train_node_ids, dict)
     try:
@@ -532,26 +546,45 @@ def _run_loaders_reject_invalid_filters(_: int) -> None:
     shutdown_rpc()
 
 
+_TRANSPORTS = [param("rpc", transport="rpc"), param("tcp", transport="tcp")]
+
+
+def _spawn_on_transport(transport: str, fn: Callable[..., None], args: tuple) -> None:
+    """Runs ``fn`` in a spawned process with ``GIGL_PPR_NEIGHBOR_TRANSPORT`` set to ``transport``."""
+    with mock.patch.dict(os.environ, {PPR_NEIGHBOR_TRANSPORT_ENV: transport}):
+        mp.spawn(fn=fn, args=args)
+
+
 class DistPPRTraversalFiltersTest(TestCase):
     def tearDown(self) -> None:
         if torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
         super().tearDown()
 
-    @parameterized.expand([param("edge_dir_out", "out"), param("edge_dir_in", "in")])
+    @parameterized.expand(
+        [
+            param("edge_dir_out_rpc", "out", "rpc"),
+            param("edge_dir_out_tcp", "out", "tcp"),
+            param("edge_dir_in_rpc", "in", "rpc"),
+            param("edge_dir_in_tcp", "in", "tcp"),
+        ]
+    )
     def test_terminal_hub_neighbor_loader(
-        self, _: str, edge_dir: EdgeDirection
+        self, _: str, edge_dir: EdgeDirection, transport: str
     ) -> None:
-        mp.spawn(fn=_run_terminal_hub, args=(edge_dir,))
+        _spawn_on_transport(transport, _run_terminal_hub, (edge_dir,))
 
-    def test_ablp_loader(self) -> None:
-        mp.spawn(fn=_run_ablp_loader)
+    @parameterized.expand(_TRANSPORTS)
+    def test_ablp_loader(self, _: str, transport: str) -> None:
+        _spawn_on_transport(transport, _run_ablp_loader, ())
 
-    def test_empty_options_equal_default(self) -> None:
-        mp.spawn(fn=_run_empty_options_equal_default)
+    @parameterized.expand(_TRANSPORTS)
+    def test_empty_options_equal_default(self, _: str, transport: str) -> None:
+        _spawn_on_transport(transport, _run_empty_options_equal_default, ())
 
-    def test_loaders_reject_invalid_filters(self) -> None:
-        mp.spawn(fn=_run_loaders_reject_invalid_filters)
+    @parameterized.expand(_TRANSPORTS)
+    def test_loaders_reject_invalid_filters(self, _: str, transport: str) -> None:
+        _spawn_on_transport(transport, _run_loaders_reject_invalid_filters, ())
 
     def test_validate_terminal_node_types(self) -> None:
         graph_edge_types = list(_EDGE_INDICES.keys())

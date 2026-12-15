@@ -11,8 +11,14 @@ from gigl.common.data.load_torch_tensors import SerializedGraphMetadata
 from gigl.common.utils.feature_quantization.lossless_compression import (
     FEATURE_COMPRESSION_ENV,
 )
+from gigl.distributed.constants import (
+    FEATURE_TRANSPORT_ENV,
+    NATIVE_SERVER_FEATURE_THREADS_ENV,
+    PPR_NEIGHBOR_TRANSPORT_ENV,
+)
 from gigl.distributed.dataset_factory import (
     _exclude_edge_types,
+    build_dataset,
     build_dataset_from_task_config_uri,
 )
 from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
@@ -35,6 +41,149 @@ class TestDatasetFactory(TestCase):
     def tearDown(self) -> None:
         if torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
+
+    def test_build_dataset_starts_the_server_only_when_asked(self) -> None:
+        fake_dataset = mock.Mock()
+        manager_dict = {"dataset": fake_dataset}
+        metadata = mock.Mock()
+        for transport, native_neighbor_server, should_start in [
+            ("tcp", None, True),
+            (None, None, False),
+            ("tcp", False, False),
+        ]:
+            with mock.patch.dict(os.environ):
+                os.environ.pop(PPR_NEIGHBOR_TRANSPORT_ENV, None)
+                os.environ.pop(FEATURE_TRANSPORT_ENV, None)
+                if transport is not None:
+                    os.environ[PPR_NEIGHBOR_TRANSPORT_ENV] = transport
+                with (
+                    mock.patch("gigl.distributed.dataset_factory.mp.spawn"),
+                    mock.patch(
+                        "gigl.distributed.dataset_factory.mp.Manager"
+                    ) as manager,
+                    mock.patch(
+                        "gigl.distributed.dataset_factory.start_native_neighbor_server"
+                    ) as start_server,
+                ):
+                    manager.return_value.__enter__.return_value.dict.return_value = (
+                        manager_dict
+                    )
+                    manager.return_value.dict.return_value = manager_dict
+                    result = build_dataset(
+                        serialized_graph_metadata=metadata,
+                        sample_edge_direction="out",
+                        native_neighbor_server=native_neighbor_server,
+                    )
+                self.assertIs(result, fake_dataset)
+                if should_start:
+                    start_server.assert_called_once()
+                    self.assertIs(start_server.call_args.args[0], fake_dataset)
+                else:
+                    start_server.assert_not_called()
+
+    def test_build_dataset_starts_the_server_for_either_flag(self) -> None:
+        fake_dataset = mock.Mock()
+        manager_dict = {"dataset": fake_dataset}
+        for neighbor_transport, feature_transport, should_start, serves_features in [
+            (None, "tcp", True, True),
+            ("tcp", None, True, False),
+            ("tcp", "rpc", True, False),
+            ("tcp", "tcp", True, True),
+            (None, None, False, False),
+            (None, "rpc", False, False),
+        ]:
+            with mock.patch.dict(os.environ):
+                os.environ.pop(PPR_NEIGHBOR_TRANSPORT_ENV, None)
+                os.environ.pop(FEATURE_TRANSPORT_ENV, None)
+                if neighbor_transport is not None:
+                    os.environ[PPR_NEIGHBOR_TRANSPORT_ENV] = neighbor_transport
+                if feature_transport is not None:
+                    os.environ[FEATURE_TRANSPORT_ENV] = feature_transport
+                with (
+                    mock.patch("gigl.distributed.dataset_factory.mp.spawn"),
+                    mock.patch(
+                        "gigl.distributed.dataset_factory.mp.Manager"
+                    ) as manager,
+                    mock.patch(
+                        "gigl.distributed.dataset_factory.start_native_neighbor_server"
+                    ) as start_server,
+                ):
+                    manager.return_value.dict.return_value = manager_dict
+                    build_dataset(
+                        serialized_graph_metadata=mock.Mock(),
+                        sample_edge_direction="out",
+                    )
+                if should_start:
+                    start_server.assert_called_once()
+                    self.assertIs(start_server.call_args.args[0], fake_dataset)
+                    self.assertEqual(
+                        start_server.call_args.kwargs["serve_features"],
+                        serves_features,
+                    )
+                else:
+                    start_server.assert_not_called()
+
+    def test_build_dataset_rejects_a_bad_feature_transport_before_building_anything(
+        self,
+    ) -> None:
+        with (
+            mock.patch.dict(os.environ, {FEATURE_TRANSPORT_ENV: "native"}),
+            mock.patch("gigl.distributed.dataset_factory.mp.spawn") as spawn,
+        ):
+            with self.assertRaises(ValueError):
+                build_dataset(
+                    serialized_graph_metadata=mock.Mock(),
+                    sample_edge_direction="out",
+                )
+            spawn.assert_not_called()
+
+    def test_build_dataset_rejects_a_bad_feature_transport_even_when_the_neighbor_flag_is_tcp(
+        self,
+    ) -> None:
+        with (
+            mock.patch.dict(
+                os.environ,
+                {PPR_NEIGHBOR_TRANSPORT_ENV: "tcp", FEATURE_TRANSPORT_ENV: "native"},
+            ),
+            mock.patch("gigl.distributed.dataset_factory.mp.spawn") as spawn,
+        ):
+            with self.assertRaises(ValueError):
+                build_dataset(
+                    serialized_graph_metadata=mock.Mock(),
+                    sample_edge_direction="out",
+                )
+            spawn.assert_not_called()
+
+    def test_build_dataset_rejects_a_bad_server_setting_before_building_anything(
+        self,
+    ) -> None:
+        with (
+            mock.patch.dict(
+                os.environ,
+                {FEATURE_TRANSPORT_ENV: "tcp", NATIVE_SERVER_FEATURE_THREADS_ENV: "0"},
+            ),
+            mock.patch("gigl.distributed.dataset_factory.mp.spawn") as spawn,
+        ):
+            with self.assertRaises(ValueError):
+                build_dataset(
+                    serialized_graph_metadata=mock.Mock(),
+                    sample_edge_direction="out",
+                )
+            spawn.assert_not_called()
+
+    def test_build_dataset_rejects_a_bad_transport_before_building_anything(
+        self,
+    ) -> None:
+        with (
+            mock.patch.dict(os.environ, {PPR_NEIGHBOR_TRANSPORT_ENV: "native_tcp"}),
+            mock.patch("gigl.distributed.dataset_factory.mp.spawn") as spawn,
+        ):
+            with self.assertRaises(ValueError):
+                build_dataset(
+                    serialized_graph_metadata=mock.Mock(),
+                    sample_edge_direction="out",
+                )
+            spawn.assert_not_called()
 
     @parameterized.expand(
         [

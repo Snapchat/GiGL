@@ -1,0 +1,90 @@
+// Small helpers shared by the neighbor and feature fetch clients and the server: error text, a descriptor owner, and
+// the socket options every transport socket gets.
+
+#pragma once
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <asio.hpp>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace gigl::transport {
+
+// The name of a wire error code, for messages.
+std::string errorCodeName(uint32_t errorCode);
+
+// The text of a network error, with the hints that apply to a peer that closed or reset the connection.
+std::string describeNetworkError(const asio::error_code& error);
+
+// `seconds` with three significant digits.
+std::string formatSeconds(double seconds);
+
+// Owns any file descriptor and closes it in the destructor.
+class FileDescriptor {
+public:
+    explicit FileDescriptor(int descriptor) : _descriptor(descriptor) {}
+    ~FileDescriptor() {
+        if (_descriptor >= 0) {
+            ::close(_descriptor);
+        }
+    }
+    FileDescriptor(const FileDescriptor&) = delete;
+    FileDescriptor& operator=(const FileDescriptor&) = delete;
+    [[nodiscard]] int get() const {
+        return _descriptor;
+    }
+
+private:
+    int _descriptor;
+};
+
+// The bytes of one outgoing frame, owned until the frame has been written. It holds either a frame that was encoded
+// into a std::vector (taken over without a copy: moving a vector keeps its heap block, so data() is the vector's own
+// data pointer) or a block that is allocated without being zero-filled, for a caller that writes every byte itself.
+class SendBuffer {
+public:
+    // Takes over `frame`'s bytes.
+    explicit SendBuffer(std::vector<uint8_t>&& frame)
+        : _vector(std::move(frame)), _data(_vector.data()), _size(_vector.size()) {}
+
+    // Allocates `size` bytes that are NOT zero-filled; the caller must write all of them before the buffer is sent.
+    explicit SendBuffer(size_t size) : _block(new uint8_t[size]), _data(_block.get()), _size(size) {}
+
+    SendBuffer(const SendBuffer&) = delete;
+    SendBuffer& operator=(const SendBuffer&) = delete;
+
+    [[nodiscard]] const uint8_t* data() const {
+        return _data;
+    }
+    [[nodiscard]] uint8_t* mutableData() {
+        return _block.get();
+    }
+    [[nodiscard]] size_t size() const {
+        return _size;
+    }
+
+private:
+    std::vector<uint8_t> _vector;
+    std::unique_ptr<uint8_t[]> _block;
+    const uint8_t* _data;
+    size_t _size;
+};
+
+// Sets close-on-exec and TCP_NODELAY. Failures are ignored: the socket still works without them.
+template<typename SocketType>
+void setCloseOnExecAndNoDelay(SocketType& socket) {
+    const int descriptor = socket.native_handle();
+    const int flags = ::fcntl(descriptor, F_GETFD);
+    if (flags >= 0) {
+        ::fcntl(descriptor, F_SETFD, flags | FD_CLOEXEC);
+    }
+    asio::error_code ignored;
+    socket.set_option(asio::ip::tcp::no_delay(/*v=*/true), ignored);
+}
+
+} // namespace gigl::transport
