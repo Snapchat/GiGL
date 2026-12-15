@@ -32,6 +32,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- The Spark 3.5 subgraph sampler and split generator create their Dataproc clusters on image `2.3.39-ubuntu22`
+  (Dataproc 2.3) instead of `2.2.85-ubuntu22` (Dataproc 2.2). Both releases run Spark 3.5; the Spark 3.1 path stays on
+  `2.0.47-ubuntu18`.
 - The CPU and CUDA images use jemalloc (`LD_PRELOAD` of the distro `libjemalloc2`, `MALLOC_CONF=background_thread:true`)
   instead of glibc malloc, so GLT sampler worker processes return freed memory to the OS rather than growing for the
   whole job. Set `LD_PRELOAD=` (empty) in the container environment to go back to glibc malloc. The Dataflow image is
