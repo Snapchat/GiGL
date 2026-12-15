@@ -1,3 +1,5 @@
+import hashlib
+import os
 from typing import Any, Optional
 from unittest.mock import MagicMock, patch
 
@@ -9,12 +11,17 @@ from graphlearn_torch.typing import NodeType
 from parameterized import parameterized
 
 from gigl.distributed.constants import HOT_FEATURE_ROWS_ENV
+from gigl.distributed.dataset_factory import build_dataset_from_task_config_uri
 from gigl.distributed.utils import get_free_ports, hot_feature_rows
 from gigl.distributed.utils.hot_feature_rows import (
     HotFeatureRows,
     _check_shared_memory,
     agree_on_outcome,
     build_hot_feature_rows,
+)
+from gigl.src.mocking.lib.versioning import get_mocked_dataset_artifact_metadata
+from gigl.src.mocking.mocking_assets.mocked_datasets_for_pipeline_tests import (
+    CORA_USER_DEFINED_NODE_ANCHOR_MOCKED_DATASET_INFO,
 )
 from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE
 from tests.test_assets.test_case import TestCase
@@ -534,6 +541,78 @@ class SharedMemoryCheckTest(TestCase):
         ):
             with self.assertRaises(RuntimeError):
                 _check_shared_memory({_TYPE: torch.arange(100)}, {_TYPE: self._store()})
+
+
+def _build_dataset_worker(
+    rank: int, port: int, task_config_uri: Any, results: Any
+) -> None:
+    """Runs the real build_dataset on two ranks with the setting on, and checks this rank's rows against its store."""
+    import datetime
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=300),
+    )
+    outcome: dict[str, Any] = {"error": None}
+    try:
+        with patch.dict(
+            os.environ, {HOT_FEATURE_ROWS_ENV: f"{DEFAULT_HOMOGENEOUS_NODE_TYPE}=40"}
+        ):
+            dataset = build_dataset_from_task_config_uri(
+                task_config_uri,
+                is_inference=True,
+                _tfrecord_uri_pattern=".*data.tfrecord$",
+            )
+        hot = dataset.hot_feature_rows
+        assert hot is not None
+        rows = hot[DEFAULT_HOMOGENEOUS_NODE_TYPE]
+        stores = hot_feature_rows._stores_by_type(dataset)
+        book = hot_feature_rows._node_book(dataset, DEFAULT_HOMOGENEOUS_NODE_TYPE)
+        owned = torch.nonzero(book[rows.ids] == rank).flatten()
+        outcome["own_rows_match_the_store"] = bool(
+            torch.equal(
+                rows.rows[owned],
+                stores[DEFAULT_HOMOGENEOUS_NODE_TYPE].cpu_get(rows.ids[owned]),
+            )
+        )
+        outcome["owned"] = owned.numel()
+        outcome["count"] = rows.ids.numel()
+        outcome["digest"] = hot_feature_rows.hot_ids_digest(rows.ids)
+        outcome["rows_digest"] = hashlib.sha256(rows.rows.numpy().tobytes()).hexdigest()
+        outcome["shared"] = bool(rows.ids.is_shared() and rows.rows.is_shared())
+        outcome["group_alive"] = dist.is_initialized()
+    except Exception as error:
+        outcome["error"] = f"{type(error).__name__}: {error}"
+    results[rank] = outcome
+    if dist.is_initialized():
+        dist.destroy_process_group()
+
+
+class RealBuildDatasetTest(TestCase):
+    def test_build_dataset_keeps_the_owners_served_rows_on_every_rank(self) -> None:
+        task_config_uri = get_mocked_dataset_artifact_metadata()[
+            CORA_USER_DEFINED_NODE_ANCHOR_MOCKED_DATASET_INFO.name
+        ].frozen_gbml_config_uri
+        port = get_free_ports(1)[0]
+        with mp.Manager() as manager:
+            results = manager.dict()
+            mp.spawn(
+                _build_dataset_worker, args=(port, task_config_uri, results), nprocs=2
+            )
+            outcomes = dict(results)
+        for outcome in outcomes.values():
+            self.assertIsNone(outcome["error"])
+            self.assertTrue(outcome["own_rows_match_the_store"])
+            self.assertTrue(outcome["shared"])
+            self.assertEqual(outcome["count"], 40)
+        self.assertGreater(outcomes[0]["owned"] + outcomes[1]["owned"], 0)
+        self.assertEqual(outcomes[0]["owned"] + outcomes[1]["owned"], 40)
+        # Every rank holds the same ids and the same bytes, so every row equals its owner's served row.
+        self.assertEqual(outcomes[0]["digest"], outcomes[1]["digest"])
+        self.assertEqual(outcomes[0]["rows_digest"], outcomes[1]["rows_digest"])
 
 
 if __name__ == "__main__":
