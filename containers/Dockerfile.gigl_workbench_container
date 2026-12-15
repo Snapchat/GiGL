@@ -24,6 +24,11 @@ RUN rm -rf "/opt/micromamba/envs/${ENVIRONMENT_NAME}/share/jupyter/kernels/pytho
 # Point `conda` to `micromamba` as our install scripts still use conda
 RUN ln -s /opt/micromamba/bin/micromamba /usr/local/bin/conda
 
+# gigl-core's C++ build needs the Asio headers.
+RUN apt-get update && apt-get install -y --no-install-recommends libasio-dev \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /home/jupyter/gigl
 COPY . .
 RUN make install_deps
