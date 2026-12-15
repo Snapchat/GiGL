@@ -7,6 +7,7 @@ from typing import Literal, Optional, cast
 import torch
 import torch.nn as nn
 from absl.testing import absltest
+from parameterized import param, parameterized
 from torch_geometric.data import HeteroData
 
 from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
@@ -19,6 +20,7 @@ from gigl.transforms.graph_transformer import (
     lookup_csr_values_without_host_sync,
     tensors_to_graph_transformer_input,
 )
+from gigl.types.graph import PPR_RELATION
 from tests.test_assets.test_case import TestCase
 
 
@@ -83,21 +85,21 @@ def create_ppr_sequence_hetero_data() -> HeteroData:
     data["user"].x = torch.tensor([[10.0, 0.0], [11.0, 0.0]])
     data["item"].x = torch.tensor([[0.0, 20.0], [0.0, 21.0]])
 
-    data["user", "ppr", "item"].edge_index = torch.tensor(
+    data["user", PPR_RELATION, "item"].edge_index = torch.tensor(
         [
             [0, 0, 1],
             [1, 0, 0],
         ]
     )
-    data["user", "ppr", "item"].edge_attr = torch.tensor([0.9, 0.6, 0.8])
+    data["user", PPR_RELATION, "item"].edge_attr = torch.tensor([0.9, 0.6, 0.8])
 
-    data["user", "ppr", "user"].edge_index = torch.tensor(
+    data["user", PPR_RELATION, "user"].edge_index = torch.tensor(
         [
             [0, 1],
             [1, 0],
         ]
     )
-    data["user", "ppr", "user"].edge_attr = torch.tensor([0.4, 0.3])
+    data["user", PPR_RELATION, "user"].edge_attr = torch.tensor([0.4, 0.3])
 
     homo_data = data.to_homogeneous()
     node_type_order = list(getattr(homo_data, "_node_type_names", data.node_types))
@@ -892,8 +894,8 @@ class TestHeteroToGraphTransformerInput(TestCase):
         data["extra"].x = torch.zeros((3, 2))
         data["user"].x = torch.tensor([[1.0, 0.0], [2.0, 0.0]])
         data["item"].x = torch.tensor([[0.0, 3.0], [0.0, 4.0]])
-        data["user", "ppr", "item"].edge_index = torch.tensor([[0], [1]])
-        data["user", "ppr", "item"].edge_attr = torch.tensor([0.9])
+        data["user", PPR_RELATION, "item"].edge_index = torch.tensor([[0], [1]])
+        data["user", PPR_RELATION, "item"].edge_attr = torch.tensor([0.9])
 
         sequences, valid_mask, _ = heterodata_to_graph_transformer_input(
             data=data,
@@ -915,10 +917,12 @@ class TestHeteroToGraphTransformerInput(TestCase):
         # the ppr_relation_features token input, aligned to descending-weight
         # order.
         data = create_ppr_sequence_hetero_data()
-        data["user", "ppr", "item"].edge_attr = torch.tensor(
+        data["user", PPR_RELATION, "item"].edge_attr = torch.tensor(
             [[0.9, 0.91], [0.6, 0.61], [0.8, 0.81]]
         )
-        data["user", "ppr", "user"].edge_attr = torch.tensor([[0.4, 0.41], [0.3, 0.31]])
+        data["user", PPR_RELATION, "user"].edge_attr = torch.tensor(
+            [[0.4, 0.41], [0.3, 0.31]]
+        )
 
         _, _, sequence_auxiliary_data = heterodata_to_graph_transformer_input(
             data=data,
@@ -1543,11 +1547,13 @@ class TestPprRelationExpandedSourceFilter(TestCase):
         # 0 = anchor A, 1 = shared neighbour n (A expanded), 2 = positive P (top-up).
         data["user"].x = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
         # A's PPR neighbourhood: A->n (0.9), A->P (0.6) -> sequence [A@0, n@1, P@2].
-        data["user", "ppr", "user"].edge_index = torch.tensor([[0, 0], [1, 2]])
-        data["user", "ppr", "user"].edge_attr = torch.tensor([0.9, 0.6])
+        data["user", PPR_RELATION, "user"].edge_index = torch.tensor([[0, 0], [1, 2]])
+        data["user", PPR_RELATION, "user"].edge_attr = torch.tensor([0.9, 0.6])
         if with_expanded_flag:
             # n is finalized/expanded by A's push; P entered via residual top-up.
-            data["user", "ppr", "user"].ppr_is_expanded = torch.tensor([True, False])
+            data["user", PPR_RELATION, "user"].ppr_is_expanded = torch.tensor(
+                [True, False]
+            )
         # Sampled relation edges in collated [neighbour, owner] orientation
         # (edge_index[0]=neighbour/source, edge_index[1]=owner/target):
         #   column 0 (n -> P): owner P, from P's row -- A never expanded P (leak).
@@ -1584,7 +1590,7 @@ class TestPprRelationExpandedSourceFilter(TestCase):
 
     def test_expanded_token_mask_built_only_when_requested(self) -> None:
         data, _ = self._build(with_expanded_flag=True)
-        ppr_edge_type = ("user", "ppr", "user")
+        ppr_edge_type = ("user", PPR_RELATION, "user")
 
         def build(return_expanded_token_mask: bool) -> Optional[torch.Tensor]:
             return build_ppr_sequence_grids(
@@ -1618,10 +1624,10 @@ class TestPprRelationExpandedSourceFilter(TestCase):
         r1 = EdgeType(user, Relation("r1"), user)  # covered by channel 1 only
         data = HeteroData()
         data["user"].x = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
-        data["user", "ppr", "user"].edge_index = torch.tensor([[0, 0], [1, 2]])
-        data["user", "ppr", "user"].edge_attr = torch.tensor([0.9, 0.6])
+        data["user", PPR_RELATION, "user"].edge_index = torch.tensor([[0, 0], [1, 2]])
+        data["user", PPR_RELATION, "user"].edge_attr = torch.tensor([0.9, 0.6])
         # Channel bitmask: n pushed in channel 0 (0b01); P not pushed by A (0b00).
-        data["user", "ppr", "user"].ppr_is_expanded = torch.tensor([1, 0])
+        data["user", PPR_RELATION, "user"].ppr_is_expanded = torch.tensor([1, 0])
         # Both relation edges have owner n (edge_index[1] = 1), neighbour A.
         data[r0.tuple_repr()].edge_index = torch.tensor([[0], [1]])
         data[r1.tuple_repr()].edge_index = torch.tensor([[0], [1]])
@@ -1643,6 +1649,153 @@ class TestPprRelationExpandedSourceFilter(TestCase):
         # owner n at query@1; r0 is relation_idx 0, r1 is relation_idx 1.
         self.assertIn((0, 1, 0, 0), coords)  # r0 kept: n pushed in channel 0
         self.assertNotIn((0, 1, 0, 1), coords)  # r1 dropped: n not pushed in channel 1
+
+
+_PPR_PRODUCT: NodeType = NodeType("p")
+_PPR_INTEREST: NodeType = NodeType("i")
+_PRODUCT_TO_PRODUCT_PPR: EdgeType = EdgeType(_PPR_PRODUCT, PPR_RELATION, _PPR_PRODUCT)
+_PRODUCT_TO_INTEREST_PPR: EdgeType = EdgeType(_PPR_PRODUCT, PPR_RELATION, _PPR_INTEREST)
+
+
+class TestPprSequenceGridsCanonicalOrder(TestCase):
+    """Tied PPR tokens are ordered by destination node type, then sampler edge order.
+
+    The seed ``p:7`` has one stronger neighbour ``p:1`` and four tied neighbours,
+    ``p:{3, 9}`` and ``i:{2, 5}``. Each edge type's edges are listed in the PPR
+    kernel's emission order (score desc, global id asc). Batch A inserts the edge
+    types as ``(p, i)`` with one local numbering; batch B inserts ``(i, p)`` with
+    shuffled local ids.
+    """
+
+    _ANCHOR_GLOBAL_ID: int = 7
+    # Destination global ids and PPR weights of the seed's edges, per edge type,
+    # in the kernel's emission order.
+    _EDGES: dict[EdgeType, tuple[list[int], list[float]]] = {
+        _PRODUCT_TO_PRODUCT_PPR: ([1, 3, 9], [0.5, 0.25, 0.25]),
+        _PRODUCT_TO_INTEREST_PPR: ([2, 5], [0.25, 0.25]),
+    }
+    # Destinations the seed expanded; every other edge carries a 0 flag.
+    _EXPANDED: set[tuple[str, int]] = {("p", 9), ("i", 5)}
+
+    def _build_grids(
+        self,
+        edge_type_order: list[EdgeType],
+        product_global_ids: list[int],
+        interest_global_ids: list[int],
+        max_seq_len: int,
+    ) -> tuple[list[tuple[str, int]], dict[tuple[str, int], int]]:
+        """Returns the seed's tokens and each token's expanded flag."""
+        global_ids_by_node_type: dict[NodeType, list[int]] = {
+            _PPR_PRODUCT: product_global_ids,
+            _PPR_INTEREST: interest_global_ids,
+        }
+        local_ids_by_node_type: dict[NodeType, dict[int, int]] = {}
+        for node_type, global_ids in global_ids_by_node_type.items():
+            local_ids: dict[int, int] = {}
+            for local_id, global_id in enumerate(global_ids):
+                local_ids[global_id] = local_id
+            local_ids_by_node_type[node_type] = local_ids
+        anchor_local_id = local_ids_by_node_type[_PPR_PRODUCT][self._ANCHOR_GLOBAL_ID]
+        edge_index_dict: dict[EdgeType, torch.Tensor] = {}
+        edge_attr_dict: dict[EdgeType, torch.Tensor] = {}
+        ppr_is_expanded_dict: dict[EdgeType, torch.Tensor] = {}
+        for edge_type in edge_type_order:
+            destination_global_ids, weights = self._EDGES[edge_type]
+            destination_local_ids: list[int] = []
+            expanded_flags: list[bool] = []
+            for global_id in destination_global_ids:
+                destination_local_ids.append(
+                    local_ids_by_node_type[edge_type[2]][global_id]
+                )
+                expanded_flags.append((str(edge_type[2]), global_id) in self._EXPANDED)
+            edge_index_dict[edge_type] = torch.tensor(
+                [[anchor_local_id] * len(destination_local_ids), destination_local_ids]
+            )
+            edge_attr_dict[edge_type] = torch.tensor(weights).unsqueeze(1)
+            ppr_is_expanded_dict[edge_type] = torch.tensor(expanded_flags)
+        node_type_offsets: dict[NodeType, int] = {}
+        token_names: list[tuple[str, int]] = []
+        for node_type in (_PPR_PRODUCT, _PPR_INTEREST):
+            node_type_offsets[node_type] = len(token_names)
+            for global_id in global_ids_by_node_type[node_type]:
+                token_names.append((str(node_type), global_id))
+        grids = build_ppr_sequence_grids(
+            edge_index_dict=edge_index_dict,
+            edge_attr_dict=edge_attr_dict,
+            ppr_is_expanded_dict=ppr_is_expanded_dict,
+            node_type_offsets=node_type_offsets,
+            anchor_indices=torch.tensor(
+                [node_type_offsets[_PPR_PRODUCT] + anchor_local_id]
+            ),
+            num_nodes=len(token_names),
+            max_seq_len=max_seq_len,
+            include_anchor_first=True,
+            device=torch.device("cpu"),
+            return_edge_weights=False,
+            return_relation_features=False,
+            return_expanded_token_mask=True,
+        )
+        assert grids.expanded_token_mask is not None
+        valid = grids.valid_mask[0]
+        tokens = [token_names[i] for i in grids.node_index[0][valid].tolist()]
+        flags = grids.expanded_token_mask[0][valid].tolist()
+        return tokens, dict(zip(tokens, flags))
+
+    @parameterized.expand(
+        [param("cut_inside_ties", max_seq_len=4), param("all", max_seq_len=8)]
+    )
+    def test_grids_ignore_edge_type_order_and_local_numbering(
+        self, _name: str, max_seq_len: int
+    ) -> None:
+        tokens_a, flags_a = self._build_grids(
+            [_PRODUCT_TO_PRODUCT_PPR, _PRODUCT_TO_INTEREST_PPR],
+            product_global_ids=[7, 1, 3, 9],
+            interest_global_ids=[2, 5],
+            max_seq_len=max_seq_len,
+        )
+        tokens_b, flags_b = self._build_grids(
+            [_PRODUCT_TO_INTEREST_PPR, _PRODUCT_TO_PRODUCT_PPR],
+            product_global_ids=[9, 3, 7, 1],
+            interest_global_ids=[5, 2],
+            max_seq_len=max_seq_len,
+        )
+        self.assertEqual(tokens_a, tokens_b)
+        # Weight desc, then node type name ("i" < "p"), then sampler edge order.
+        expected = [("p", 7), ("p", 1), ("i", 2), ("i", 5), ("p", 3), ("p", 9)]
+        self.assertEqual(tokens_a, expected[: min(max_seq_len, len(expected))])
+        # The expanded flags stay with their edges.
+        self.assertEqual(flags_a, flags_b)
+        for token, flag in flags_a.items():
+            if token == ("p", self._ANCHOR_GLOBAL_ID):
+                self.assertEqual(flag, -1)
+            else:
+                self.assertEqual(flag, int(token in self._EXPANDED), token)
+
+    def test_grids_unchanged_without_ties(self) -> None:
+        grids = build_ppr_sequence_grids(
+            edge_index_dict={
+                _PRODUCT_TO_INTEREST_PPR: torch.tensor([[0], [0]]),
+                _PRODUCT_TO_PRODUCT_PPR: torch.tensor([[0, 0], [2, 1]]),
+            },
+            edge_attr_dict={
+                _PRODUCT_TO_INTEREST_PPR: torch.tensor([[0.2]]),
+                _PRODUCT_TO_PRODUCT_PPR: torch.tensor([[0.1], [0.4]]),
+            },
+            ppr_is_expanded_dict={},
+            node_type_offsets={_PPR_PRODUCT: 0, _PPR_INTEREST: 3},
+            anchor_indices=torch.tensor([0]),
+            num_nodes=4,
+            max_seq_len=4,
+            include_anchor_first=True,
+            device=torch.device("cpu"),
+            return_edge_weights=False,
+            return_relation_features=False,
+            return_expanded_token_mask=False,
+        )
+        token_names = [("p", 7), ("p", 1), ("p", 3), ("i", 5)]
+        valid = grids.valid_mask[0]
+        tokens = [token_names[i] for i in grids.node_index[0][valid].tolist()]
+        self.assertEqual(tokens, [("p", 7), ("p", 1), ("i", 5), ("p", 3)])
 
 
 if __name__ == "__main__":
