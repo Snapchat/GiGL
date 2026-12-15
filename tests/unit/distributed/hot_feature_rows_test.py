@@ -47,6 +47,25 @@ class SelectHotIdsTest(TestCase):
                 self.assertEqual(select_hot_ids(in_degree, count).tolist(), expected)
 
 
+class SelectHotIdsTiesTest(TestCase):
+    def test_many_ties_at_the_threshold_across_chunk_boundaries(self) -> None:
+        # 5 nodes above the threshold, then 995 nodes tied at it: the lowest tied ids fill the rest of the count.
+        in_degree = torch.ones(1000, dtype=torch.int32)
+        in_degree[[3, 400, 401, 750, 999]] = 9
+        for chunk in (7, 64, 1000):
+            with patch.object(hot_feature_rows, "_SELECTION_CHUNK", chunk):
+                selected = select_hot_ids(in_degree, 300)
+            tied = [node for node in range(1000) if node not in (3, 400, 401, 750, 999)]
+            expected = sorted([3, 400, 401, 750, 999] + tied[:295])
+            self.assertEqual(selected.tolist(), expected)
+            self.assertEqual(selected.dtype, torch.int64)
+
+    def test_threshold_at_the_extreme_values(self) -> None:
+        in_degree = torch.tensor([0, 2**31 - 1, 2**31 - 1, 0], dtype=torch.int32)
+        self.assertEqual(select_hot_ids(in_degree, 1).tolist(), [1])
+        self.assertEqual(select_hot_ids(in_degree, 3).tolist(), [0, 1, 2])
+
+
 class SelectHotIdsValidationTest(TestCase):
     def test_count_below_one_raises(self) -> None:
         for count in (0, -1):

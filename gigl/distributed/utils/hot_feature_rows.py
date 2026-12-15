@@ -72,23 +72,43 @@ class HotFeatureRows:
     rows: UInt8[torch.Tensor, "num_hot row_bytes"]
 
 
+def _count_at_least(values: torch.Tensor, threshold: int) -> int:
+    """How many entries of ``values`` are at least ``threshold``, counted a chunk at a time."""
+    total = 0
+    for start in range(0, values.numel(), _SELECTION_CHUNK):
+        total += int((values[start : start + _SELECTION_CHUNK] >= threshold).sum())
+    return total
+
+
+def _count_above(values: torch.Tensor, threshold: int) -> int:
+    """How many entries of ``values`` are above ``threshold``, counted a chunk at a time."""
+    total = 0
+    for start in range(0, values.numel(), _SELECTION_CHUNK):
+        total += int((values[start : start + _SELECTION_CHUNK] > threshold).sum())
+    return total
+
+
 def _kth_largest(values: torch.Tensor, count: int) -> int:
-    """The ``count``-th largest entry of a 1-D integer tensor, found a chunk at a time.
+    """The ``count``-th largest entry of a 1-D integer tensor, found by bisection on the value.
+
+    Every step counts entries a chunk at a time, so beyond the tensor itself it holds only one chunk of booleans.
 
     Args:
         values: A 1-D tensor with at least ``count`` entries.
         count: A rank, at least 1.
 
     Returns:
-        The entry that has ``count - 1`` entries above it in a descending sort.
+        The largest value that at least ``count`` entries reach.
     """
-    best = torch.empty(0, dtype=values.dtype)
-    for start in range(0, values.numel(), _SELECTION_CHUNK):
-        chunk = values[start : start + _SELECTION_CHUNK]
-        chunk_best = chunk.topk(min(count, chunk.numel())).values
-        merged = torch.cat([best, chunk_best])
-        best = merged.topk(min(count, merged.numel())).values
-    return int(best[count - 1])
+    low = int(values.min())
+    high = int(values.max())
+    while low < high:
+        middle = (low + high + 1) // 2
+        if _count_at_least(values, middle) >= count:
+            low = middle
+        else:
+            high = middle - 1
+    return low
 
 
 def select_hot_ids(in_degree: torch.Tensor, count: Optional[int]) -> torch.Tensor:
@@ -115,25 +135,19 @@ def select_hot_ids(in_degree: torch.Tensor, count: Optional[int]) -> torch.Tenso
     if count is None or count >= total:
         return torch.arange(total, dtype=torch.int64)
     threshold = _kth_largest(in_degree, count)
-    above_count = 0
-    for start in range(0, total, _SELECTION_CHUNK):
-        above_count += int(
-            (in_degree[start : start + _SELECTION_CHUNK] > threshold).sum()
-        )
-    tied_needed = count - above_count
-    selected: list[torch.Tensor] = []
-    tied_selected = 0
+    tied_needed = count - _count_above(in_degree, threshold)
+    ids = torch.empty(count, dtype=torch.int64)
+    filled = 0
     for start in range(0, total, _SELECTION_CHUNK):
         chunk = in_degree[start : start + _SELECTION_CHUNK]
-        selected.append(torch.nonzero(chunk > threshold).flatten() + start)
-        if tied_selected < tied_needed:
-            tied = torch.nonzero(chunk == threshold).flatten()[
-                : tied_needed - tied_selected
-            ]
-            selected.append(tied + start)
-            tied_selected += tied.numel()
-    ids = torch.cat(selected)
-    ids, _ = ids.sort()
+        keep = chunk > threshold
+        if tied_needed > 0:
+            tied = torch.nonzero(chunk == threshold).flatten()[:tied_needed]
+            keep[tied] = True
+            tied_needed -= tied.numel()
+        chunk_ids = torch.nonzero(keep).flatten() + start
+        ids[filled : filled + chunk_ids.numel()] = chunk_ids
+        filled += chunk_ids.numel()
     return ids
 
 
