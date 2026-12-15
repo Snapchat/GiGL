@@ -3,7 +3,7 @@ import queue
 import traceback
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Dict, Final, Iterator, Literal, Optional, Union
+from typing import Dict, Final, Iterator, Literal, Optional, Union, cast
 
 import torch
 from graphlearn_torch.channel import ChannelBase, SampleMessage
@@ -22,6 +22,7 @@ from graphlearn_torch.distributed.event_loop import (
     wrap_torch_future,
 )
 from graphlearn_torch.distributed.rpc import (
+    RpcCalleeBase,
     RpcDataPartitionRouter,
     all_gather,
     rpc_register,
@@ -175,6 +176,31 @@ def _is_range_partitioned_compact(data: DistDataset) -> bool:
     return range_partitioned and compact
 
 
+class _RpcMultiEdgeTypeSamplingCallee(RpcCalleeBase):
+    """Serves one hop for several edge types in a single RPC.
+
+    ``call(ids_per_etype, num_nbr, etypes)`` runs GLT's :class:`RpcSamplingCallee` once for each
+    ``(ids, etype)`` pair, in order, and returns the CPU ``NeighborOutput`` of each in the same order.
+    Delegating keeps the merged Python path identical to the unmerged one, which sends each pair to that
+    same callee.
+    """
+
+    def __init__(self, single_edge_type_callee: RpcSamplingCallee) -> None:
+        super().__init__()
+        self._single_edge_type_callee = single_edge_type_callee
+
+    def call(
+        self,
+        ids_per_etype: list[torch.Tensor],
+        num_nbr: int,
+        etypes: list[Optional[EdgeType]],
+    ) -> list[NeighborOutput]:
+        outputs: list[NeighborOutput] = []
+        for ids, etype in zip(ids_per_etype, etypes, strict=True):
+            outputs.append(self._single_edge_type_callee.call(ids, num_nbr, etype))
+        return outputs
+
+
 class _GlobalIdNeighborSampler(NeighborSampler):
     """GLT's ``NeighborSampler``, taking global seed ids.
 
@@ -250,6 +276,7 @@ class _GlobalIdNeighborSampler(NeighborSampler):
 
 
 _NATIVE_NEIGHBOR_LOOKUP_GATHER_TAG: Final[str] = "gigl_native_neighbor_lookup"
+_NATIVE_FEATURE_LOOKUP_GATHER_TAG: Final[str] = "gigl_native_feature_lookup"
 
 
 class BaseDistNeighborSampler(GLTDistNeighborSampler):
@@ -323,6 +350,10 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                     self.rpc_router,
                     self.device,
                 )
+        # GiGL: the native neighbor lookup's switch also serves remote feature requests natively. How registration and
+        # remote reads fit together: gigl/distributed/utils/native_feature_lookup.py.
+        if self._native_neighbor_lookup:
+            self._enable_native_feature_lookup_on_all_ranks()
 
     def _init_glt_sampler(
         self,
@@ -488,6 +519,11 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             self._native_neighbor_lookup = True
         rpc_subgraph_callee = RpcSubGraphCallee(self.sampler, self.device)
         self.rpc_subgraph_callee_id = rpc_register(rpc_subgraph_callee)
+        # Registered after the GLT callees, on every rank in the same order, whether or not it is used, so a rank
+        # serves merged requests whatever its own ``GIGL_PPR_MERGE_EDGE_TYPE_RPCS`` setting is.
+        self.rpc_multi_etype_callee_id = rpc_register(
+            _RpcMultiEdgeTypeSamplingCallee(rpc_sample_callee)
+        )
 
         if self.dist_graph.data_cls == "hetero":
             self.num_neighbors = self.sampler.num_neighbors
@@ -965,6 +1001,100 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                 f"Set {NATIVE_NEIGHBOR_LOOKUP_ENV}=off to run without it."
             )
 
+    def _enable_native_feature_lookup_on_all_ranks(self) -> None:
+        """Registers this partition's feature stores for native requests, and raises on every rank if any rank cannot.
+
+        Each rank registers its fused node and edge feature lookups, then sends why it could not register each one
+        (``None`` if it could) with one ``all_gather`` over the sampling RPC group. If any rank sent a reason, every
+        rank raises one ``RuntimeError`` that names each failed rank and its reason. There is no fallback to GLT's
+        Python callee; to run without the native lookups, set ``GIGL_NATIVE_NEIGHBOR_LOOKUP=off``.
+
+        A rank never raises before the ``all_gather``, because GLT's ``all_gather`` waits with no timeout and the other
+        ranks would hang.
+        The ``all_gather`` also orders every rank's registration before any rank's first request.
+
+        This runs once per sampler, from ``__init__``, after the fused feature lookups are built, when
+        ``GIGL_NATIVE_NEIGHBOR_LOOKUP`` is on. Like ``_enable_native_neighbor_lookup_on_all_ranks`` it is a collective
+        that every process in the sampling RPC group must call in the same order, and it is never on the per-batch path.
+
+        Example:
+            With 3 ranks, if rank 1's edge feature tensor is not contiguous, all 3 ranks raise a ``RuntimeError`` that
+            names rank 1 and the C++ error "values must be contiguous".
+
+        Raises:
+            RuntimeError: If any rank cannot register a feature lookup that some rank has, or if another rank's
+                collective is not this all-ranks check, as when ranks build samplers in different orders.
+        """
+        features: dict[str, Optional[FusedDistFeature]] = {
+            "node": self.dist_node_feature,
+            "edge": self.dist_edge_feature,
+        }
+        # A kind of lookup this rank does not have is left out.
+        failure_reasons: dict[str, Optional[str]] = {}
+        for kind, feature in features.items():
+            if feature is not None:
+                failure_reasons[kind] = feature.register_native_lookup()
+        # Tagged, so a rank whose collectives are out of order with this one's fails loudly here. A process with the
+        # switch set differently already fails at the native neighbor lookup's check.
+        gathered = all_gather((_NATIVE_FEATURE_LOOKUP_GATHER_TAG, failure_reasons))
+        for worker_name, value in gathered.items():
+            if not (
+                isinstance(value, tuple)
+                and value[0] == _NATIVE_FEATURE_LOOKUP_GATHER_TAG
+            ):
+                raise RuntimeError(
+                    f"Sampler collectives are out of order across ranks; {worker_name} sent {value!r} to the native "
+                    f"feature lookup all-ranks check. Check that {NATIVE_NEIGHBOR_LOOKUP_ENV} is set identically on "
+                    "every process and that every rank builds the same samplers in the same order."
+                )
+        failures: list[str] = []
+        for kind in features:
+            # A kind of lookup that no rank has is not checked.
+            if not any(kind in value[1] for value in gathered.values()):
+                continue
+            for worker_name, value in gathered.items():
+                if kind not in value[1]:
+                    failures.append(
+                        f"{worker_name}: the rank has no {kind} feature lookup"
+                    )
+                elif value[1][kind] is not None:
+                    failures.append(f"{worker_name}: {kind} features: {value[1][kind]}")
+        if failures:
+            raise RuntimeError(
+                f"The native feature lookup cannot be used for sampler {self.rpc_sample_callee_id}; "
+                f"failed ranks and reasons: {'; '.join(failures)}. "
+                f"Set {NATIVE_NEIGHBOR_LOOKUP_ENV}=off to run without it."
+            )
+        for feature in features.values():
+            if feature is not None:
+                feature.native_lookup = True
+
+    def _hop_src_ntype(self, etype: Optional[EdgeType]) -> Optional[NodeType]:
+        """The node type of a hop's source nodes: the edge type's anchor end for ``edge_dir``, ``None`` if homogeneous."""
+        # GiGL: src_ntype starts as None. GLT leaves it unbound when edge_dir is neither "out" nor "in".
+        src_ntype: Optional[NodeType] = None
+        if etype is not None:
+            if self.edge_dir == "out":
+                src_ntype = etype[0]
+            elif self.edge_dir == "in":
+                src_ntype = etype[-1]
+        return src_ntype
+
+    def _local_one_hop(
+        self,
+        ids: Int64[torch.Tensor, "num_ids"],
+        num_nbr: int,
+        etype: Optional[EdgeType],
+    ) -> NeighborOutput:
+        """Samples one hop for nodes this partition owns.
+
+        With the native neighbor lookup on, this is ``lookup_local``, the same C++ kernel remote requests run, so one
+        hop uses one kernel and one random stream. With it off, this is ``self.sampler.sample_one_hop``.
+        """
+        if self._native_neighbor_lookup:
+            return lookup_local(self.rpc_sample_callee_id, etype, ids, num_nbr)
+        return self.sampler.sample_one_hop(ids, num_nbr, etype)
+
     async def _sample_one_hop(
         self,
         srcs: Int64[torch.Tensor, "num_srcs"],
@@ -973,15 +1103,9 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
     ) -> NeighborOutput:
         """Samples one hop of neighbors for ``srcs`` across all partitions.
 
-        This is ``graphlearn_torch.distributed.DistNeighborSampler._sample_one_hop`` (GLT 0.2.4) with the
-        per-partition mask loop replaced by ``_group_hop_srcs_by_partition``. A unit test hashes GLT's source so that
-        a change to it is noticed.
-
-        Lines marked ``# GiGL:`` differ from GLT 0.2.4; everything else is copied.
-
-        With the native neighbor lookup on, local and remote nodes go through the same C++ kernel, so one hop uses
-        one kernel and one random stream. The local lookup is a torch operator call, which releases the interpreter
-        lock. With it off, local nodes use ``self.sampler.sample_one_hop`` and remote nodes use GLT's Python callee.
+        Overrides ``graphlearn_torch.distributed.DistNeighborSampler._sample_one_hop`` (GLT 0.2.4) as the one-edge-type
+        case of ``_sample_one_hop_multi_etype``, which holds the routing, local lookup, remote requests and stitching
+        for any number of edge types.
 
         Args:
             srcs: Source node ids for this hop.
@@ -992,105 +1116,164 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             The sampled neighbors of ``srcs`` in input order. As in GLT, an empty ``int64`` tensor stands in
             when no partition owns any of ``srcs``.
         """
-        device: torch.device = self.device
-        # GiGL: no redundant ``srcs is not None`` check; GLT repeats it right after srcs.to(device).
-        srcs = srcs.to(device)
-        if self.data.graph_caching:
-            nbr_out: Optional[NeighborOutput] = None
-            if srcs.numel() > 0:
-                # GiGL: with the native lookup on, local nodes use the same C++ kernel as remote ones.
-                if self._native_neighbor_lookup:
-                    nbr_out = lookup_local(
-                        self.rpc_sample_callee_id, etype, srcs, num_nbr
-                    )
-                else:
-                    nbr_out = self.sampler.sample_one_hop(srcs, num_nbr, etype)
-            return nbr_out  # type: ignore[return-value]
+        outputs = await self._sample_one_hop_multi_etype({etype: srcs}, num_nbr)
+        return outputs[etype]
 
-        orders: Int64[torch.Tensor, "num_srcs"] = torch.arange(
-            srcs.size(0), dtype=torch.long, device=device
-        )
-        # GiGL: src_ntype starts as None. GLT leaves it unbound when edge_dir is neither "out" nor "in".
-        src_ntype: Optional[NodeType] = None
-        if etype is not None:
-            if self.edge_dir == "out":
-                src_ntype = etype[0]
-            elif self.edge_dir == "in":
-                src_ntype = etype[-1]
-        partition_ids: Integer[torch.Tensor, "num_srcs"] = (
-            self.dist_graph.get_node_partitions(srcs, src_ntype).to(device)
-        )
-        # GiGL: resolve the node partition book once, not once per partition.
-        node_pb = self.dist_graph.node_pb
-        if isinstance(node_pb, dict):
-            node_pb = node_pb[src_ntype]
-        partition_results: list[PartialNeighborOutput] = []
-        remote_orders_list: list[Int64[torch.Tensor, "_num_selected"]] = []
-        # GLT's futures resolve to ``NeighborOutput``; native ones to the tuple of its fields.
+    async def _sample_one_hop_multi_etype(
+        self,
+        srcs_by_etype: dict[Optional[EdgeType], Int64[torch.Tensor, "num_srcs"]],
+        num_nbr: int,
+    ) -> dict[Optional[EdgeType], NeighborOutput]:
+        """Samples one hop for one or more edge types, with one RPC per remote partition.
+
+        This is ``graphlearn_torch.distributed.DistNeighborSampler._sample_one_hop`` (GLT 0.2.4) generalized to several
+        edge types. Per edge type it does what GLT does: route the sources by partition, look up the own partition's
+        sources locally, send the rest to their partitions and stitch the partial results in order (own partition
+        first, then remote partitions in routing order). Where it differs:
+
+        - A remote partition gets one request holding the ids of every edge type that routes to it, instead of one
+          request per edge type.
+        - Routing uses ``_group_hop_srcs_by_partition`` instead of GLT's per-partition mask loop.
+        - Every remote request is sent before any local lookup runs, so the remote partitions work while this one
+          serves its own nodes.
+
+        With the native neighbor lookup on, local nodes use ``lookup_local`` and a remote request is the TorchScript
+        function behind ``lookup_remote``, so local and remote nodes go through the same C++ kernel, and neither holds
+        the interpreter lock while it runs. Otherwise local nodes use ``self.sampler.sample_one_hop`` and a remote
+        request is the Python callee ``_RpcMultiEdgeTypeSamplingCallee``.
+
+        Args:
+            srcs_by_etype: Source node ids per edge type; the key is ``None`` on a homogeneous graph.
+            num_nbr: Requested neighbors per source node.
+
+        Returns:
+            The ``NeighborOutput`` of each edge type, keyed like ``srcs_by_etype``. As in GLT, an empty ``int64``
+            tensor stands in for an edge type when no partition owns any of its sources.
+        """
+        device: torch.device = self.device
+        if self.data.graph_caching:
+            # Every node is local. As in GLT, an edge type with no sources gets ``None``.
+            cached_outputs: dict[Optional[EdgeType], NeighborOutput] = {}
+            for etype, raw_srcs in srcs_by_etype.items():
+                srcs = raw_srcs.to(device)
+                cached_outputs[etype] = (
+                    self._local_one_hop(srcs, num_nbr, etype)
+                    if srcs.numel() > 0
+                    else None  # type: ignore[assignment]
+                )
+            return cached_outputs
+
+        node_pb_all = self.dist_graph.node_pb
+        srcs_by_etype_on_device: dict[Optional[EdgeType], torch.Tensor] = {}
+        # The (edge type, ids, orders) of each local lookup, run after the remote requests are sent.
+        local_requests: list[tuple[Optional[EdgeType], torch.Tensor, torch.Tensor]] = []
+        # Per edge type, the remote (partition, orders) pairs in routing order.
+        remote_routes: dict[Optional[EdgeType], list[tuple[int, torch.Tensor]]] = {}
+        # Per remote partition, the (edge type, ids) requests in edge type order.
+        requests_by_partition: dict[
+            int, list[tuple[Optional[EdgeType], torch.Tensor]]
+        ] = {}
+        for etype, raw_srcs in srcs_by_etype.items():
+            srcs = raw_srcs.to(device)
+            srcs_by_etype_on_device[etype] = srcs
+            remote_routes[etype] = []
+            src_ntype = self._hop_src_ntype(etype)
+            orders = torch.arange(srcs.size(0), dtype=torch.long, device=device)
+            partition_ids = self.dist_graph.get_node_partitions(srcs, src_ntype).to(
+                device
+            )
+            node_pb = node_pb_all
+            if isinstance(node_pb_all, dict):
+                node_pb = node_pb_all[src_ntype]
+            for pidx, p_ids, p_orders in self._group_hop_srcs_by_partition(
+                srcs, orders, partition_ids, node_pb
+            ):
+                if pidx == self.data.partition_idx:
+                    local_requests.append((etype, p_ids, p_orders))
+                else:
+                    remote_routes[etype].append((pidx, p_orders))
+                    requests_by_partition.setdefault(pidx, []).append(
+                        (etype, p_ids.cpu())
+                    )
+
+        # One RPC per remote partition, carrying every edge type routed there.
+        rpc_requests = list(requests_by_partition.items())
+
+        # GLT's callee replies with ``NeighborOutput``s; the native lookup with the tuples of their fields.
         futs: list[
             Union[
-                torch.futures.Future[NeighborOutput],
-                torch.futures.Future[NativeLookupReply],
+                torch.futures.Future[list[NeighborOutput]],
+                torch.futures.Future[list[NativeLookupReply]],
             ]
         ] = []
-        # GiGL: one grouped routing call replaces GLT's per-partition mask loop.
-        for pidx, p_ids, p_orders in self._group_hop_srcs_by_partition(
-            srcs, orders, partition_ids, node_pb
-        ):
-            if pidx == self.data.partition_idx:
-                # GiGL: with the native lookup on, local nodes use the same C++ kernel as remote ones.
-                if self._native_neighbor_lookup:
-                    p_nbr_out: NeighborOutput = lookup_local(
-                        self.rpc_sample_callee_id, etype, p_ids, num_nbr
-                    )
-                else:
-                    p_nbr_out = self.sampler.sample_one_hop(p_ids, num_nbr, etype)
-                partition_results.append(PartialNeighborOutput(p_orders, p_nbr_out))
-            else:
-                remote_orders_list.append(p_orders)
-                to_worker = self.rpc_router.get_to_worker(pidx)
-                # GiGL: a native request is served without the interpreter lock.
-                if self._native_neighbor_lookup:
-                    futs.append(
-                        lookup_remote(
-                            to_worker,
-                            self.rpc_sample_callee_id,
-                            etype,
-                            p_ids.cpu(),
-                            num_nbr,
-                        )
-                    )
-                else:
-                    futs.append(
-                        rpc_request_async(
-                            to_worker,
-                            self.rpc_sample_callee_id,
-                            args=(p_ids.cpu(), num_nbr, etype),
-                        )
-                    )
-        if len(remote_orders_list) == 0:
-            if len(partition_results) > 0:
-                return partition_results[0].output
-            return torch.tensor([], device=device, dtype=torch.int64)  # type: ignore[return-value]
-        # GiGL: GLT's ``if not len(futs) == 0`` guard is dropped; it is always true here.
-        res_fut_list: list[
-            Union[
-                torch.futures.Future[NeighborOutput],
-                torch.futures.Future[NativeLookupReply],
-            ]
-        ] = await wrap_torch_future(torch.futures.collect_all(futs))
-        for i, res_fut in enumerate(res_fut_list):
-            reply = res_fut.wait()
-            # GiGL: a native reply is the tuple of ``NeighborOutput``'s fields; GLT's callee returns a
-            # ``NeighborOutput``.
+        for pidx, requests in rpc_requests:
+            to_worker = self.rpc_router.get_to_worker(pidx)
+            etypes = [etype for etype, _ in requests]
+            ids_per_etype = [ids for _, ids in requests]
+            # GiGL: a native request is served without the interpreter lock, one lookup per edge type.
             if self._native_neighbor_lookup:
-                reply = NeighborOutput(*reply)
-            partition_results.append(
+                futs.append(
+                    lookup_remote(
+                        to_worker,
+                        self.rpc_sample_callee_id,
+                        etypes,
+                        ids_per_etype,
+                        num_nbr,
+                    )
+                )
+            else:
+                futs.append(
+                    rpc_request_async(
+                        to_worker,
+                        self.rpc_multi_etype_callee_id,
+                        args=(ids_per_etype, num_nbr, etypes),
+                    )
+                )
+
+        # The local lookups run while the remote requests are in flight.
+        local_results: dict[Optional[EdgeType], list[PartialNeighborOutput]] = (
+            defaultdict(list)
+        )
+        for etype, p_ids, p_orders in local_requests:
+            local_results[etype].append(
                 PartialNeighborOutput(
-                    index=remote_orders_list[i], output=reply.to(device)
+                    p_orders, self._local_one_hop(p_ids, num_nbr, etype)
                 )
             )
-        return self._stitch_sample_results(srcs, partition_results)
+
+        remote_outputs: dict[tuple[int, Optional[EdgeType]], NeighborOutput] = {}
+        if futs:
+            res_fut_list = await wrap_torch_future(torch.futures.collect_all(futs))
+            for (pidx, requests), res_fut in zip(rpc_requests, res_fut_list):
+                # ``wait`` re-raises a failed remote call, so a failure surfaces here instead of hanging.
+                replies = res_fut.wait()
+                for (etype, _), reply in zip(requests, replies, strict=True):
+                    # GiGL: a native reply is the tuple of ``NeighborOutput``'s fields.
+                    if self._native_neighbor_lookup:
+                        reply = NeighborOutput(*reply)
+                    remote_outputs[(pidx, etype)] = reply
+
+        results: dict[Optional[EdgeType], NeighborOutput] = {}
+        for etype, srcs in srcs_by_etype_on_device.items():
+            partition_results = list(local_results[etype])
+            if not remote_routes[etype]:
+                # As in GLT: only the own partition (or nothing) owns the sources.
+                if partition_results:
+                    results[etype] = partition_results[0].output
+                else:
+                    results[etype] = cast(
+                        NeighborOutput,
+                        torch.tensor([], device=device, dtype=torch.int64),
+                    )
+                continue
+            for pidx, p_orders in remote_routes[etype]:
+                partition_results.append(
+                    PartialNeighborOutput(
+                        index=p_orders, output=remote_outputs[(pidx, etype)].to(device)
+                    )
+                )
+            results[etype] = self._stitch_sample_results(srcs, partition_results)
+        return results
 
     async def _sample_from_nodes(
         self,

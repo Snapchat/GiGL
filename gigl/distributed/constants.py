@@ -163,6 +163,13 @@ def resolve_rank_local_csr_rows() -> bool:
     return _on_off_from_env(RANK_LOCAL_CSR_ROWS_ENV)
 
 
+# This switch turns on two native lookups together: the neighbor lookup described below, and the feature lookup.
+# The feature lookup serves remote node feature, node label and edge feature requests with a C++ row gather, sent
+# as a TorchScript RPC function (see ``gigl/distributed/utils/native_feature_lookup.py``). Fetched rows are
+# identical with the switch on or off. As with the neighbor lookup, if any rank cannot serve native feature requests
+# for its node or edge features (a store layout, dtype or id mapping the gather does not support), every rank raises a
+# RuntimeError that names the failed ranks and their reasons; set "off" to run without the native lookups.
+#
 # Whether one-hop neighbor lookups, for local and remote nodes, use a native lookup: a C++ operator over the
 # partition's CSR (see ``gigl/distributed/utils/native_neighbor_lookup.py``). Remote requests are sent as a
 # TorchScript RPC function that calls the operator, so the serving process does not take the Python interpreter
@@ -184,7 +191,7 @@ NATIVE_NEIGHBOR_LOOKUP_ENV: Final[str] = "GIGL_NATIVE_NEIGHBOR_LOOKUP"
 
 
 def resolve_native_neighbor_lookup() -> bool:
-    """Whether samplers use the native neighbor lookup for local and remote nodes, from ``GIGL_NATIVE_NEIGHBOR_LOOKUP``.
+    """Whether samplers use the native neighbor and feature lookups, from ``GIGL_NATIVE_NEIGHBOR_LOOKUP``.
 
     See the comment above ``NATIVE_NEIGHBOR_LOOKUP_ENV`` for what each value does.
 
@@ -192,3 +199,26 @@ def resolve_native_neighbor_lookup() -> bool:
         ValueError: If the value is not ``on`` or ``off``.
     """
     return _on_off_from_env(NATIVE_NEIGHBOR_LOOKUP_ENV)
+
+
+# Whether each PPR fetch round sends one neighbor RPC per remote partition, carrying the frontier of every edge type,
+# instead of one RPC per edge type and remote partition. Fewer, larger RPCs are faster on graphs with many edge types.
+# Allowed values (case-insensitive): "on" or "off". Unset or empty means "on".
+#   on:  one RPC per remote partition per fetch round.
+#   off: one RPC per edge type and remote partition.
+# The sampling distribution is the same either way. Neighbors, counts and edge ids are identical when
+# ``num_neighbors_per_hop`` is at least every frontier node's degree; below that, both paths draw a random subset,
+# and the draws differ because the server answers a merged request's edge types one after another.
+# Read when each PPR sampler is constructed. May differ between processes: every process serves merged requests.
+PPR_MERGE_EDGE_TYPE_RPCS_ENV: Final[str] = "GIGL_PPR_MERGE_EDGE_TYPE_RPCS"
+
+
+def resolve_ppr_merge_edge_type_rpcs() -> bool:
+    """Whether PPR fetch rounds send one RPC per remote partition, from ``GIGL_PPR_MERGE_EDGE_TYPE_RPCS``.
+
+    See the comment above ``PPR_MERGE_EDGE_TYPE_RPCS_ENV`` for what each value does.
+
+    Raises:
+        ValueError: If the value is not ``on`` or ``off``.
+    """
+    return _on_off_from_env(PPR_MERGE_EDGE_TYPE_RPCS_ENV)

@@ -116,11 +116,13 @@ def _lookup_on_partition(
             dtype=torch.int64,
         )
     pb = hetero_or_homo({t: owner for t in types})
+    # Lookups write their results to their device, which defaults to a GPU when one is visible.
+    cpu = torch.device("cpu")
     separate_raw = _CountingDistFeature(
-        2, rank, hetero_or_homo(raw_stores), pb, False, router
+        2, rank, hetero_or_homo(raw_stores), pb, False, router, cpu
     )
     separate_packed = _CountingDistFeature(
-        2, rank, hetero_or_homo(packed_stores), pb, False, router
+        2, rank, hetero_or_homo(packed_stores), pb, False, router, cpu
     )
     fused = build_fused_dist_feature(
         2,
@@ -129,11 +131,14 @@ def _lookup_on_partition(
         hetero_or_homo(packed_stores),
         pb,
         router,
+        cpu,
         node_labels=hetero_or_homo(node_label_stores),
     )
     assert fused is not None
     # Count the requests the fused feature serves instead of those of a plain one.
-    counting_fused = _CountingFusedDistFeature(2, rank, fused.local_feature, pb, router)
+    counting_fused = _CountingFusedDistFeature(
+        2, rank, fused.local_feature, pb, router, cpu
+    )
 
     # Ids from both partitions, repeated and unordered.
     ids = torch.tensor([5, 0, 7, 7, 2, 11, 4, 9])
@@ -558,9 +563,15 @@ class FusedDistFeatureStitchTest(TestCase):
                         if packed_columns
                         else None,
                     )
+                    # The stitch writes to the lookup's device, which defaults to a GPU when one is visible.
                     with patch("gigl.distributed.utils.fused_feature.rpc_register"):
                         feature = FusedDistFeature(
-                            2, 0, store, owner, Mock(spec=RpcDataPartitionRouter)
+                            2,
+                            0,
+                            store,
+                            owner,
+                            Mock(spec=RpcDataPartitionRouter),
+                            torch.device("cpu"),
                         )
                     local_positions = torch.nonzero(owner[ids] == 0).flatten()
                     remote_positions = torch.nonzero(owner[ids] == 1).flatten()
@@ -579,6 +590,46 @@ class FusedDistFeatureStitchTest(TestCase):
                         self.assertTrue(torch.equal(stitched_packed, packed[ids]))
                     else:
                         self.assertIsNone(stitched_packed)
+
+    def test_rows_from_several_remote_partitions_land_at_their_positions(
+        self,
+    ) -> None:
+        owner = torch.arange(_NUM_ENTITIES) % 3
+        ids = torch.tensor([5, 0, 7, 7, 2, 11, 4, 9, 1])
+        raw = torch.randn(_NUM_ENTITIES, 3)
+        packed = torch.randint(0, 255, (_NUM_ENTITIES, 5), dtype=torch.uint8)
+        node_labels = torch.randint(0, 9, (_NUM_ENTITIES, 2), dtype=torch.int64)
+        id2index = torch.arange(_NUM_ENTITIES)
+        store = FusedFeatureStore(
+            Feature(raw, id2index=id2index, with_gpu=False),
+            Feature(packed, id2index=id2index, with_gpu=False, dtype=torch.uint8),
+            Feature(node_labels, id2index=id2index, with_gpu=False, dtype=torch.int64),
+        )
+        with patch("gigl.distributed.utils.fused_feature.rpc_register"):
+            feature = FusedDistFeature(
+                3,
+                0,
+                store,
+                owner,
+                Mock(spec=RpcDataPartitionRouter),
+                torch.device("cpu"),
+            )
+        local_positions = torch.nonzero(owner[ids] == 0).flatten()
+        # Replies arrive in partition order, so each one's positions interleave with the other's and the local ones.
+        remotes: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for partition in (1, 2):
+            positions = torch.nonzero(owner[ids] == partition).flatten()
+            remotes.append((store.cpu_get(ids[positions]), positions))
+
+        stitched_raw, stitched_packed, stitched_node_labels = feature._stitch_fused(
+            ids, store[ids[local_positions]], local_positions, remotes
+        )
+
+        self.assertTrue(torch.equal(stitched_raw, raw[ids]))
+        assert stitched_packed is not None
+        self.assertTrue(torch.equal(stitched_packed, packed[ids]))
+        assert stitched_node_labels is not None
+        self.assertTrue(torch.equal(stitched_node_labels, node_labels[ids]))
 
 
 class FusedDistFeatureTest(TestCase):

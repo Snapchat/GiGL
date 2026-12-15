@@ -33,13 +33,17 @@ The data preprocessor writes one directory per node type and per edge type. The 
 
 import json
 import os
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import timedelta
-from typing import Any, Final
+from typing import Any, Final, cast
 
 import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
+from google.cloud import storage
+from requests.adapters import HTTPAdapter
 
 from gigl.common import GcsUri, Uri
 from gigl.common.data.parquet_format import PARQUET_FILE_SUFFIX
@@ -52,6 +56,9 @@ MANIFEST_FILE_NAME: Final[str] = "_row_counts.json"
 MANIFEST_VERSION: Final[int] = 2
 GCS_RETRY_TIME_LIMIT: Final[timedelta] = timedelta(seconds=300)
 _DEFAULT_THREADS: Final[int] = 32
+_GCS_DEFAULT_THREADS: Final[int] = 48
+# Match PyArrow’s initial footer read so a small footer takes one GCS request.
+_FOOTER_READ_BYTES: Final[int] = 64 * 1024
 
 
 def filesystem_and_path(uri: Uri) -> tuple[pafs.FileSystem, str]:
@@ -174,51 +181,134 @@ def _read_row_groups(fs: pafs.FileSystem, file: str) -> list[int]:
     return row_counts
 
 
-def build_manifest(
-    uri_prefix: Uri, num_threads: int = _DEFAULT_THREADS
+def _read_gcs_row_groups(blob: storage.Blob) -> list[int]:
+    """Reads row-group counts from a listed GCS object's Parquet footer.
+
+    Reuses the listed size to avoid a metadata request and pins all reads to
+    the listed generation.
+
+    Args:
+        blob (storage.Blob): A Parquet blob returned by the GCS listing.
+
+    Returns:
+        list[int]: The row counts of each row group, in file order.
+
+    Raises:
+        ValueError: If the listing omits the object's size or generation.
+    """
+    if blob.size is None or blob.generation is None:
+        raise ValueError(f"GCS listing has no size or generation for {blob.name}")
+    with blob.open(
+        "rb", chunk_size=_FOOTER_READ_BYTES, if_generation_match=blob.generation
+    ) as reader:
+        metadata = pq.read_metadata(reader)
+    return [
+        metadata.row_group(index).num_rows for index in range(metadata.num_row_groups)
+    ]
+
+
+def _list_gcs_parquet_files(client: storage.Client, uri: GcsUri) -> list[storage.Blob]:
+    """Lists the Parquet objects directly under a GCS prefix, sorted by name.
+
+    Args:
+        client (storage.Client): The client shared by the footer readers.
+        uri (GcsUri): The prefix that holds the Parquet files.
+
+    Returns:
+        list[storage.Blob]: The listed Parquet objects with their sizes and generations.
+
+    Raises:
+        FileNotFoundError: If the prefix has no Parquet files.
+    """
+    prefix = uri.path.rstrip("/")
+    if prefix:
+        prefix += "/"
+    blobs = client.list_blobs(uri.bucket, prefix=prefix, delimiter="/")
+    files = [blob for blob in blobs if blob.name.endswith(PARQUET_FILE_SUFFIX)]
+    if not files:
+        raise FileNotFoundError(f"No Parquet files found at {uri.uri}")
+    return sorted(files, key=lambda blob: blob.name)
+
+
+def _assemble_manifest(
+    paths_and_sizes: Iterable[tuple[str, int | None]],
+    row_groups_per_file: Iterable[list[int]],
 ) -> dict[str, Any]:
-    """Builds the manifest of the Parquet files under ``uri_prefix`` by reading each footer once.
+    """Builds the manifest from file listing metadata and decoded row counts.
+
+    Args:
+        paths_and_sizes (Iterable[tuple[str, int | None]]): The path and listed byte size of each file, in sorted order.
+        row_groups_per_file (Iterable[list[int]]): The row-group counts for each file in the same order.
+
+    Returns:
+        dict[str, Any]: The manifest, with the keys ``version`` and ``files``.
+    """
+    files: dict[str, dict[str, Any]] = {}
+    for (path, size), row_groups in zip(paths_and_sizes, row_groups_per_file):
+        files[os.path.basename(path)] = {
+            "row_groups": row_groups,
+            "size_bytes": size,
+        }
+    return {"version": MANIFEST_VERSION, "files": files}
+
+
+def build_manifest(uri_prefix: Uri, num_threads: int | None = None) -> dict[str, Any]:
+    """Builds the Parquet manifest under ``uri_prefix`` from the files' footers.
 
     Args:
         uri_prefix (Uri): The directory that holds the Parquet files.
-        num_threads (int): The number of threads that read footers in parallel.
+        num_threads (int | None): The number of threads that read footers in parallel.
+            Defaults to 48 on GCS and 32 elsewhere.
 
     Returns:
         dict[str, Any]: The manifest, with the keys ``version`` and ``files``.
 
     Raises:
-        ValueError: If the listing does not report a file's size.
+        FileNotFoundError: If the directory does not exist or a GCS prefix has no Parquet files.
+        OSError: If a footer cannot be read.
+        ValueError: If required listing metadata is missing or a GCS footer is invalid.
     """
+    if isinstance(uri_prefix, GcsUri):
+        threads = _GCS_DEFAULT_THREADS if num_threads is None else num_threads
+        with closing(storage.Client()) as client:
+            # Keep one reusable HTTPS connection per footer reader.
+            client._http.mount("https://", HTTPAdapter(pool_maxsize=threads))
+            blobs = _list_gcs_parquet_files(client, uri_prefix)
+            with ThreadPoolExecutor(threads) as pool:
+                return _assemble_manifest(
+                    # The Parquet suffix filter only returns named blobs.
+                    ((cast(str, blob.name), blob.size) for blob in blobs),
+                    pool.map(_read_gcs_row_groups, blobs),
+                )
+
+    threads = _DEFAULT_THREADS if num_threads is None else num_threads
     fs, path = filesystem_and_path(uri_prefix)
     files = list_parquet_files(fs, path)
     for file in files:
         if file.size is None:
             raise ValueError(f"The listing of {file.path} has no size")
-    with ThreadPoolExecutor(num_threads) as pool:
-        row_groups = list(pool.map(lambda file: _read_row_groups(fs, file.path), files))
-    manifest_files: dict[str, dict[str, Any]] = {}
-    for file, file_row_groups in zip(files, row_groups):
-        manifest_files[os.path.basename(file.path)] = {
-            "row_groups": file_row_groups,
-            "size_bytes": file.size,
-        }
-    return {"version": MANIFEST_VERSION, "files": manifest_files}
+    with ThreadPoolExecutor(threads) as pool:
+        return _assemble_manifest(
+            ((file.path, file.size) for file in files),
+            pool.map(lambda file: _read_row_groups(fs, file.path), files),
+        )
 
 
-def write_manifest(
-    uri_prefix: Uri, num_threads: int = _DEFAULT_THREADS
-) -> dict[str, Any]:
+def write_manifest(uri_prefix: Uri, num_threads: int | None = None) -> dict[str, Any]:
     """Builds the manifest of the Parquet files under ``uri_prefix`` and writes it there.
 
     Args:
         uri_prefix (Uri): The directory that holds the Parquet files.
-        num_threads (int): The number of threads that read footers in parallel.
+        num_threads (int | None): The number of threads that read footers in parallel.
+            Defaults to 48 on GCS and 32 elsewhere.
 
     Returns:
         dict[str, Any]: The manifest that was written.
 
     Raises:
-        ValueError: If the listing does not report a file's size.
+        FileNotFoundError: If the directory does not exist or a GCS prefix has no Parquet files.
+        OSError: If a footer cannot be read or the manifest cannot be written.
+        ValueError: If required listing metadata is missing or a GCS footer is invalid.
     """
     manifest = build_manifest(uri_prefix, num_threads)
     fs, path = filesystem_and_path(uri_prefix)

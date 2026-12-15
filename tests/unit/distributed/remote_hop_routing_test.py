@@ -22,7 +22,7 @@ from tests.test_assets.test_case import TestCase
 _NUM_NODES = 10
 
 # sha256 of inspect.getsource of graphlearn_torch's DistNeighborSampler._sample_one_hop, which
-# BaseDistNeighborSampler._sample_one_hop copies. To re-sync after a deliberate GLT upgrade, diff the two
+# BaseDistNeighborSampler._sample_one_hop_multi_etype copies and generalizes to several edge types. To re-sync after a deliberate GLT upgrade, diff the two
 # functions, port GLT's change into the copy, then set the hash to the one the failing test prints.
 _GLT_SAMPLE_ONE_HOP_SHA256 = (
     "2158a4886c544e60380cc72e1011630dfd1f833ceb64bd50019f594f609fcb5d"
@@ -102,7 +102,7 @@ class GltSampleOneHopDriftTest(TestCase):
             digest,
             _GLT_SAMPLE_ONE_HOP_SHA256,
             "graphlearn_torch's DistNeighborSampler._sample_one_hop changed. Re-diff it against "
-            "gigl.distributed.base_sampler.BaseDistNeighborSampler._sample_one_hop and port the "
+            "gigl.distributed.base_sampler.BaseDistNeighborSampler._sample_one_hop_multi_etype and port the "
             f"change. After a deliberate GLT upgrade, set _GLT_SAMPLE_ONE_HOP_SHA256 to {digest}.",
         )
 
