@@ -1,3 +1,11 @@
+"""Building the hot feature rows: the rows equal the owners' served rows, and every failure ends on every rank.
+
+The real-rank tests run all scenarios, successes then failures then a success again, one after another on three gloo
+ranks in a single spawn; every failure must leave the process group usable. The mocked tests check, step by step, that
+the outcome exchange is issued exactly once per step on every path.
+"""
+
+import datetime
 import hashlib
 import os
 from typing import Any, Optional
@@ -7,7 +15,6 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from absl.testing import absltest
-from graphlearn_torch.typing import NodeType
 from parameterized import parameterized
 
 from gigl.distributed.constants import HOT_FEATURE_ROWS_ENV
@@ -45,22 +52,10 @@ def _hot_setting(heterogeneous: bool) -> dict[str, Optional[int]]:
     return {DEFAULT_HOMOGENEOUS_NODE_TYPE: _HOT_COUNT}
 
 
-def _worker(
-    rank: int,
-    port: int,
-    scenario: dict[str, Any],
-    results: Any,
-) -> None:
-    """Builds the dataset partition of ``rank``, runs the build, and records the rows or the error."""
-    import datetime
-
-    dist.init_process_group(
-        "gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
-        rank=rank,
-        world_size=_NUM_PARTITIONS,
-        timeout=datetime.timedelta(seconds=_GROUP_TIMEOUT_SECONDS),
-    )
+def _run_scenario(
+    rank: int, scenario: dict[str, Any], datasets: dict[tuple[bool, bool], Any]
+) -> dict[str, Any]:
+    """Builds the dataset partition of ``rank``, runs the build, and returns the rows or the error."""
     allocations = [0]
     real_allocate = hot_feature_rows.allocate_preshared
 
@@ -107,14 +102,17 @@ def _worker(
 
     outcome: dict[str, Any] = {"error": None, "allocations": 0}
     try:
-        dataset = _partition_dataset(
-            rank,
-            "out",
-            scenario["range_nodes"],
-            True,
-            scenario["heterogeneous"],
-        )
+        key = (scenario["heterogeneous"], scenario["range_nodes"])
+        if key not in datasets:
+            datasets[key] = _partition_dataset(
+                rank, "out", scenario["range_nodes"], True, scenario["heterogeneous"]
+            )
+        dataset = datasets[key]
         if scenario.get("labels_only_rank") == rank:
+            # A copy of the partition without node features, so that the shared one is left alone.
+            dataset = _partition_dataset(
+                rank, "out", scenario["range_nodes"], True, scenario["heterogeneous"]
+            )
             dataset.node_features = None
             dataset.node_packed_features = None
         setting = dict(scenario["setting"])
@@ -138,27 +136,88 @@ def _worker(
             node_type: (rows.ids.clone(), rows.rows.clone(), rows.rows.is_shared())
             for node_type, rows in hot.items()
         }
+        # The rows this rank owns, as its own store serves them, to compare the hot rows with.
+        stores = hot_feature_rows._stores_by_type(dataset)
+        owned: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        for node_type, rows in hot.items():
+            owner = hot_feature_rows._node_book(dataset, node_type)[rows.ids]
+            positions = torch.nonzero(owner == rank).flatten()
+            owned[node_type] = (
+                positions,
+                stores[node_type].cpu_get(rows.ids[positions]),
+            )
+        outcome["owned"] = owned
     except Exception as error:
         outcome["error"] = f"{type(error).__name__}: {error}"
     outcome["allocations"] = allocations[0]
-    results[rank] = outcome
+    return outcome
+
+
+def _scenarios_worker(
+    rank: int,
+    port: int,
+    scenarios: dict[str, dict[str, Any]],
+    results: Any,
+) -> None:
+    """Runs every scenario one after another in one process group, which every failure must leave usable."""
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=_NUM_PARTITIONS,
+        timeout=datetime.timedelta(seconds=_GROUP_TIMEOUT_SECONDS),
+    )
+    datasets: dict[tuple[bool, bool], Any] = {}
+    for name, scenario in scenarios.items():
+        results[(name, rank)] = _run_scenario(rank, scenario, datasets)
+        dist.barrier()
     dist.destroy_process_group()
 
 
-def _run(scenario: dict[str, Any]) -> dict[int, dict[str, Any]]:
-    # A chunk of about three rows, so that every owner's rows take several chunks and the last one is partial.
-    scenario = {
-        "range_nodes": True,
-        "heterogeneous": False,
-        "chunk_bytes": 96,
-        **scenario,
-    }
-    scenario.setdefault("setting", _hot_setting(scenario["heterogeneous"]))
-    port = get_free_ports(1)[0]
-    with mp.Manager() as manager:
-        results = manager.dict()
-        mp.spawn(_worker, args=(port, scenario, results), nprocs=_NUM_PARTITIONS)
-        return dict(results)
+# A chunk of about three rows, so that every owner's rows take several chunks and the last one is partial.
+_DEFAULTS: dict[str, Any] = {
+    "range_nodes": True,
+    "heterogeneous": False,
+    "chunk_bytes": 96,
+}
+_SCENARIOS: dict[str, dict[str, Any]] = {
+    "homogeneous_range": {},
+    "homogeneous_tensor": {"range_nodes": False},
+    "heterogeneous_range": {"heterogeneous": True},
+    "heterogeneous_tensor": {"heterogeneous": True, "range_nodes": False},
+    "fill_fails": {"fill_fails_rank": 1},
+    "shortfall": {"shortfall_rank": 2},
+    "no_memory": {"no_memory_rank": 0},
+    "count_fails": {"local_count_fails_rank": 1},
+    "disk_backed": {"disk_backed_rank": 2},
+    "layout_differs": {"layout_differs_rank": 1},
+    "settings_differ": {
+        "setting_by_rank": {1: {DEFAULT_HOMOGENEOUS_NODE_TYPE: 6}},
+    },
+    "labels_only": {"labels_only_rank": 1},
+    # After every failure above, the group still builds.
+    "healthy_after_failures": {},
+}
+_RESULTS: dict[tuple[str, int], dict[str, Any]] = {}
+
+
+def _run(name: str) -> dict[int, dict[str, Any]]:
+    """The outcome of a scenario on every rank; all scenarios run together, once."""
+    if not _RESULTS:
+        scenarios: dict[str, dict[str, Any]] = {}
+        for scenario_name, overrides in _SCENARIOS.items():
+            scenario = {**_DEFAULTS, **overrides}
+            scenario.setdefault("setting", _hot_setting(scenario["heterogeneous"]))
+            scenarios[scenario_name] = scenario
+        with mp.Manager() as manager:
+            results = manager.dict()
+            mp.spawn(
+                _scenarios_worker,
+                args=(get_free_ports(1)[0], scenarios, results),
+                nprocs=_NUM_PARTITIONS,
+            )
+            _RESULTS.update(dict(results))
+    return {rank: _RESULTS[(name, rank)] for rank in range(_NUM_PARTITIONS)}
 
 
 def _expected_in_degree(node_type: str, heterogeneous: bool) -> torch.Tensor:
@@ -174,24 +233,15 @@ def _expected_in_degree(node_type: str, heterogeneous: bool) -> torch.Tensor:
 
 
 def _expected_rows(
-    node_type: str, ids: torch.Tensor, range_nodes: bool, heterogeneous: bool
+    results: dict[int, dict[str, Any]], node_type: str, count: int
 ) -> torch.Tensor:
-    """The served rows of ``ids``, read from the partition that owns each id."""
-    datasets = [
-        _partition_dataset(rank, "out", range_nodes, True, heterogeneous)
-        for rank in range(_NUM_PARTITIONS)
-    ]
-    stores_by_rank = [hot_feature_rows._stores_by_type(dataset) for dataset in datasets]
-    owner = hot_feature_rows._node_book(datasets[0], NodeType(node_type))[ids]
+    """The served rows of the hot ids, put together from what each rank's own store serves for the ids it owns."""
     rows: Optional[torch.Tensor] = None
-    for rank in range(_NUM_PARTITIONS):
-        positions = torch.nonzero(owner == rank).flatten()
-        if positions.numel() == 0:
-            continue
-        owned = stores_by_rank[rank][node_type].cpu_get(ids[positions])
+    for outcome in results.values():
+        positions, owned_rows = outcome["owned"][node_type]
         if rows is None:
-            rows = torch.zeros(ids.numel(), owned.shape[1], dtype=torch.uint8)
-        rows[positions] = owned
+            rows = torch.zeros(count, owned_rows.shape[1], dtype=torch.uint8)
+        rows[positions] = owned_rows
     assert rows is not None
     return rows
 
@@ -218,20 +268,19 @@ class BuildHotFeatureRowsTest(TestCase):
             ("homogeneous_tensor", False, False),
             ("heterogeneous_range", True, True),
             ("heterogeneous_tensor", True, False),
+            ("healthy_after_failures", False, True),
         ]
     )
     def test_hot_rows_equal_the_owners_served_rows(
         self, _name: str, heterogeneous: bool, range_nodes: bool
     ) -> None:
-        results = _run({"heterogeneous": heterogeneous, "range_nodes": range_nodes})
+        results = _run(_name)
         for outcome in results.values():
             self.assertIsNone(outcome["error"])
         setting = _hot_setting(heterogeneous)
         for node_type, count in setting.items():
             first_ids = results[0]["hot"][node_type][0]
-            expected_rows = _expected_rows(
-                node_type, first_ids, range_nodes, heterogeneous
-            )
+            expected_rows = _expected_rows(results, node_type, first_ids.numel())
             for outcome in results.values():
                 ids, rows, is_shared = outcome["hot"][node_type]
                 self.assertTrue(torch.equal(ids, first_ids))
@@ -241,7 +290,7 @@ class BuildHotFeatureRowsTest(TestCase):
                 self.assertTrue(is_shared)
 
     def test_selection_follows_in_degree(self) -> None:
-        results = _run({"heterogeneous": True})
+        results = _run("heterogeneous_range")
         in_degree = _expected_in_degree(_NODE_A, heterogeneous=True)
         order = sorted(
             range(_NUM_NODES), key=lambda node: (-int(in_degree[node]), node)
@@ -251,73 +300,44 @@ class BuildHotFeatureRowsTest(TestCase):
             self.assertEqual(outcome["hot"][_NODE_A][0].tolist(), expected)
 
     def test_one_rank_failing_to_fill_makes_every_rank_raise(self) -> None:
-        results = _run({"fill_fails_rank": 1})
+        results = _run("fill_fails")
         self._assert_failed_everywhere(results, 1, "fill failed on purpose")
 
     def test_shared_memory_shortfall_on_one_rank_raises_everywhere_before_allocating(
         self,
     ) -> None:
-        results = _run({"shortfall_rank": 2})
+        results = _run("shortfall")
         self._assert_failed_everywhere(results, 2, "the mount is full")
         for outcome in results.values():
             self.assertEqual(outcome["allocations"], 0)
 
     def test_in_degree_memory_shortfall_raises_everywhere(self) -> None:
-        results = _run({"no_memory_rank": 0})
+        results = _run("no_memory")
         self._assert_failed_everywhere(results, 0, "of private memory")
 
     def test_a_local_failure_of_the_in_degree_counts_raises_everywhere(self) -> None:
-        results = _run({"local_count_fails_rank": 1})
+        results = _run("count_fails")
         self._assert_failed_everywhere(results, 1, "counting failed on purpose")
 
     def test_rows_placed_on_disk_raise_everywhere(self) -> None:
-        results = _run({"disk_backed_rank": 2})
+        results = _run("disk_backed")
         self._assert_failed_everywhere(results, 2, "placed on disk")
 
     def test_different_row_layouts_raise_everywhere(self) -> None:
-        results = _run({"layout_differs_rank": 1})
+        results = _run("layout_differs")
         for outcome in results.values():
             self.assertIsNotNone(outcome["error"])
             self.assertIn("layout", outcome["error"])
 
     def test_different_settings_raise_everywhere(self) -> None:
-        results = _run({"setting_by_rank": {1: {DEFAULT_HOMOGENEOUS_NODE_TYPE: 6}}})
+        results = _run("settings_differ")
         for outcome in results.values():
             self.assertIsNotNone(outcome["error"])
             self.assertIn("disagree", outcome["error"])
 
     def test_type_without_features_raises_everywhere(self) -> None:
-        results = _run({"labels_only_rank": 1})
+        results = _run("labels_only")
         self._assert_failed_everywhere(results, 1, "no node feature or packed")
-
-
-class BroadcastTest(TestCase):
-    def test_gloo_broadcasts_uint8_chunks(self) -> None:
-        port = get_free_ports(1)[0]
-        with mp.Manager() as manager:
-            results = manager.dict()
-            mp.spawn(_broadcast_worker, args=(port, results), nprocs=_NUM_PARTITIONS)
-            self.assertEqual(dict(results), {0: True, 1: True, 2: True})
-
-
-def _broadcast_worker(rank: int, port: int, results: Any) -> None:
-    dist.init_process_group(
-        "gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
-        rank=rank,
-        world_size=_NUM_PARTITIONS,
-    )
-    expected = torch.arange(70, dtype=torch.int64).remainder(251).to(torch.uint8)
-    expected = expected.reshape(10, 7)
-    rows = torch.zeros(10, 7, dtype=torch.uint8)
-    if rank == 1:
-        rows.copy_(expected)
-    for start in range(0, 10, 4):
-        chunk = rows[start : start + 4].contiguous()
-        dist.broadcast(chunk, src=1)
-        rows[start : start + 4] = chunk
-    results[rank] = bool(torch.equal(rows, expected))
-    dist.destroy_process_group()
 
 
 _STEPS = [
@@ -547,8 +567,6 @@ def _build_dataset_worker(
     rank: int, port: int, task_config_uri: Any, results: Any
 ) -> None:
     """Runs the real build_dataset on two ranks with the setting on, and checks this rank's rows against its store."""
-    import datetime
-
     dist.init_process_group(
         "gloo",
         init_method=f"tcp://127.0.0.1:{port}",
