@@ -29,7 +29,11 @@ from gigl.common.logger import Logger
 from gigl.common.utils.decorator import tf_on_cpu
 from gigl.common.utils.garbage_collection import freeze_gc
 from gigl.common.utils.parse import str_to_bool
-from gigl.distributed.constants import DEFAULT_MASTER_DATA_BUILDING_PORT
+from gigl.distributed.constants import (
+    DEFAULT_MASTER_DATA_BUILDING_PORT,
+    HOT_FEATURE_ROWS_ENV,
+    resolve_hot_feature_rows,
+)
 from gigl.distributed.dist_context import DistributedContext
 from gigl.distributed.dist_dataset import DistDataset
 from gigl.distributed.dist_partitioner import DistPartitioner
@@ -38,13 +42,18 @@ from gigl.distributed.utils import (
     get_internal_ip_from_master_node,
     get_process_group_name,
 )
+from gigl.distributed.utils.hot_feature_rows import (
+    agree_on_outcome,
+    build_hot_feature_rows,
+)
 from gigl.distributed.utils.rpc_init import init_rpc_from_env
 from gigl.distributed.utils.serialized_graph_metadata_translator import (
     convert_pb_to_serialized_graph_metadata,
 )
-from gigl.src.common.types.graph_data import EdgeType
+from gigl.src.common.types.graph_data import EdgeType, NodeType
 from gigl.src.common.types.pb_wrappers.gbml_config import GbmlConfigPbWrapper
 from gigl.src.common.types.pb_wrappers.task_metadata import TaskMetadataType
+from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE
 from gigl.utils.data_splitters import (
     DistNodeAnchorLinkSplitter,
     DistNodeSplitter,
@@ -463,6 +472,72 @@ def _build_dataset_process(
         torch.distributed.destroy_process_group()
 
 
+def _destroy_group_created_here(was_created_here: bool) -> None:
+    """Destroys the default process group if ``build_dataset`` created it; a caller's group is never destroyed."""
+    if was_created_here and torch.distributed.is_initialized():
+        logger.info(
+            "Cleaning up process group as it was initialized inside build_dataset."
+        )
+        torch.distributed.destroy_process_group()
+
+
+def _validated_hot_feature_rows(
+    serialized_graph_metadata: SerializedGraphMetadata, has_distributed_context: bool
+) -> dict[NodeType, Optional[int]]:
+    """``GIGL_HOT_FEATURE_ROWS`` checked before the build, on every rank.
+
+    Checks that the setting parses, that its names are node types of the dataset, and that a process group exists.
+    Then, as a collective, checks that every rank has the same setting.
+    An unset or empty setting returns at once, without any collective.
+
+    Args:
+        serialized_graph_metadata: Tells which node types the dataset has.
+        has_distributed_context: Whether the caller passed a ``distributed_context``, in which case no process group
+            is created by ``build_dataset``.
+
+    Returns:
+        The number of nodes to keep per node type, ``None`` for all; empty when the setting is unset or empty.
+
+    Raises:
+        ValueError: If the setting is invalid, a name is not a node type of the dataset, or there is no process group.
+        RuntimeError: On every rank, if the ranks' settings differ or any rank failed these checks.
+    """
+    failure: Optional[Exception] = None
+    requested: dict[NodeType, Optional[int]] = {}
+    try:
+        for name, count in resolve_hot_feature_rows().items():
+            requested[NodeType(name)] = count
+        node_entity_info = serialized_graph_metadata.node_entity_info
+        if isinstance(node_entity_info, dict):
+            known_types = set(node_entity_info.keys())
+        else:
+            known_types = {DEFAULT_HOMOGENEOUS_NODE_TYPE}
+        unknown = [name for name in requested if name not in known_types]
+        if unknown:
+            raise ValueError(
+                f"{HOT_FEATURE_ROWS_ENV} names {unknown}, which are not node types of the dataset: "
+                f"{sorted(known_types)}"
+            )
+    except ValueError as error:
+        failure = error
+    if failure is None and not requested:
+        return {}
+    if not torch.distributed.is_initialized():
+        if failure is not None:
+            raise failure
+        raise ValueError(
+            f"{HOT_FEATURE_ROWS_ENV} needs an initialized torch.distributed process group in the process that calls "
+            f"build_dataset; none is{' and a distributed_context was passed' if has_distributed_context else ''}."
+        )
+    settings = agree_on_outcome("setting", failure, requested)
+    for setting in settings:
+        if setting != requested:
+            raise RuntimeError(
+                f"{HOT_FEATURE_ROWS_ENV} is not identical on every node: {settings}"
+            )
+    return requested
+
+
 def build_dataset(
     serialized_graph_metadata: SerializedGraphMetadata,
     sample_edge_direction: Union[Literal["in", "out"], str],
@@ -535,6 +610,11 @@ def build_dataset(
     for a type whose bytes per row shrink by more than ``AUTO_MIN_ROW_SAVING_FRACTION``. The encodings are inferred from
     the data, columns that preprocessing already quantized are left alone, and batches are unchanged because loaders
     decode back to float32. Any other value raises ``ValueError``.
+    ``GIGL_HOT_FEATURE_ROWS`` (see ``gigl.distributed.constants``) makes every machine keep the feature rows of the
+    most-referenced nodes of the named node types, so samplers read them locally instead of from their owners. The rows
+    are chosen and fetched in this process after the partitions are built, so a process group must exist, and
+    ``build_dataset`` keeps one it created until then. The setting must be identical on every node, and batches are
+    unchanged. Unset, nothing changes.
     The sampling-weight edge feature is not compressed: it is removed from the edge features before they are.
     See :mod:`gigl.common.utils.feature_quantization.lossless` for the encodings and an example.
 
@@ -543,7 +623,9 @@ def build_dataset(
 
     Raises:
         ValueError: If ``excluded_edge_types`` is set on a homogeneous graph, names an edge type that is
-            not in the graph or a supervision or label edge type, or would exclude every edge type.
+            not in the graph or a supervision or label edge type, or would exclude every edge type; or if
+            ``GIGL_HOT_FEATURE_ROWS`` is invalid.
+        RuntimeError: If ``GIGL_HOT_FEATURE_ROWS`` differs between nodes or the hot rows could not be built on a node.
     """
     serialized_graph_metadata, weight_edge_feat_name = _exclude_edge_types(
         serialized_graph_metadata=serialized_graph_metadata,
@@ -576,8 +658,9 @@ def build_dataset(
     node_rank: int
     master_ip_address: str
     master_dataset_building_ports: tuple[int, int]
+    should_cleanup_distributed_context: bool = False
+    hot_feature_rows_setting: dict[NodeType, Optional[int]] = {}
     if distributed_context is None:
-        should_cleanup_distributed_context: bool = False
         if _dataset_building_port is not None:
             logger.warning(
                 f"Found specified dataset building port {_dataset_building_port} but no distributed context is provided, will instead infer free ports automatically for dataset building"
@@ -597,12 +680,20 @@ def build_dataset(
         ports = get_free_ports_from_master_node(num_ports=2)
         master_dataset_building_ports = (ports[0], ports[1])
 
-        if should_cleanup_distributed_context and torch.distributed.is_initialized():
-            logger.info(
-                "Cleaning up process group as it was initialized inside build_dataset."
+        try:
+            hot_feature_rows_setting = _validated_hot_feature_rows(
+                serialized_graph_metadata, has_distributed_context=False
             )
-            torch.distributed.destroy_process_group()
+        except Exception:
+            _destroy_group_created_here(should_cleanup_distributed_context)
+            raise
+        # With hot rows on, the group is still needed after the build, so it is destroyed then.
+        if not hot_feature_rows_setting:
+            _destroy_group_created_here(should_cleanup_distributed_context)
     else:
+        hot_feature_rows_setting = _validated_hot_feature_rows(
+            serialized_graph_metadata, has_distributed_context=True
+        )
         node_world_size = distributed_context.global_world_size
         node_rank = distributed_context.global_rank
         master_ip_address = distributed_context.main_worker_ip_address
@@ -624,29 +715,38 @@ def build_dataset(
         + f"{master_ip_address}:{master_dataset_building_ports}"
     )
 
-    # Launches process for loading serialized TFRecords from disk into memory, partitioning the data across machines, and storing data inside a GLT dataset class
-    mp.spawn(
-        fn=_build_dataset_process,
-        args=(
-            output_dict,
-            serialized_graph_metadata,
-            master_ip_address,
-            master_dataset_building_ports,
-            node_rank,
-            node_world_size,
-            sample_edge_direction,
-            should_load_tensors_in_parallel,
-            partitioner_class,
-            node_tf_dataset_options,
-            edge_tf_dataset_options,
-            splitter,
-            _ssl_positive_label_percentage,
-            weight_edge_feat_name,
-            retain_edge_ids,
-        ),
-    )
+    try:
+        # Launches process for loading serialized TFRecords from disk into memory, partitioning the data across machines, and storing data inside a GLT dataset class
+        mp.spawn(
+            fn=_build_dataset_process,
+            args=(
+                output_dict,
+                serialized_graph_metadata,
+                master_ip_address,
+                master_dataset_building_ports,
+                node_rank,
+                node_world_size,
+                sample_edge_direction,
+                should_load_tensors_in_parallel,
+                partitioner_class,
+                node_tf_dataset_options,
+                edge_tf_dataset_options,
+                splitter,
+                _ssl_positive_label_percentage,
+                weight_edge_feat_name,
+                retain_edge_ids,
+            ),
+        )
 
-    output_dataset: DistDataset = output_dict["dataset"]
+        output_dataset: DistDataset = output_dict["dataset"]
+        # The rows are built here, in the process that owns the group, because the build subprocesses have ended.
+        if hot_feature_rows_setting:
+            output_dataset.hot_feature_rows = build_hot_feature_rows(
+                output_dataset, hot_feature_rows_setting
+            )
+    finally:
+        if hot_feature_rows_setting:
+            _destroy_group_created_here(should_cleanup_distributed_context)
 
     logger.info(
         f"Dataset Building finished on rank {node_rank} of {node_world_size}, which took {time.time() - dataset_building_start_time:.2f} seconds"

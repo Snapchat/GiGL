@@ -19,6 +19,7 @@ import torch
 
 from gigl.common import Uri
 from gigl.common.logger import Logger
+from gigl.distributed.constants import HOT_FEATURE_ROWS_ENV, resolve_hot_feature_rows
 from gigl.distributed.dataset_factory import build_dataset
 from gigl.distributed.dist_dataset import DistDataset
 from gigl.distributed.dist_partitioner import DistPartitioner
@@ -85,7 +86,14 @@ def build_storage_dataset(
 
     Returns:
         A partitioned :class:`DistDataset` ready to be served.
+
+    Raises:
+        ValueError: If ``GIGL_HOT_FEATURE_ROWS`` is set; hot feature rows are for colocated mode only.
     """
+    if resolve_hot_feature_rows():
+        raise ValueError(
+            f"{HOT_FEATURE_ROWS_ENV} is for colocated mode only; unset it on storage nodes."
+        )
     gbml_config_pb_wrapper = GbmlConfigPbWrapper.get_gbml_config_pb_wrapper_from_uri(
         gbml_config_uri=task_config_uri
     )

@@ -246,7 +246,7 @@ def _node_book(
     return node_pb
 
 
-def _agree(
+def agree_on_outcome(
     step: str,
     failure: Optional[Union[str, BaseException]],
     payload: object = None,
@@ -314,7 +314,7 @@ def raise_unless_every_rank_succeeded(
     Raises:
         RuntimeError: On every rank that did not fail itself, if any rank failed.
     """
-    _agree(step, failure)
+    agree_on_outcome(step, failure)
 
 
 def _run_step(
@@ -336,7 +336,7 @@ def _run_step(
         result, payload = work()
     except Exception as error:
         failure = error
-    return result, _agree(step, failure, payload)
+    return result, agree_on_outcome(step, failure, payload)
 
 
 def _check_request(
