@@ -229,10 +229,11 @@ def resolve_ppr_merge_edge_type_rpcs() -> bool:
 # "item=1000000,category=all". K keeps the K nodes of the type with the highest global in-degree (ties go to the lower
 # node id); "all" keeps every node of the type. For a homogeneous dataset the only valid name is the default homogeneous
 # node type. Allowed values: node types of the dataset that have node features, each at most once, with a positive
-# integer or "all"; anything else raises ValueError in build_dataset before the build starts. Default: unset or empty
-# (off). Colocated mode only: build_storage_dataset (Graph Store) raises when it is set. Used only by samplers built with
-# collect_features=True. Costs, per machine, (8 + served row bytes) per kept node in /dev/shm, and 4 bytes per node of
-# each type with a count, in private memory, while the nodes are chosen. Read once, by the process that calls
+# integer or "all"; a malformed value, a name that is not such a node type, or the lack of a process group raises
+# ValueError in build_dataset before the build starts. Default: unset or empty (off). Colocated mode only:
+# build_storage_dataset (Graph Store) raises when it is set. Used only by samplers built with collect_features=True.
+# Costs, per machine, (8 + served row bytes) per kept node in /dev/shm and, in private memory while the nodes are chosen,
+# 4 bytes per node of each type with a count plus up to 16 bytes per kept node. Read once, by the process that calls
 # build_dataset. Must be identical on every node of a job; build_dataset checks this and raises on every node if not.
 HOT_FEATURE_ROWS_ENV: Final[str] = "GIGL_HOT_FEATURE_ROWS"
 

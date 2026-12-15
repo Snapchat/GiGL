@@ -104,6 +104,24 @@ class ValidatedHotFeatureRowsTest(TestCase):
         with self.assertRaises(ValueError):
             self._validate("tag=5")
 
+    def test_type_without_node_features_raises(self) -> None:
+        metadata = SerializedGraphMetadata(
+            node_entity_info={
+                NodeType("item"): mock.Mock(
+                    feature_keys=["f"], packed_feature_key=None
+                ),
+                NodeType("category"): mock.Mock(
+                    feature_keys=[], packed_feature_key=None
+                ),
+            },
+            edge_entity_info={},
+        )
+        with mock.patch.dict(os.environ, {HOT_FEATURE_ROWS_ENV: "category=5"}):
+            with self.assertRaises(ValueError):
+                _validated_hot_feature_rows(metadata, False)
+        with mock.patch.dict(os.environ, {HOT_FEATURE_ROWS_ENV: "item=5"}):
+            self.assertEqual(_validated_hot_feature_rows(metadata, False), {"item": 5})
+
     def test_homogeneous_accepts_only_the_default_type(self) -> None:
         self.assertEqual(
             self._validate(f"{DEFAULT_HOMOGENEOUS_NODE_TYPE}=5", heterogeneous=False),

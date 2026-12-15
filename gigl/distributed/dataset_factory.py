@@ -486,7 +486,8 @@ def _validated_hot_feature_rows(
 ) -> dict[NodeType, Optional[int]]:
     """``GIGL_HOT_FEATURE_ROWS`` checked before the build, on every rank.
 
-    Checks that the setting parses, that its names are node types of the dataset, and that a process group exists.
+    Checks that the setting parses, that its names are node types of the dataset that have node features, and that a
+    process group exists.
     Then, as a collective, checks that every rank has the same setting.
     An unset or empty setting returns at once, without any collective.
 
@@ -510,13 +511,24 @@ def _validated_hot_feature_rows(
         node_entity_info = serialized_graph_metadata.node_entity_info
         if isinstance(node_entity_info, dict):
             known_types = set(node_entity_info.keys())
+            infos = node_entity_info
         else:
             known_types = {DEFAULT_HOMOGENEOUS_NODE_TYPE}
+            infos = {DEFAULT_HOMOGENEOUS_NODE_TYPE: node_entity_info}
         unknown = [name for name in requested if name not in known_types]
         if unknown:
             raise ValueError(
                 f"{HOT_FEATURE_ROWS_ENV} names {unknown}, which are not node types of the dataset: "
                 f"{sorted(known_types)}"
+            )
+        without_features = [
+            name
+            for name in requested
+            if not infos[name].feature_keys and not infos[name].packed_feature_key
+        ]
+        if without_features:
+            raise ValueError(
+                f"{HOT_FEATURE_ROWS_ENV} names {without_features}, which have no node features to keep."
             )
     except ValueError as error:
         failure = error
