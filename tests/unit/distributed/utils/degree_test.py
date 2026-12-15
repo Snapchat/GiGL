@@ -1,16 +1,23 @@
+from collections import Counter
+from unittest import mock
+
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from absl.testing import absltest
+from graphlearn_torch.data import Topology
 from parameterized import param, parameterized
 
 from gigl.distributed.utils.degree import (
-    _clamp_to_int32,
+    _INT32_MAX,
+    _accumulate_degrees_in_place,
+    _all_reduce_single_degree_tensor,
     _compute_degrees_from_topology,
+    _get_degree_reduce_context,
     _pad_to_size,
     compute_and_broadcast_degree_tensor,
 )
-from gigl.src.common.types.graph_data import EdgeType, NodeType
+from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
 from gigl.utils.csr import CompactTopology
 from tests.test_assets.distributed.test_dataset import (
     DEFAULT_HETEROGENEOUS_EDGE_INDICES,
@@ -214,6 +221,332 @@ class TestLocalWorldSizeCorrection(TestCase):
         )
 
 
+def _sum_and_saturate_reference(degrees_per_source: list[torch.Tensor]) -> torch.Tensor:
+    """Sum degree tensors of possibly different lengths in int64, then saturate to int32."""
+    total = torch.zeros(
+        max((len(degrees) for degrees in degrees_per_source), default=0),
+        dtype=torch.int64,
+    )
+    for degrees in degrees_per_source:
+        total[: len(degrees)] += degrees.to(torch.int64)
+    return total.clamp(max=_INT32_MAX).to(torch.int32)
+
+
+def _random_degrees(
+    length: int, seed: int, high: int = 1000, num_saturated: int = 0
+) -> torch.Tensor:
+    """Random int32 degrees in ``[0, high)``, with the first entries set to int32 max."""
+    generator = torch.Generator().manual_seed(seed)
+    degrees = torch.randint(0, high, (length,), generator=generator, dtype=torch.int32)
+    degrees[:num_saturated] = _INT32_MAX
+    return degrees
+
+
+class TestAccumulateDegreesInPlace(TestCase):
+    """Tests for summing per-edge-type degrees in bounded int64 slices."""
+
+    @parameterized.expand(
+        [
+            param("single_source", lengths=[10], chunk_size=4),
+            param("size_not_divisible_by_chunk", lengths=[10, 10, 10], chunk_size=3),
+            param("size_divisible_by_chunk", lengths=[12, 12], chunk_size=4),
+            param("size_smaller_than_one_chunk", lengths=[5, 5, 5], chunk_size=100),
+            param("chunk_of_one", lengths=[7, 7], chunk_size=1),
+            param("later_source_longer", lengths=[4, 9, 13], chunk_size=5),
+            param("later_source_shorter", lengths=[13, 9, 4], chunk_size=5),
+        ]
+    )
+    def test_summing_edge_types_matches_an_int64_reference_for_any_chunk_size(
+        self, _, lengths: list[int], chunk_size: int
+    ) -> None:
+        sources = [
+            _random_degrees(length, seed=seed) for seed, length in enumerate(lengths)
+        ]
+
+        total = sources[0].clone()
+        for source in sources[1:]:
+            total = _accumulate_degrees_in_place(total, source, chunk_size=chunk_size)
+
+        self.assertEqual(total.dtype, torch.int32)
+        self.assert_tensor_equality(total, _sum_and_saturate_reference(sources))
+
+    @parameterized.expand(
+        [
+            param("both_at_max", existing=[_INT32_MAX, 5], added=[_INT32_MAX, 5]),
+            param("max_plus_one", existing=[_INT32_MAX, 0], added=[1, 0]),
+            param("two_halves_overflow", existing=[2**30 + 1], added=[2**30 + 1]),
+            param("below_max_is_exact", existing=[_INT32_MAX - 3], added=[3]),
+        ]
+    )
+    def test_a_sum_above_int32_max_saturates_instead_of_wrapping(
+        self, _, existing: list[int], added: list[int]
+    ) -> None:
+        existing_degrees = torch.tensor(existing, dtype=torch.int32)
+        added_degrees = torch.tensor(added, dtype=torch.int32)
+
+        total = _accumulate_degrees_in_place(
+            existing_degrees, added_degrees, chunk_size=1
+        )
+
+        self.assertTrue(bool((total >= 0).all()))
+        expected = torch.tensor(
+            [min(left + right, _INT32_MAX) for left, right in zip(existing, added)],
+            dtype=torch.int32,
+        )
+        self.assert_tensor_equality(total, expected)
+
+    def test_saturating_across_many_edge_types_never_goes_negative(self) -> None:
+        sources = [_random_degrees(9, seed=seed, num_saturated=4) for seed in range(5)]
+
+        total = sources[0].clone()
+        for source in sources[1:]:
+            total = _accumulate_degrees_in_place(total, source, chunk_size=2)
+
+        self.assertTrue(bool((total >= 0).all()))
+        self.assert_tensor_equality(total[:4], torch.full((4,), _INT32_MAX).int())
+        self.assert_tensor_equality(total, _sum_and_saturate_reference(sources))
+
+    def test_a_running_total_that_is_long_enough_is_updated_in_place(self) -> None:
+        existing = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
+
+        total = _accumulate_degrees_in_place(
+            existing, torch.tensor([10, 10], dtype=torch.int32), chunk_size=1
+        )
+
+        self.assertEqual(total.data_ptr(), existing.data_ptr())
+        self.assert_tensor_equality(
+            existing, torch.tensor([11, 12, 3, 4], dtype=torch.int32)
+        )
+
+    def test_longer_degrees_extend_the_running_total_with_zeros(self) -> None:
+        total = _accumulate_degrees_in_place(
+            torch.tensor([1, 2], dtype=torch.int32),
+            torch.tensor([10, 10, 10, 10, 10], dtype=torch.int32),
+            chunk_size=2,
+        )
+
+        self.assert_tensor_equality(
+            total, torch.tensor([11, 12, 10, 10, 10], dtype=torch.int32)
+        )
+
+    @parameterized.expand(
+        [
+            param("both_empty", existing=[], added=[], expected=[]),
+            param("empty_existing", existing=[], added=[4, 5], expected=[4, 5]),
+            param("empty_degrees", existing=[4, 5], added=[], expected=[4, 5]),
+        ]
+    )
+    def test_an_empty_side_leaves_the_other_side_unchanged(
+        self, _, existing: list[int], added: list[int], expected: list[int]
+    ) -> None:
+        total = _accumulate_degrees_in_place(
+            torch.tensor(existing, dtype=torch.int32),
+            torch.tensor(added, dtype=torch.int32),
+            chunk_size=3,
+        )
+
+        self.assertEqual(total.dtype, torch.int32)
+        self.assert_tensor_equality(total, torch.tensor(expected, dtype=torch.int32))
+
+
+class TestMultiEdgeTypeDegreeAccumulation(TestCase):
+    """End-to-end degree summation across edge types sharing an anchor node type."""
+
+    def setUp(self):
+        super().setUp()
+        create_test_process_group()
+
+    def tearDown(self):
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+        super().tearDown()
+
+    def test_degrees_sum_across_edge_types_that_share_an_anchor_type(self) -> None:
+        # Three edge types; two of them anchor on USER when edge_dir is "out".
+        edge_rows: dict[EdgeType, torch.Tensor] = {
+            EdgeType(USER, Relation("to"), STORY): torch.tensor([0, 0, 1, 3, 3, 3]),
+            EdgeType(USER, Relation("follows"), USER): torch.tensor([0, 2, 2, 2, 5]),
+            EdgeType(STORY, Relation("to"), USER): torch.tensor([0, 1, 1]),
+        }
+        graph = {}
+        rows_by_anchor_type: dict[NodeType, list[torch.Tensor]] = {}
+        for edge_type, rows in edge_rows.items():
+            coo = torch.stack([rows, torch.arange(rows.numel())])
+            topology = CompactTopology(coo, layout="CSR", compressed_id_offset=0)
+            graph[edge_type] = mock.Mock(topo=topology)
+            rows_by_anchor_type.setdefault(edge_type.src_node_type, []).append(rows)
+
+        result = compute_and_broadcast_degree_tensor(graph, "out")
+
+        assert not isinstance(result, torch.Tensor)
+        self.assertEqual(set(result.keys()), {USER, STORY})
+        for anchor_type, rows_list in rows_by_anchor_type.items():
+            all_rows = torch.cat(rows_list)
+            self.assertGreaterEqual(
+                result[anchor_type].numel(), int(all_rows.max()) + 1
+            )
+            expected = torch.bincount(
+                all_rows, minlength=result[anchor_type].numel()
+            ).to(torch.int32)
+            self.assert_tensor_equality(result[anchor_type], expected)
+
+
+def _make_topology_stub(indptr: torch.Tensor) -> Topology:
+    """A topology exposing only ``indptr``, so the indptr dtype can be chosen freely."""
+    topology = mock.MagicMock(spec=Topology)
+    topology.indptr = indptr
+    return topology
+
+
+def _run_all_reduce_single_degree_tensor(
+    rank: int,
+    world_size: int,
+    init_method: str,
+    per_rank_degrees: list[torch.Tensor],
+    per_rank_machine: list[str],
+    chunk_size: int,
+    expected_degrees: torch.Tensor,
+) -> None:
+    """All-reduces this rank's degrees with the machine layout in ``per_rank_machine``."""
+    dist.init_process_group(
+        backend="gloo", init_method=init_method, world_size=world_size, rank=rank
+    )
+    try:
+        with mock.patch(
+            "gigl.distributed.utils.degree.get_internal_ip_from_all_ranks",
+            return_value=per_rank_machine,
+        ):
+            local_world_size, device = _get_degree_reduce_context()
+        assert local_world_size == Counter(per_rank_machine)[per_rank_machine[rank]]
+
+        result = _all_reduce_single_degree_tensor(
+            per_rank_degrees[rank].clone(), local_world_size, device, chunk_size
+        )
+
+        assert result.dtype == torch.int32
+        assert bool((result >= 0).all()), f"Negative degree in {result}"
+        assert_tensor_equality(result, expected_degrees)
+    finally:
+        dist.destroy_process_group()
+
+
+class TestChunkedAllReduce(TestCase):
+    """Multi-process tests for the over-count correction, padding and saturation.
+
+    Each rank claims a machine id, so tests can place several ranks on one
+    machine (``local_world_size`` > 1) or one rank per machine. Chunk
+    boundaries are covered in-process by ``TestChunkBoundaries``.
+    """
+
+    @parameterized.expand(
+        [
+            param(
+                "two_ranks_on_one_machine_are_not_double_counted",
+                per_rank_degrees=[[3, 5, 2, 7, 1], [3, 5, 2, 7, 1]],
+                per_rank_machine=["a", "a"],
+                chunk_size=2,
+                expected=[3, 5, 2, 7, 1],
+            ),
+            param(
+                "ranks_with_different_lengths_are_zero_padded",
+                per_rank_degrees=[[1, 2, 3, 4, 5], [10, 20, 30]],
+                per_rank_machine=["a", "b"],
+                chunk_size=2,
+                expected=[11, 22, 33, 4, 5],
+            ),
+            param(
+                "int32_max_degrees_saturate_instead_of_wrapping",
+                per_rank_degrees=[
+                    [_INT32_MAX, _INT32_MAX - 1, 5],
+                    [_INT32_MAX, _INT32_MAX - 1, 5],
+                ],
+                per_rank_machine=["a", "b"],
+                chunk_size=2,
+                expected=[_INT32_MAX, _INT32_MAX, 10],
+            ),
+        ]
+    )
+    def test_chunked_all_reduce_sums_ranks_and_corrects_the_over_count(
+        self,
+        _,
+        per_rank_degrees: list[list[int]],
+        per_rank_machine: list[str],
+        chunk_size: int,
+        expected: list[int],
+    ) -> None:
+        world_size = len(per_rank_degrees)
+        mp.spawn(
+            fn=_run_all_reduce_single_degree_tensor,
+            args=(
+                world_size,
+                get_process_group_init_method(),
+                [
+                    torch.tensor(degrees, dtype=torch.int32)
+                    for degrees in per_rank_degrees
+                ],
+                per_rank_machine,
+                chunk_size,
+                torch.tensor(expected, dtype=torch.int32),
+            ),
+            nprocs=world_size,
+        )
+
+
+class TestChunkBoundaries(TestCase):
+    """In-process chunk-boundary tests for the all-reduce on a one-rank group."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        create_test_process_group()
+
+    def tearDown(self) -> None:
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+        super().tearDown()
+
+    @parameterized.expand(
+        [
+            param("size_smaller_than_one_chunk", size=3, chunk_size=1_000),
+            param("size_divisible_by_chunk", size=4, chunk_size=2),
+            param("size_not_divisible_by_chunk", size=10, chunk_size=4),
+            param("one_element_per_chunk", size=5, chunk_size=1),
+            param("empty", size=0, chunk_size=4),
+        ]
+    )
+    def test_every_element_is_reduced_exactly_once(
+        self, _, size: int, chunk_size: int
+    ) -> None:
+        degrees = torch.arange(size, dtype=torch.int32) * 3 + 1
+        expected = degrees.clone()
+
+        result = _all_reduce_single_degree_tensor(
+            degrees,
+            local_world_size=1,
+            device=torch.device("cpu"),
+            chunk_size=chunk_size,
+        )
+
+        self.assertEqual(result.dtype, torch.int32)
+        self.assert_tensor_equality(result, expected)
+
+    def test_an_unpadded_input_is_reused_as_the_output_buffer(self) -> None:
+        degrees = torch.tensor([4, 0, 7], dtype=torch.int32)
+
+        result = _all_reduce_single_degree_tensor(
+            degrees, local_world_size=1, device=torch.device("cpu"), chunk_size=2
+        )
+
+        self.assertEqual(result.data_ptr(), degrees.data_ptr())
+
+    def test_non_int32_input_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            _all_reduce_single_degree_tensor(
+                torch.tensor([1, 2], dtype=torch.int64),
+                local_world_size=1,
+                device=torch.device("cpu"),
+            )
+
+
 class TestDatasetDegreeProperty(TestCase):
     """Tests for DistDataset.degree_tensor property."""
 
@@ -334,15 +667,66 @@ class TestHelperFunctions(TestCase):
             _compute_degrees_from_topology(full),
         )
 
-    def test_clamp_to_int32(self):
-        """Test that large degree values clamp before conversion."""
-        int32_max = torch.iinfo(torch.int32).max
-        tensor = torch.tensor([0, int32_max, int32_max + 1], dtype=torch.int64)
-        expected = torch.tensor([0, int32_max, int32_max], dtype=torch.int32)
+    @parameterized.expand(
+        [
+            param("int32_indptr", dtype=torch.int32),
+            param("int64_indptr", dtype=torch.int64),
+        ]
+    )
+    def test_degrees_are_exact_int32_for_either_indptr_dtype(
+        self, _, dtype: torch.dtype
+    ) -> None:
+        indptr = torch.tensor([0, 3, 3, 8, 9], dtype=dtype)
 
-        result = _clamp_to_int32(tensor)
+        degrees = _compute_degrees_from_topology(_make_topology_stub(indptr))
 
-        self.assert_tensor_equality(result, expected)
+        self.assertEqual(degrees.dtype, torch.int32)
+        self.assert_tensor_equality(
+            degrees, torch.tensor([3, 0, 5, 1], dtype=torch.int32)
+        )
+
+    @parameterized.expand(
+        [
+            param("no_offset", compressed_id_offset=0),
+            param("with_offset", compressed_id_offset=3),
+        ]
+    )
+    def test_sliced_degrees_match_a_single_slice(
+        self, _, compressed_id_offset: int
+    ) -> None:
+        coo = torch.tensor([[0, 0, 2, 4, 4, 4, 6], [0, 1, 2, 0, 1, 3, 5]])
+        topology = CompactTopology(
+            coo,
+            layout="CSR",
+            num_rows=7,
+            compressed_id_offset=compressed_id_offset,
+        )
+        expected = _compute_degrees_from_topology(topology)
+
+        # A slice size that does not divide the row count exercises the partial last slice.
+        with mock.patch("gigl.distributed.utils.degree._DEGREE_ACCUMULATE_CHUNK", 2):
+            sliced = _compute_degrees_from_topology(topology)
+
+        self.assert_tensor_equality(sliced, expected)
+
+    def test_an_int32_indptr_difference_at_the_limit_is_kept(self) -> None:
+        indptr = torch.tensor([0, _INT32_MAX, _INT32_MAX], dtype=torch.int32)
+
+        degrees = _compute_degrees_from_topology(_make_topology_stub(indptr))
+
+        self.assert_tensor_equality(
+            degrees, torch.tensor([_INT32_MAX, 0], dtype=torch.int32)
+        )
+
+    def test_an_int64_indptr_difference_above_int32_max_saturates(self) -> None:
+        indptr = torch.tensor([0, 2**31 + 5, 2**31 + 6], dtype=torch.int64)
+
+        degrees = _compute_degrees_from_topology(_make_topology_stub(indptr))
+
+        self.assertEqual(degrees.dtype, torch.int32)
+        self.assert_tensor_equality(
+            degrees, torch.tensor([_INT32_MAX, 1], dtype=torch.int32)
+        )
 
     def test_compute_degrees_from_topology_all_zeros(self):
         """Test _compute_degrees_from_topology with all-zero indptr (no edges)."""
