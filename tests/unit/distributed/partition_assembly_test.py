@@ -9,8 +9,8 @@ from parameterized import param, parameterized
 
 from gigl.distributed.dist_partitioner import (
     DistPartitioner,
-    _assemble_edge_feature_chunks,
-    _copy_chunks_into,
+    _allocate_joined,
+    _write_chunks_into,
 )
 from gigl.utils.share_memory import is_disk_backed
 from tests.test_assets.test_case import TestCase
@@ -137,14 +137,63 @@ class PartitionAssemblyTest(TestCase):
         )
         torch.testing.assert_close(labels, torch.arange(1000).unsqueeze(1))
 
-    def test_copy_chunks_into_keeps_chunk_order(self) -> None:
+    def test_assemble_node_chunks_falls_back_to_block_fill_when_shared_memory_lands_on_disk(
+        self,
+    ) -> None:
+        # The first spill attempt fails, so the all-RAM branch is taken. Then the cgroup looks full,
+        # so allocate_preshared puts the scattered features on disk instead of in memory.
+        chunks = _received_chunks(num_nodes=1000, num_chunks=7, seed=8)
+
+        with (
+            self._spill_env(True),
+            mock.patch(
+                "gigl.distributed.dist_partitioner.allocate_disk_backed",
+                return_value=None,
+            ),
+            mock.patch(
+                "gigl.utils.share_memory.available_memory_bytes", return_value=0
+            ),
+            mock.patch(
+                "gigl.distributed.dist_partitioner._write_chunks_into"
+            ) as write_chunks_into,
+        ):
+            assembled = DistPartitioner()._assemble_node_chunks(
+                chunks, [0, 1, 2], node_id_position=2
+            )
+
+        write_chunks_into.assert_not_called()
+        self.assertEqual(chunks, [])
+        self.assertTrue(is_disk_backed(assembled[0]))
+        torch.testing.assert_close(assembled[2], torch.arange(1000), rtol=0, atol=0)
+        torch.testing.assert_close(
+            assembled[0], torch.arange(1000).float().unsqueeze(1).repeat(1, 3)
+        )
+        torch.testing.assert_close(assembled[1], torch.arange(1000).unsqueeze(1))
+
+    @parameterized.expand(
+        [
+            param("in_chunk_order", scattered=False),
+            param("to_scattered_rows", scattered=True),
+        ]
+    )
+    def test_write_chunks_into(self, _, scattered: bool) -> None:
         chunks = _received_chunks(num_nodes=1000, num_chunks=7, seed=5)
-        expected = {
+        joined = {
             field: torch.cat([chunk[field] for chunk in chunks]) for field in (0, 2)
         }
-        destinations = {field: torch.empty_like(expected[field]) for field in (0, 2)}
+        destination_rows = None
+        expected = joined
+        if scattered:
+            destination_rows = torch.randperm(
+                1000, generator=torch.Generator().manual_seed(9)
+            )
+            expected = {}
+            for field, tensor in joined.items():
+                expected[field] = torch.empty_like(tensor)
+                expected[field][destination_rows] = tensor
+        destinations = {field: torch.empty_like(joined[field]) for field in (0, 2)}
 
-        _copy_chunks_into(chunks, destinations)
+        _write_chunks_into(chunks, destinations, destination_rows)
 
         self.assertEqual(chunks, [])
         for field, reference in expected.items():
@@ -156,9 +205,7 @@ class PartitionAssemblyTest(TestCase):
             param("on_disk", spill=True),
         ]
     )
-    def test_assemble_edge_feature_chunks_keeps_chunk_order(
-        self, _, spill: bool
-    ) -> None:
+    def test_allocate_joined_in_order_is_preshared(self, _, spill: bool) -> None:
         # Edge chunks are (features, packed features) here; only the order the chunks arrive in matters.
         chunks = _received_chunks(num_nodes=1000, num_chunks=7, seed=6)
         expected = {
@@ -168,7 +215,8 @@ class PartitionAssemblyTest(TestCase):
         # min_bytes=1 puts every tensor at or above the threshold, so allocate_preshared does not
         # hand back a plain tensor.
         with self._spill_env(spill):
-            assembled = _assemble_edge_feature_chunks(chunks, [0, 1])
+            assembled = _allocate_joined(chunks, [0, 1], scattered=False)
+            _write_chunks_into(chunks, assembled)
 
         self.assertEqual(chunks, [])
         for field, reference in expected.items():
@@ -179,8 +227,39 @@ class PartitionAssemblyTest(TestCase):
         data_pointer = assembled[0].data_ptr()
         self.assertEqual(assembled[0].share_memory_().data_ptr(), data_pointer)
 
-    def test_assemble_edge_feature_chunks_without_features_leaves_chunks(self) -> None:
-        chunks = _received_chunks(num_nodes=10, num_chunks=2, seed=7)
+    def test_allocate_joined_checks_the_total_shared_size(self) -> None:
+        # Features are 12000 B and labels 8000 B. /dev/shm has room for either alone above the
+        # 2 GiB reserve, but not for both.
+        chunks = _received_chunks(num_nodes=1000, num_chunks=7, seed=10)
+        free_bytes = 2 * 2**30 + 15000
 
-        self.assertEqual(_assemble_edge_feature_chunks(chunks, []), {})
-        self.assertEqual(len(chunks), 2)
+        with (
+            self._spill_env(False),
+            mock.patch(
+                "gigl.utils.share_memory.os.statvfs",
+                return_value=mock.Mock(f_bavail=free_bytes, f_frsize=1),
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                _allocate_joined(chunks, [0, 1], scattered=True)
+            # Either one alone fits.
+            _allocate_joined(chunks, [0], scattered=True)
+
+    def test_allocate_joined_skips_the_check_for_small_or_plain_tensors(self) -> None:
+        # Nothing reaches shared memory: features and labels are below the threshold and the ids
+        # are plain. A full /dev/shm must not block that.
+        chunks = _received_chunks(num_nodes=1000, num_chunks=7, seed=11)
+
+        with (
+            self._spill_env(False, min_bytes=1 << 20),
+            mock.patch(
+                "gigl.utils.share_memory.os.statvfs",
+                return_value=mock.Mock(f_bavail=0, f_frsize=1),
+            ),
+        ):
+            assembled = _allocate_joined(
+                chunks, [0, 1, 2], scattered=True, plain_positions=frozenset({2})
+            )
+
+        for tensor in assembled.values():
+            self.assertFalse(tensor.is_shared())
