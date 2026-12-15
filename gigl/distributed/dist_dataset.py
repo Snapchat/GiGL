@@ -1337,6 +1337,7 @@ class DistDataset(glt.distributed.DistDataset):
         Optional[Union[torch.Tensor, dict[NodeType, torch.Tensor]]],
         Optional[int],
         Optional[Union[torch.Tensor, dict[EdgeType, torch.Tensor]]],
+        Optional[dict[NodeType, "HotFeatureRows"]],
     ]:
         """
         Serializes the member variables of the DistDatasetClass
