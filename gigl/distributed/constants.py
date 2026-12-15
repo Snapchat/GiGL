@@ -1,5 +1,5 @@
 import os
-from typing import Final
+from typing import Final, Optional
 
 from gigl.common.logger import Logger
 
@@ -222,3 +222,67 @@ def resolve_ppr_merge_edge_type_rpcs() -> bool:
         ValueError: If the value is not ``on`` or ``off``.
     """
     return _on_off_from_env(PPR_MERGE_EDGE_TYPE_RPCS_ENV)
+
+
+# Node feature rows that every machine keeps a copy of, so that the sampler reads them from local shared memory instead
+# of asking the machine that owns them. Format: comma-separated "<node type>=<K or all>", for example
+# "item=1000000,category=all". K keeps the K nodes of the type with the highest global in-degree (ties go to the lower
+# node id); "all" keeps every node of the type. For a homogeneous dataset the only valid name is the default homogeneous
+# node type. Allowed values: node types of the dataset that have node features, each at most once, with a positive
+# integer or "all"; anything else raises ValueError in build_dataset before the build starts. Default: unset or empty
+# (off). Colocated mode only: build_storage_dataset (Graph Store) raises when it is set. Used only by samplers built with
+# collect_features=True. Costs, per machine, (8 + served row bytes) per kept node in /dev/shm, and 4 bytes per node of
+# each type with a count, in private memory, while the nodes are chosen. Read once, by the process that calls
+# build_dataset. Must be identical on every node of a job; build_dataset checks this and raises on every node if not.
+HOT_FEATURE_ROWS_ENV: Final[str] = "GIGL_HOT_FEATURE_ROWS"
+
+
+def resolve_hot_feature_rows() -> dict[str, Optional[int]]:
+    """Node types whose feature rows every machine keeps, from ``GIGL_HOT_FEATURE_ROWS``.
+
+    See the comment above ``HOT_FEATURE_ROWS_ENV`` for what the setting does.
+
+    Example:
+        >>> import os
+        >>> os.environ["GIGL_HOT_FEATURE_ROWS"] = "item=1000000, category=all"
+        >>> resolve_hot_feature_rows()
+        {'item': 1000000, 'category': None}
+        >>> del os.environ["GIGL_HOT_FEATURE_ROWS"]
+
+    Returns:
+        Per node type name, in the order given, the number of nodes to keep, or ``None`` for all of them; empty when
+        the variable is unset or empty.
+
+    Raises:
+        ValueError: If an entry is not ``<name>=<positive integer or all>``, or a name appears twice.
+    """
+    raw = os.environ.get(HOT_FEATURE_ROWS_ENV, "")
+    hot_rows: dict[str, Optional[int]] = {}
+    for entry in raw.split(","):
+        stripped = entry.strip()
+        if not stripped:
+            continue
+        name, separator, count_text = stripped.partition("=")
+        name = name.strip()
+        count_text = count_text.strip().lower()
+        if not separator or not name or not count_text:
+            raise ValueError(
+                f"{HOT_FEATURE_ROWS_ENV} entry {stripped!r} is not '<node type>=<count or all>'"
+            )
+        if name in hot_rows:
+            raise ValueError(f"{HOT_FEATURE_ROWS_ENV} names {name!r} twice")
+        if count_text == "all":
+            hot_rows[name] = None
+            continue
+        try:
+            count = int(count_text)
+        except ValueError:
+            raise ValueError(
+                f"{HOT_FEATURE_ROWS_ENV} entry {stripped!r}: {count_text!r} is not a positive integer or 'all'"
+            ) from None
+        if count < 1:
+            raise ValueError(
+                f"{HOT_FEATURE_ROWS_ENV} entry {stripped!r}: the count must be at least 1"
+            )
+        hot_rows[name] = count
+    return hot_rows
