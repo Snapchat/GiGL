@@ -494,9 +494,9 @@ def _check_num_cached_node_feature_rows(
                 )
             requested[node_type] = (count, node_infos[node_type])
     for name, (count, info) in requested.items():
-        if count < 1:
+        if count < 1 and count != -1:
             raise ValueError(
-                f"num_cached_node_feature_rows for {name} must be at least 1, got {count}."
+                f"num_cached_node_feature_rows for {name} must be at least 1, or -1 for every node, got {count}."
             )
         if not info.feature_keys and not info.packed_feature_key:
             raise ValueError(
@@ -587,10 +587,10 @@ def build_dataset(
             RPC timeouts, such as those of the partitioner, are unaffected.
         num_cached_node_feature_rows (Optional[Union[int, dict[NodeType, int]]]): How many nodes, per node
             type, every machine keeps a copy of the feature rows of: an int for a homogeneous dataset, or a
-            dict of node type to count. The kept nodes are those that the most stored edges pull in as a
-            sampled neighbor (ties go to the lower node id), which other machines' batches ask for most
-            often; samplers built with node features then read these rows from local memory instead of
-            asking their owners. Batches are unchanged.
+            dict of node type to count. A count of -1 keeps every node of the type. The kept nodes are
+            those that the most stored edges pull in as a sampled neighbor (ties go to the lower node id),
+            which other machines' batches ask for most often; samplers built with node features then read
+            these rows from local memory instead of asking their owners. Batches are unchanged.
 
             Costs, per machine, ``count x (8 + bytes per served row)`` of shared memory (spilled to
             disk if memory is short), and while the nodes are chosen, about 24 bytes per node of the

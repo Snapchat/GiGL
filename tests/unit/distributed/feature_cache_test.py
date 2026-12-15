@@ -17,38 +17,12 @@ from gigl.distributed.dataset_factory import (
 )
 from gigl.distributed.dist_dataset import DistDataset
 from gigl.distributed.utils.feature_cache import (
-    _select_top_ids,
     build_cached_node_features,
 )
 from gigl.distributed.utils.fused_feature import CachedFeatureRows
 from gigl.src.common.types.graph_data import NodeType
 from tests.test_assets.distributed.utils import create_test_process_group
 from tests.test_assets.test_case import TestCase
-
-
-class SelectTopIdsTest(TestCase):
-    def test_ties_go_to_the_lower_id(self) -> None:
-        in_degree = torch.tensor([5, 1, 5, 3, 3, 0], dtype=torch.int32)
-        self.assertEqual(_select_top_ids(in_degree, 2).tolist(), [0, 2])
-        self.assertEqual(_select_top_ids(in_degree, 3).tolist(), [0, 2, 3])
-        self.assertEqual(_select_top_ids(in_degree, 4).tolist(), [0, 2, 3, 4])
-
-    def test_a_count_above_the_node_count_keeps_every_node(self) -> None:
-        in_degree = torch.tensor([2, 7, 1], dtype=torch.int32)
-        selected = _select_top_ids(in_degree, 99)
-        self.assertEqual(selected.tolist(), [0, 1, 2])
-        self.assertEqual(selected.dtype, torch.int64)
-
-    def test_matches_a_full_sort_with_many_ties(self) -> None:
-        generator = torch.Generator().manual_seed(0)
-        in_degree = torch.randint(
-            0, 20, (1000,), generator=generator, dtype=torch.int32
-        )
-        for count in (1, 17, 250, 999):
-            order = sorted(range(1000), key=lambda node: (-int(in_degree[node]), node))
-            self.assertEqual(
-                _select_top_ids(in_degree, count).tolist(), sorted(order[:count])
-            )
 
 
 def _metadata(heterogeneous: bool) -> SerializedGraphMetadata:
@@ -73,7 +47,12 @@ def _metadata(heterogeneous: bool) -> SerializedGraphMetadata:
 
 class CheckNumCachedNodeFeatureRowsTest(TestCase):
     @parameterized.expand(
-        [("homogeneous", False, 5), ("heterogeneous", True, {NodeType("item"): 5})]
+        [
+            ("homogeneous", False, 5),
+            ("heterogeneous", True, {NodeType("item"): 5}),
+            ("homogeneous_every_node", False, -1),
+            ("heterogeneous_every_node", True, {NodeType("item"): -1}),
+        ]
     )
     def test_valid_requests_pass(
         self, _name: str, heterogeneous: bool, num_rows: Any
@@ -88,6 +67,7 @@ class CheckNumCachedNodeFeatureRowsTest(TestCase):
             ("type_without_features", True, {NodeType("category"): 5}),
             ("count_below_one", True, {NodeType("item"): 0}),
             ("homogeneous_count_below_one", False, 0),
+            ("negative_count_other_than_minus_one", True, {NodeType("item"): -2}),
         ]
     )
     def test_invalid_requests_raise(

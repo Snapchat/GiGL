@@ -47,6 +47,7 @@ def build_cached_node_features(
     Args:
         dataset: This rank's partition of the built dataset.
         num_rows: Nodes to keep: one count for homogeneous or labeled homogeneous data, or one per node type.
+            A count of -1 keeps every node of the type.
 
     Returns:
         The cached rows, shaped like ``dataset.node_features``; ``None`` with one rank, which holds every row.
@@ -122,23 +123,6 @@ def build_cached_node_features(
     return cached
 
 
-def _select_top_ids(occurrences: torch.Tensor, count: int) -> torch.Tensor:
-    """The ids of the ``count`` largest entries of ``occurrences``, sorted ascending; ties go to the lower id.
-
-    The stable sort keeps equal entries in id order, so every rank that holds the same tensor selects the same ids.
-
-    Example:
-        >>> _select_top_ids(torch.tensor([5, 1, 5, 3, 3, 0]), 3).tolist()
-        [0, 2, 3]
-    """
-    return (
-        torch.sort(occurrences, descending=True, stable=True)
-        .indices[:count]
-        .sort()
-        .values
-    )
-
-
 def _build_one(
     name: str,
     store: FusedFeatureStore,
@@ -154,7 +138,15 @@ def _build_one(
     start_time = time.monotonic()
     store.lazy_init_with_ipc_handle()
     num_nodes = occurrences.numel()
-    selected = _select_top_ids(occurrences, count)
+    if count == -1:
+        count = num_nodes
+    # The stable sort keeps equal counts in id order, so ties go to the lower id and every rank selects the same ids.
+    selected = (
+        torch.sort(occurrences, descending=True, stable=True)
+        .indices[:count]
+        .sort()
+        .values
+    )
     edge_share = int(occurrences[selected].sum(dtype=torch.int64)) / max(
         1, int(occurrences.sum(dtype=torch.int64))
     )
@@ -190,6 +182,7 @@ def _build_one(
             torch.distributed.broadcast(chunk, src=owner)
             rows[start:end] = chunk.cpu()
         owner_start = owner_end
+    # allocate_preshared returns a plain tensor below its spill threshold; share those, the others are already shared.
     share_memory(entity=keys)
     share_memory(entity=rows)
     logger.info(
