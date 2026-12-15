@@ -1,4 +1,4 @@
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 from unittest.mock import Mock, patch
 
 import torch
@@ -432,55 +432,121 @@ def _rank_partition(
     return edge_index[:, rank * block : (rank + 1) * block]
 
 
-def _in_degree_worker(
+def _in_degree_scenario(
     rank: int,
     world_size: int,
-    init_method: str,
     edge_dir: Literal["in", "out"],
     homogeneous: bool,
     contiguous: bool,
     chunk: Optional[int],
     node_types: list[NodeType],
+) -> dict[NodeType, tuple[torch.Tensor, bool]]:
+    """Holds this rank's partition of the edges and returns the global in-degree and whether it is shared."""
+    if homogeneous:
+        dataset = create_homogeneous_dataset(
+            edge_index=_rank_partition(
+                _HOMOGENEOUS_EDGE_INDEX, rank, world_size, contiguous
+            ),
+            edge_dir=edge_dir,
+        )
+    else:
+        edge_indices = {
+            edge_type: _rank_partition(edge_index, rank, world_size, contiguous)
+            for edge_type, edge_index in _IN_DEGREE_EDGE_INDICES.items()
+        }
+        edge_indices[USER_TO_STORY_POSITIVE_LABEL] = torch.tensor([[0, 1], [3, 3]])
+        dataset = create_heterogeneous_dataset(
+            edge_indices=edge_indices, edge_dir=edge_dir
+        )
+    assert dataset.graph is not None
+    num_nodes = (
+        {DEFAULT_HOMOGENEOUS_NODE_TYPE: 5} if homogeneous else _IN_DEGREE_NUM_NODES
+    )
+    with patch(
+        "gigl.distributed.utils.degree._IN_DEGREE_CHUNK",
+        chunk or degree._IN_DEGREE_CHUNK,
+    ):
+        result = compute_global_in_degree(
+            dataset.graph, edge_dir, node_types, num_nodes
+        )
+    return {
+        node_type: (tensor.clone(), tensor.is_shared())
+        for node_type, tensor in result.items()
+    }
+
+
+def _in_degree_worker(
+    rank: int,
+    world_size: int,
+    init_method: str,
+    scenarios: list[dict[str, Any]],
     results: dict,
 ) -> None:
-    """Worker: holds its own partition of the edges and records the result of the global in-degree."""
+    """Worker: runs every scenario, one after another, in one process group."""
     dist.init_process_group(
         backend="gloo", init_method=init_method, world_size=world_size, rank=rank
     )
     try:
-        if homogeneous:
-            dataset = create_homogeneous_dataset(
-                edge_index=_rank_partition(
-                    _HOMOGENEOUS_EDGE_INDEX, rank, world_size, contiguous
-                ),
-                edge_dir=edge_dir,
-            )
-        else:
-            edge_indices = {
-                edge_type: _rank_partition(edge_index, rank, world_size, contiguous)
-                for edge_type, edge_index in _IN_DEGREE_EDGE_INDICES.items()
-            }
-            edge_indices[USER_TO_STORY_POSITIVE_LABEL] = torch.tensor([[0, 1], [3, 3]])
-            dataset = create_heterogeneous_dataset(
-                edge_indices=edge_indices, edge_dir=edge_dir
-            )
-        assert dataset.graph is not None
-        num_nodes = (
-            {DEFAULT_HOMOGENEOUS_NODE_TYPE: 5} if homogeneous else _IN_DEGREE_NUM_NODES
-        )
-        with patch(
-            "gigl.distributed.utils.degree._IN_DEGREE_CHUNK",
-            chunk or degree._IN_DEGREE_CHUNK,
-        ):
-            result = compute_global_in_degree(
-                dataset.graph, edge_dir, node_types, num_nodes
-            )
-        results[rank] = {
-            node_type: (tensor.clone(), tensor.is_shared())
-            for node_type, tensor in result.items()
-        }
+        for index, scenario in enumerate(scenarios):
+            results[(rank, index)] = _in_degree_scenario(rank, world_size, **scenario)
     finally:
         dist.destroy_process_group()
+
+
+_WORLD_SIZE = 2
+# The scenarios the tests below read; they run together in one spawn of two ranks.
+_SCENARIOS: list[dict[str, Any]] = [
+    {
+        "edge_dir": "out",
+        "homogeneous": False,
+        "contiguous": False,
+        "chunk": None,
+        "node_types": [USER, STORY],
+    },
+    {
+        "edge_dir": "in",
+        "homogeneous": False,
+        "contiguous": False,
+        "chunk": None,
+        "node_types": [USER, STORY],
+    },
+    {
+        "edge_dir": "out",
+        "homogeneous": True,
+        "contiguous": False,
+        "chunk": None,
+        "node_types": [DEFAULT_HOMOGENEOUS_NODE_TYPE],
+    },
+    {
+        "edge_dir": "in",
+        "homogeneous": True,
+        "contiguous": False,
+        "chunk": None,
+        "node_types": [DEFAULT_HOMOGENEOUS_NODE_TYPE],
+    },
+    {
+        "edge_dir": "out",
+        "homogeneous": False,
+        "contiguous": False,
+        "chunk": 3,
+        "node_types": [USER, STORY],
+    },
+    {
+        "edge_dir": "out",
+        "homogeneous": False,
+        "contiguous": True,
+        "chunk": None,
+        "node_types": [STORY],
+    },
+    {
+        "edge_dir": "out",
+        "homogeneous": False,
+        "contiguous": False,
+        "chunk": None,
+        "node_types": [STORY],
+    },
+]
+_RESULTS: dict[tuple[int, int], dict[NodeType, tuple[torch.Tensor, bool]]] = {}
 
 
 def _run_in_degree(
@@ -489,28 +555,33 @@ def _run_in_degree(
     contiguous: bool = False,
     chunk: Optional[int] = None,
     node_types: Optional[list[NodeType]] = None,
-    world_size: int = 2,
 ) -> dict[int, dict[NodeType, tuple[torch.Tensor, bool]]]:
-    """Runs ``compute_global_in_degree`` on ``world_size`` gloo ranks that hold different partitions."""
+    """The global in-degree of a scenario, computed on two gloo ranks that hold different partitions."""
     if node_types is None:
         node_types = [DEFAULT_HOMOGENEOUS_NODE_TYPE] if homogeneous else [USER, STORY]
-    with mp.Manager() as manager:
-        results = manager.dict()
-        mp.spawn(
-            fn=_in_degree_worker,
-            args=(
-                world_size,
-                get_process_group_init_method(),
-                edge_dir,
-                homogeneous,
-                contiguous,
-                chunk,
-                node_types,
-                results,
-            ),
-            nprocs=world_size,
-        )
-        return dict(results)
+    wanted = {
+        "edge_dir": edge_dir,
+        "homogeneous": homogeneous,
+        "contiguous": contiguous,
+        "chunk": chunk,
+        "node_types": node_types,
+    }
+    if not _RESULTS:
+        with mp.Manager() as manager:
+            results = manager.dict()
+            mp.spawn(
+                fn=_in_degree_worker,
+                args=(
+                    _WORLD_SIZE,
+                    get_process_group_init_method(),
+                    _SCENARIOS,
+                    results,
+                ),
+                nprocs=_WORLD_SIZE,
+            )
+            _RESULTS.update(dict(results))
+    index = _SCENARIOS.index(wanted)
+    return {rank: _RESULTS[(rank, index)] for rank in range(_WORLD_SIZE)}
 
 
 class TestGlobalInDegree(TestCase):
