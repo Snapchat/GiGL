@@ -349,9 +349,11 @@ class FusedDistFeature(DistFeature):
         stores = self._stores_by_type()
         attached: dict[Optional[Union[NodeType, EdgeType]], HotFeatureRows] = {}
         for node_type, hot_rows in hot_rows_by_type.items():
-            input_type = (
-                None if node_type == DEFAULT_HOMOGENEOUS_NODE_TYPE else node_type
-            )
+            # Homogeneous node stores are keyed by None, except in a labeled homogeneous dataset, whose node stores are
+            # keyed by the default node type like those of heterogeneous data.
+            input_type: Optional[Union[NodeType, EdgeType]] = node_type
+            if node_type == DEFAULT_HOMOGENEOUS_NODE_TYPE and None in stores:
+                input_type = None
             if input_type not in stores:
                 raise ValueError(f"No local feature store for node type {node_type}.")
             _, served_row_bytes = stores[input_type].served_columns()

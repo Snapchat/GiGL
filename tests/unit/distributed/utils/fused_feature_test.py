@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Any, Optional, Union
 from unittest.mock import Mock, patch
 
 import torch
@@ -690,15 +690,21 @@ class FusedDistFeatureHotRowsTest(TestCase):
             else None,
         )
 
-    def _feature(self, store: FusedFeatureStore) -> FusedDistFeature:
+    def _feature(
+        self,
+        store: Union[FusedFeatureStore, dict[str, FusedFeatureStore]],
+    ) -> FusedDistFeature:
         # Three partitions, this one is partition 0.
         owner = torch.arange(_NUM_ENTITIES) % 3
+        books: Any = owner
+        if isinstance(store, dict):
+            books = {node_type: owner for node_type in store}
         with patch("gigl.distributed.utils.fused_feature.rpc_register"):
             feature = FusedDistFeature(
                 3,
                 0,
                 store,
-                owner,
+                books,
                 Mock(spec=RpcDataPartitionRouter),
                 torch.device("cpu"),
             )
@@ -714,35 +720,36 @@ class FusedDistFeatureHotRowsTest(TestCase):
     def _lookup(
         self,
         feature: FusedDistFeature,
-        store: FusedFeatureStore,
+        store: Union[FusedFeatureStore, dict[str, FusedFeatureStore]],
         ids: torch.Tensor,
         native: bool = False,
+        input_type: Optional[str] = None,
     ):
         """Runs async_get with the remote request replaced by a fake owner; returns the result and requested ids."""
         requested: list[torch.Tensor] = []
 
-        def fake_request(*args, **kwargs):
-            remote_ids = kwargs["args"][0] if "args" in kwargs else args[-1]
+        def fake_request(remote_ids, requested_type):
             requested.append(remote_ids.clone())
             future: torch.futures.Future = torch.futures.Future()
-            future.set_result(store.cpu_get(remote_ids))
+            owner_store = store[requested_type] if isinstance(store, dict) else store
+            future.set_result(owner_store.cpu_get(remote_ids))
             return future
 
-        def fake_native(worker, callee_id, input_type, remote_ids):
-            return fake_request(None, remote_ids)
+        def fake_native(worker, callee_id, requested_type, remote_ids):
+            return fake_request(remote_ids, requested_type)
 
         feature.native_lookup = native
         with (
             patch(
                 "gigl.distributed.utils.fused_feature.rpc_request_async",
-                side_effect=lambda worker, callee, args: fake_request(args=args),
+                side_effect=lambda worker, callee, args: fake_request(*args),
             ),
             patch(
                 "gigl.distributed.utils.fused_feature.lookup_remote",
                 side_effect=fake_native,
             ),
         ):
-            result = feature.async_get(ids).wait()
+            result = feature.async_get(ids, input_type).wait()
         return result, requested
 
     def _assert_same(self, with_hot, without_hot) -> None:
@@ -813,6 +820,68 @@ class FusedDistFeatureHotRowsTest(TestCase):
         hot = self._hot_rows(store, self._HOT_IDS)[DEFAULT_HOMOGENEOUS_NODE_TYPE]
         with self.assertRaises(ValueError):
             feature.attach_hot_rows({"other": hot})
+
+    def test_a_local_id_that_is_also_hot_is_read_from_the_local_store(self) -> None:
+        store = self._store(3, 5, 2)
+        feature = self._feature(store)
+        # Ids 0 and 3 are owned here. Their hot rows are all zeros, so they would show if they were used.
+        hot_ids = torch.tensor([0, 1, 3])
+        hot_rows = store.cpu_get(hot_ids)
+        hot_rows[[0, 2]] = 0
+        feature.attach_hot_rows(
+            {DEFAULT_HOMOGENEOUS_NODE_TYPE: HotFeatureRows(ids=hot_ids, rows=hot_rows)}
+        )
+        ids = torch.tensor([0, 1, 3, 4])
+        expected, _ = self._lookup(self._feature(store), store, ids)
+        actual, requested = self._lookup(feature, store, ids)
+        self._assert_same(actual, expected)
+        self.assertEqual(sorted(torch.cat(requested).tolist()), [4])
+
+    @parameterized.expand(
+        [("homogeneous_keys", None), ("default_type_keys", "default")]
+    )
+    def test_stores_keyed_by_the_default_type_accept_hot_rows(
+        self, _name: str, keyed_by: Optional[str]
+    ) -> None:
+        # A labeled homogeneous dataset keys its node stores by the default node type.
+        store = self._store(3, 5, 2)
+        if keyed_by is None:
+            stores: Any = store
+            input_type = None
+        else:
+            stores = {DEFAULT_HOMOGENEOUS_NODE_TYPE: store}
+            input_type = DEFAULT_HOMOGENEOUS_NODE_TYPE
+        feature = self._feature(stores)
+        ids = torch.tensor([3, 1, 5, 4, 1, 7, 0, 8, 10, 2, 11])
+        expected, _ = self._lookup(feature, stores, ids, input_type=input_type)
+        feature.attach_hot_rows(self._hot_rows(store, self._HOT_IDS))
+        actual, requested = self._lookup(feature, stores, ids, input_type=input_type)
+        self._assert_same(actual, expected)
+        self.assertEqual(set(torch.cat(requested).tolist()), {5, 7, 10, 11})
+
+    def test_one_type_with_hot_rows_and_one_without(self) -> None:
+        stores = {"item": self._store(3, 5, 0), "category": self._store(2, 0, 0)}
+        feature = self._feature(stores)
+        ids = torch.tensor([3, 1, 5, 4, 7, 0, 8, 10, 2, 11])
+        expected = {
+            name: self._lookup(feature, stores, ids, input_type=name)[0]
+            for name in stores
+        }
+        feature.attach_hot_rows(
+            {
+                "item": HotFeatureRows(
+                    ids=self._HOT_IDS, rows=stores["item"].cpu_get(self._HOT_IDS)
+                )
+            }
+        )
+        item, item_requested = self._lookup(feature, stores, ids, input_type="item")
+        category, category_requested = self._lookup(
+            feature, stores, ids, input_type="category"
+        )
+        self._assert_same(item, expected["item"])
+        self._assert_same(category, expected["category"])
+        self.assertEqual(set(torch.cat(item_requested).tolist()), {5, 7, 10, 11})
+        self.assertEqual(len(torch.cat(category_requested)), 8)
 
     def test_without_hot_rows_nothing_changes(self) -> None:
         store = self._store(3, 5, 2)
