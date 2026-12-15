@@ -67,6 +67,26 @@ def _worker(
             raise RuntimeError(f"fill failed on purpose, rank {rank}")
         real_fill(*args, **kwargs)
 
+    real_count = hot_feature_rows._count_local_in_degree
+
+    def count(*args: Any, **kwargs: Any) -> Any:
+        if scenario.get("local_count_fails_rank") == rank:
+            raise ValueError(f"counting failed on purpose, rank {rank}")
+        return real_count(*args, **kwargs)
+
+    def disk_backed(_: torch.Tensor) -> bool:
+        return scenario.get("disk_backed_rank") == rank
+
+    real_layouts = hot_feature_rows._row_layouts
+
+    def layouts(*args: Any, **kwargs: Any) -> Any:
+        result = real_layouts(*args, **kwargs)
+        if scenario.get("layout_differs_rank") == rank:
+            return {
+                node_type: (width + 1, []) for node_type, (width, _) in result.items()
+            }
+        return result
+
     def shortfall(_: int) -> Optional[str]:
         if scenario.get("shortfall_rank") == rank:
             return "the probe says the mount is full"
@@ -94,6 +114,14 @@ def _worker(
         with (
             patch.object(hot_feature_rows, "allocate_preshared", counting_allocate),
             patch.object(hot_feature_rows, "_fill_owned_rows", fill),
+            patch.object(hot_feature_rows, "_count_local_in_degree", count),
+            patch.object(hot_feature_rows, "is_disk_backed", disk_backed),
+            patch.object(hot_feature_rows, "_row_layouts", layouts),
+            patch.object(
+                hot_feature_rows,
+                "_EXCHANGE_CHUNK_BYTES",
+                scenario.get("chunk_bytes", 1 << 26),
+            ),
             patch.object(hot_feature_rows, "_shared_memory_shortfall", shortfall),
             patch.object(hot_feature_rows, "available_memory_bytes", available_memory),
         ):
@@ -110,7 +138,13 @@ def _worker(
 
 
 def _run(scenario: dict[str, Any]) -> dict[int, dict[str, Any]]:
-    scenario = {"range_nodes": True, "heterogeneous": False, **scenario}
+    # A chunk of about three rows, so that every owner's rows take several chunks and the last one is partial.
+    scenario = {
+        "range_nodes": True,
+        "heterogeneous": False,
+        "chunk_bytes": 96,
+        **scenario,
+    }
     scenario.setdefault("setting", _hot_setting(scenario["heterogeneous"]))
     port = get_free_ports(1)[0]
     with mp.Manager() as manager:
@@ -222,7 +256,21 @@ class BuildHotFeatureRowsTest(TestCase):
 
     def test_in_degree_memory_shortfall_raises_everywhere(self) -> None:
         results = _run({"no_memory_rank": 0})
-        self._assert_failed_everywhere(results, 0, "of memory")
+        self._assert_failed_everywhere(results, 0, "of private memory")
+
+    def test_a_local_failure_of_the_in_degree_counts_raises_everywhere(self) -> None:
+        results = _run({"local_count_fails_rank": 1})
+        self._assert_failed_everywhere(results, 1, "counting failed on purpose")
+
+    def test_rows_placed_on_disk_raise_everywhere(self) -> None:
+        results = _run({"disk_backed_rank": 2})
+        self._assert_failed_everywhere(results, 2, "placed on disk")
+
+    def test_different_row_layouts_raise_everywhere(self) -> None:
+        results = _run({"layout_differs_rank": 1})
+        for outcome in results.values():
+            self.assertIsNotNone(outcome["error"])
+            self.assertIn("layout", outcome["error"])
 
     def test_different_settings_raise_everywhere(self) -> None:
         results = _run({"setting_by_rank": {1: {DEFAULT_HOMOGENEOUS_NODE_TYPE: 6}}})
@@ -266,7 +314,8 @@ def _broadcast_worker(rank: int, port: int, results: Any) -> None:
 
 _STEPS = [
     "_check_request",
-    "_compute_in_degrees",
+    "_count_local_in_degree",
+    "all_reduce_in_degree",
     "_select",
     "_check_shared_memory",
     "_allocate_and_fill",
@@ -307,12 +356,13 @@ class OutcomeOrderingTest(TestCase):
             "_check_request": MagicMock(
                 return_value=({_TYPE: MagicMock()}, {_TYPE: 10})
             ),
-            "_compute_in_degrees": MagicMock(
+            "_count_local_in_degree": MagicMock(),
+            "all_reduce_in_degree": MagicMock(
                 return_value={_TYPE: torch.ones(10, dtype=torch.int32)}
             ),
             "_select": MagicMock(return_value=({_TYPE: hot_ids}, {_TYPE: 0.5})),
             "_check_shared_memory": MagicMock(return_value=None),
-            "_allocate_and_fill": MagicMock(return_value=hot),
+            "_allocate_and_fill": MagicMock(return_value=MagicMock(hot_rows=hot)),
             "_exchange_rows": MagicMock(return_value=None),
         }
         patchers: list[Any] = [

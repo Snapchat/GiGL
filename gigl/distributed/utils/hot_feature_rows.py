@@ -26,7 +26,12 @@ from jaxtyping import Bool, Int64, UInt8
 
 from gigl.common.logger import Logger
 from gigl.distributed.constants import HOT_FEATURE_ROWS_ENV
-from gigl.distributed.utils.degree import compute_global_in_degree, in_degree_bytes
+from gigl.distributed.utils.degree import (
+    LocalInDegree,
+    all_reduce_in_degree,
+    count_local_in_degree,
+    in_degree_bytes,
+)
 from gigl.distributed.utils.device import get_device_from_process_group
 from gigl.distributed.utils.partition_book import get_total_ids
 from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE
@@ -35,6 +40,7 @@ from gigl.utils.share_memory import (
     _human_bytes,
     _shared_memory_shortfall,
     allocate_preshared,
+    is_disk_backed,
     share_memory,
 )
 
@@ -344,9 +350,12 @@ def _check_request(
 ) -> tuple[dict[NodeType, "FusedFeatureStore"], dict[NodeType, int]]:
     """Checks, on this rank only, that the request can be built from ``dataset``.
 
+    Returns:
+        The fused store and the total number of nodes of every requested type.
+
     Raises:
-        ValueError: If a type has no node feature or packed feature store, or the dataset's partition is not this
-            rank's, or there is not enough memory for the in-degree.
+        ValueError: If a type has no node feature or packed feature store, the dataset's partition is not this rank's,
+            or there is not enough private memory for the in-degree and the selected ids.
     """
     if dataset.partition_idx != torch.distributed.get_rank():
         raise ValueError(
@@ -360,7 +369,8 @@ def _check_request(
     all_stores = _stores_by_type(dataset)
     stores: dict[NodeType, "FusedFeatureStore"] = {}
     node_counts: dict[NodeType, int] = {}
-    for node_type in requested:
+    kept_nodes = 0
+    for node_type, count in requested.items():
         if node_type not in all_stores or not all_stores[node_type].has_features:
             raise ValueError(
                 f"{HOT_FEATURE_ROWS_ENV} names {node_type!r}, which has no node feature or packed feature store; "
@@ -368,23 +378,31 @@ def _check_request(
             )
         stores[node_type] = all_stores[node_type]
         node_counts[node_type] = get_total_ids(_node_book(dataset, node_type))
-    needed = in_degree_bytes(node_counts, list(requested))
+        kept_nodes += (
+            node_counts[node_type]
+            if count is None
+            else min(count, node_counts[node_type])
+        )
+    # The in-degree, plus while the rows are placed: the selected ids (8 bytes per kept node, until copied to shared
+    # memory) and the owner of each (8 bytes per kept node).
+    needed = in_degree_bytes(node_counts, list(requested)) + 16 * kept_nodes
     available = available_memory_bytes()
     if needed > available:
         raise ValueError(
-            f"The in-degree needs {_human_bytes(needed)} of memory but {_human_bytes(available)} is available."
+            f"Building the hot rows needs {_human_bytes(needed)} of private memory but {_human_bytes(available)} is "
+            "available."
         )
     return stores, node_counts
 
 
-def _compute_in_degrees(
+def _count_local_in_degree(
     dataset: "DistDataset", node_counts: dict[NodeType, int]
-) -> dict[NodeType, torch.Tensor]:
-    """The global in-degree of every requested node type; a collective."""
+) -> LocalInDegree:
+    """The in-degree this rank's partition contributes; no collective."""
     graph = dataset.graph
     if graph is None:
         raise ValueError("The dataset has no graph.")
-    return compute_global_in_degree(
+    return count_local_in_degree(
         graph, dataset.edge_dir, list(node_counts), node_counts
     )
 
@@ -408,10 +426,27 @@ def _row_bytes_of(store: "FusedFeatureStore") -> int:
     return store.served_columns()[1]
 
 
+def _row_layouts(
+    stores: dict[NodeType, "FusedFeatureStore"],
+) -> dict[NodeType, tuple[int, list[tuple[int, str]]]]:
+    """Per type, the width of a served row and the byte offset and dtype of each of its columns."""
+    layouts: dict[NodeType, tuple[int, list[tuple[int, str]]]] = {}
+    for node_type, store in stores.items():
+        columns, row_bytes = store.served_columns()
+        layouts[node_type] = (
+            row_bytes,
+            [(offset, str(dtype)) for _, offset, dtype in columns],
+        )
+    return layouts
+
+
 def _check_shared_memory(
     hot_ids: dict[NodeType, torch.Tensor], stores: dict[NodeType, "FusedFeatureStore"]
-) -> None:
+) -> dict[NodeType, tuple[int, list[tuple[int, str]]]]:
     """Raises if the ids and rows of all types do not fit in shared memory on this machine.
+
+    Returns:
+        The served row layout of every type, for the ranks to compare.
 
     Raises:
         RuntimeError: If ``/dev/shm`` cannot hold the total; allocating anyway risks SIGBUS on the first write.
@@ -430,6 +465,7 @@ def _check_shared_memory(
             f"{HOT_FEATURE_ROWS_ENV} needs {_human_bytes(total)} of shared memory ({described}) but {shortfall}. "
             "Lower the counts, or raise the shared-memory limit of the container."
         )
+    return _row_layouts(stores)
 
 
 def _fill_owned_rows(
@@ -445,62 +481,110 @@ def _fill_owned_rows(
         rows[positions] = store.cpu_get(hot_ids[positions])
 
 
+@dataclass
+class _Exchange:
+    """Everything the broadcasts need, prepared so that only the collectives can fail.
+
+    Attributes:
+        hot_rows: The shared tensors of every type; the rows other ranks own are filled by the broadcasts.
+        positions: Per type, the positions in ``hot_rows`` of the rows each rank owns, indexed by rank.
+        chunk_rows: Per type, the rows sent per broadcast.
+        send: The uint8 buffer on the process group's device that each broadcast goes through.
+        staging: A CPU uint8 buffer of the same size; the same tensor as ``send`` when the device is the CPU.
+    """
+
+    hot_rows: dict[NodeType, HotFeatureRows]
+    positions: dict[NodeType, list[torch.Tensor]]
+    chunk_rows: dict[NodeType, int]
+    send: torch.Tensor
+    staging: torch.Tensor
+
+
+def _allocate_shared(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+    """An uninitialized tensor in shared memory, which must not have spilled to disk."""
+    tensor = allocate_preshared(shape, dtype, random_access=True)
+    if is_disk_backed(tensor):
+        raise RuntimeError(
+            f"{HOT_FEATURE_ROWS_ENV}: the hot rows ({_human_bytes(tensor.numel() * tensor.element_size())}) did not "
+            "fit in memory and were placed on disk, where scattered reads are very slow. Lower the counts."
+        )
+    return tensor
+
+
 def _allocate_and_fill(
     dataset: "DistDataset",
     stores: dict[NodeType, "FusedFeatureStore"],
     hot_ids: dict[NodeType, torch.Tensor],
-) -> dict[NodeType, HotFeatureRows]:
-    """Allocates the shared tensors of every type and fills the rows this rank owns."""
-    result: dict[NodeType, HotFeatureRows] = {}
-    for node_type, ids in hot_ids.items():
-        shared_ids = allocate_preshared((ids.numel(),), torch.int64, random_access=True)
+) -> _Exchange:
+    """Allocates the shared tensors of every type, fills the rows this rank owns, and prepares the broadcasts.
+
+    Empties ``hot_ids``: each type's ids live on only in shared memory.
+    """
+    device = get_device_from_process_group()
+    hot_rows: dict[NodeType, HotFeatureRows] = {}
+    positions: dict[NodeType, list[torch.Tensor]] = {}
+    chunk_rows: dict[NodeType, int] = {}
+    buffer_bytes = 1
+    for node_type in sorted(hot_ids):
+        ids = hot_ids.pop(node_type)
+        row_bytes = _row_bytes_of(stores[node_type])
+        shared_ids = _allocate_shared((ids.numel(),), torch.int64)
         shared_ids.copy_(ids)
-        shared_rows = allocate_preshared(
-            (ids.numel(), _row_bytes_of(stores[node_type])),
-            torch.uint8,
-            random_access=True,
+        del ids
+        shared_rows = _allocate_shared((shared_ids.numel(), row_bytes), torch.uint8)
+        owner = _node_book(dataset, node_type)[shared_ids]
+        positions[node_type] = []
+        for rank in range(dataset.num_partitions):
+            positions[node_type].append(torch.nonzero(owner == rank).flatten())
+        del owner
+        _fill_owned_rows(
+            stores[node_type],
+            shared_ids,
+            positions[node_type][dataset.partition_idx],
+            shared_rows,
         )
-        owner = _node_book(dataset, node_type)[ids]
-        owned_positions = torch.nonzero(owner == dataset.partition_idx).flatten()
-        _fill_owned_rows(stores[node_type], ids, owned_positions, shared_rows)
         share_memory(entity=shared_ids)
         share_memory(entity=shared_rows)
-        result[node_type] = HotFeatureRows(ids=shared_ids, rows=shared_rows)
-    return result
+        hot_rows[node_type] = HotFeatureRows(ids=shared_ids, rows=shared_rows)
+        largest_owner = max((p.numel() for p in positions[node_type]), default=1)
+        chunk_rows[node_type] = max(
+            1, min(_EXCHANGE_CHUNK_BYTES // max(1, row_bytes), largest_owner)
+        )
+        buffer_bytes = max(buffer_bytes, chunk_rows[node_type] * row_bytes)
+    send = torch.empty(buffer_bytes, dtype=torch.uint8, device=device)
+    staging = (
+        send if device.type == "cpu" else torch.empty(buffer_bytes, dtype=torch.uint8)
+    )
+    return _Exchange(hot_rows, positions, chunk_rows, send, staging)
 
 
-def _broadcast_rows(
-    rows: torch.Tensor, owner: torch.Tensor, num_partitions: int, device: torch.device
-) -> None:
-    """For each owner in order and each chunk of its positions, broadcasts those rows from the owner to every rank."""
-    chunk_rows = max(1, _EXCHANGE_CHUNK_BYTES // max(1, rows.shape[1]))
+def _exchange_rows(exchange: _Exchange) -> None:
+    """Fills the rows of every type that other ranks own, by broadcasts from their owners; a collective.
+
+    The buffers and positions come from ``_allocate_and_fill``, so only the collectives themselves, or the death of a
+    peer, can fail here; those leave the other ranks waiting until the process group's timeout.
+    """
     this_rank = torch.distributed.get_rank()
-    for owner_rank in range(num_partitions):
-        positions = torch.nonzero(owner == owner_rank).flatten()
-        for start in range(0, positions.numel(), chunk_rows):
-            chunk_positions = positions[start : start + chunk_rows]
-            if owner_rank == this_rank:
-                buffer = rows[chunk_positions].to(device)
-            else:
-                buffer = torch.empty(
-                    chunk_positions.numel(),
-                    rows.shape[1],
-                    dtype=torch.uint8,
-                    device=device,
-                )
-            torch.distributed.broadcast(buffer, src=owner_rank)
-            if owner_rank != this_rank:
-                rows[chunk_positions] = buffer.cpu()
-
-
-def _exchange_rows(
-    dataset: "DistDataset", hot_rows: dict[NodeType, HotFeatureRows]
-) -> None:
-    """Fills the rows of every type that other ranks own, by broadcasts from their owners; a collective."""
-    device = get_device_from_process_group()
-    for node_type in sorted(hot_rows):
-        owner = _node_book(dataset, node_type)[hot_rows[node_type].ids]
-        _broadcast_rows(hot_rows[node_type].rows, owner, dataset.num_partitions, device)
+    on_cpu = exchange.send is exchange.staging
+    for node_type in sorted(exchange.hot_rows):
+        rows = exchange.hot_rows[node_type].rows
+        row_bytes = rows.shape[1]
+        chunk_rows = exchange.chunk_rows[node_type]
+        for owner_rank, owner_positions in enumerate(exchange.positions[node_type]):
+            for start in range(0, owner_positions.numel(), chunk_rows):
+                chunk_positions = owner_positions[start : start + chunk_rows]
+                count = chunk_positions.numel()
+                send = exchange.send[: count * row_bytes].view(count, row_bytes)
+                staging = exchange.staging[: count * row_bytes].view(count, row_bytes)
+                if owner_rank == this_rank:
+                    torch.index_select(rows, 0, chunk_positions, out=staging)
+                    if not on_cpu:
+                        send.copy_(staging)
+                torch.distributed.broadcast(send, src=owner_rank)
+                if owner_rank != this_rank:
+                    if not on_cpu:
+                        staging.copy_(send)
+                    rows.index_copy_(0, chunk_positions, staging)
 
 
 def build_hot_feature_rows(
@@ -512,9 +596,12 @@ def build_hot_feature_rows(
     same setting.
     Each step runs on this rank only, and then every rank agrees on whether every rank succeeded, so that every rank
     issues the same collectives and raises together.
-    The steps are: local validation and the in-degree memory check, the in-degree, the selection and the agreement on
-    the selected ids, the ``/dev/shm`` check, the allocation and filling of the rows this rank owns, and the broadcasts
-    of the rows from their owners.
+    The steps are: local validation and the private memory check; the local in-degree counts; the sum of the counts
+    over the ranks; the selection, with the agreement on the selected ids; the ``/dev/shm`` check, with the agreement
+    on the served row layout; the allocation, the filling of the rows this rank owns and the preparation of the
+    broadcasts; and the broadcasts of the rows from their owners.
+    Everything that can fail locally happens before the collective of its step, so only a collective failing or a rank
+    dying leaves the others waiting, until the process group's timeout.
     Nothing is returned before the last agreement, so a failure leaves no partial result.
     Logs one line per type.
 
@@ -526,24 +613,33 @@ def build_hot_feature_rows(
         The kept rows of every requested type.
 
     Raises:
-        RuntimeError: On every rank that did not fail itself, if any rank failed a step or the ranks selected
-            different ids.
+        RuntimeError: On every rank that did not fail itself, if any rank failed a step or the ranks disagree on the
+            node types, node counts, selected ids or row layout.
     """
-    stores_and_counts, type_names = _run_step(
-        "validation", lambda: (_check_request(dataset, requested), sorted(requested))
-    )
-    if any(names != type_names[0] for names in type_names):
-        raise RuntimeError(
-            f"{HOT_FEATURE_ROWS_ENV} names different node types on different ranks: {type_names}"
-        )
+
+    def validate() -> tuple[
+        tuple[dict[NodeType, "FusedFeatureStore"], dict[NodeType, int]],
+        tuple[list[NodeType], dict[NodeType, int]],
+    ]:
+        checked = _check_request(dataset, requested)
+        return checked, (sorted(requested), checked[1])
+
+    stores_and_counts, type_names_and_counts = _run_step("validation", validate)
     assert stores_and_counts is not None
     stores, node_counts = stores_and_counts
+    _require_same_on_every_rank("node types and node counts", type_names_and_counts)
 
     select_start = time.monotonic()
+    local, _ = _run_step(
+        "in-degree (local counts)",
+        lambda: (_count_local_in_degree(dataset, node_counts), None),
+    )
+    assert local is not None
     in_degrees, _ = _run_step(
-        "in-degree", lambda: (_compute_in_degrees(dataset, node_counts), None)
+        "in-degree (sum over ranks)", lambda: (all_reduce_in_degree(local), None)
     )
     assert in_degrees is not None
+    del local
 
     def select_and_digest() -> tuple[
         tuple[dict[NodeType, torch.Tensor], dict[NodeType, float]], dict[NodeType, str]
@@ -557,32 +653,23 @@ def build_hot_feature_rows(
     selection, digests = _run_step("selection", select_and_digest)
     assert selection is not None
     hot_ids, shares = selection
-    del in_degrees
+    del in_degrees, selection
     gc.collect()
-    mismatched: list[str] = []
-    for node_type in sorted(requested):
-        by_rank: list[str] = []
-        for rank_digests in digests:
-            assert isinstance(rank_digests, dict)
-            by_rank.append(str(rank_digests[node_type]))
-        if len(set(by_rank)) > 1:
-            mismatched.append(f"{node_type}: {by_rank}")
-    if mismatched:
-        raise RuntimeError(
-            f"{HOT_FEATURE_ROWS_ENV}: the ranks selected different hot ids, so the in-degree differs or the setting "
-            "is not identical on every node (digest of each rank, in rank order): "
-            + "; ".join(mismatched)
-        )
+    _require_same_on_every_rank("selected ids (digest of each rank)", digests)
     select_seconds = time.monotonic() - select_start
 
-    _run_step("shared memory", lambda: (_check_shared_memory(hot_ids, stores), None))
-    hot_rows, _ = _run_step(
+    _, layouts = _run_step(
+        "shared memory", lambda: (None, _check_shared_memory(hot_ids, stores))
+    )
+    _require_same_on_every_rank("served row layout", layouts)
+    exchange, _ = _run_step(
         "allocation", lambda: (_allocate_and_fill(dataset, stores, hot_ids), None)
     )
-    assert hot_rows is not None
+    assert exchange is not None
     exchange_start = time.monotonic()
-    _run_step("exchange", lambda: (_exchange_rows(dataset, hot_rows), None))
+    _run_step("exchange", lambda: (_exchange_rows(exchange), None))
     exchange_seconds = time.monotonic() - exchange_start
+    hot_rows = exchange.hot_rows
     for node_type in sorted(hot_rows):
         rows = hot_rows[node_type]
         logger.info(
@@ -591,3 +678,12 @@ def build_hot_feature_rows(
             f"selected in {select_seconds:.1f} s, exchanged in {exchange_seconds:.1f} s"
         )
     return hot_rows
+
+
+def _require_same_on_every_rank(what: str, payloads: list[object]) -> None:
+    """Raises on every rank if the ranks' ``payloads`` differ; they are the same list on every rank."""
+    if any(payload != payloads[0] for payload in payloads):
+        raise RuntimeError(
+            f"{HOT_FEATURE_ROWS_ENV}: the ranks disagree on the {what}, so the setting is not identical on every node "
+            f"or the datasets differ: {payloads}"
+        )
