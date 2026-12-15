@@ -397,7 +397,12 @@ _HOMOGENEOUS_EDGE_INDEX: torch.Tensor = torch.tensor(
 )
 
 
-def compute_global_in_degree(graph, edge_dir, node_types, num_nodes_per_type):
+def compute_global_in_degree(
+    graph: Any,
+    edge_dir: Literal["in", "out"],
+    node_types: list[NodeType],
+    num_nodes_per_type: dict[NodeType, int],
+) -> dict[NodeType, torch.Tensor]:
     """The two phases of the global in-degree, one after the other."""
     return all_reduce_in_degree(
         count_local_in_degree(graph, edge_dir, node_types, num_nodes_per_type)
@@ -547,6 +552,7 @@ _SCENARIOS: list[dict[str, Any]] = [
     },
 ]
 _RESULTS: dict[tuple[int, int], dict[NodeType, tuple[torch.Tensor, bool]]] = {}
+_SPAWN_ERROR: list[BaseException] = []
 
 
 def _run_in_degree(
@@ -566,20 +572,26 @@ def _run_in_degree(
         "chunk": chunk,
         "node_types": node_types,
     }
+    if _SPAWN_ERROR:
+        raise _SPAWN_ERROR[0]
     if not _RESULTS:
-        with mp.Manager() as manager:
-            results = manager.dict()
-            mp.spawn(
-                fn=_in_degree_worker,
-                args=(
-                    _WORLD_SIZE,
-                    get_process_group_init_method(),
-                    _SCENARIOS,
-                    results,
-                ),
-                nprocs=_WORLD_SIZE,
-            )
-            _RESULTS.update(dict(results))
+        try:
+            with mp.Manager() as manager:
+                results = manager.dict()
+                mp.spawn(
+                    fn=_in_degree_worker,
+                    args=(
+                        _WORLD_SIZE,
+                        get_process_group_init_method(),
+                        _SCENARIOS,
+                        results,
+                    ),
+                    nprocs=_WORLD_SIZE,
+                )
+                _RESULTS.update(dict(results))
+        except Exception as error:
+            _SPAWN_ERROR.append(error)
+            raise
     index = _SCENARIOS.index(wanted)
     return {rank: _RESULTS[(rank, index)] for rank in range(_WORLD_SIZE)}
 

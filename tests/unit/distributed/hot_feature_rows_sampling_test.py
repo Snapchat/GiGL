@@ -172,6 +172,8 @@ def _sample_on_partition(
     output: dict,
 ) -> None:
     """Samples every configuration, one after another, in one process group and one RPC group."""
+    # The test graph is tiny, so the container headroom reserve would only make the memory check depend on the machine.
+    os.environ["GIGL_RANDOM_ACCESS_HEADROOM_RESERVE_BYTES"] = "0"
     torch.distributed.init_process_group(
         "gloo",
         init_method=f"tcp://127.0.0.1:{process_group_port}",
@@ -219,18 +221,25 @@ _CONFIGS = [
     ("heterogeneous_native_lookup", _Config(True, "")),
 ]
 _RESULTS: dict[_Config, dict[int, Any]] = {}
+_SPAWN_ERROR: list[BaseException] = []
 
 
 def _results(config: _Config) -> dict[int, Any]:
     """The result of a configuration on every rank; all configurations run together, once."""
+    if _SPAWN_ERROR:
+        raise _SPAWN_ERROR[0]
     if not _RESULTS:
         configs = [config for _, config in _CONFIGS]
         output = mp.Manager().dict()
-        mp.spawn(
-            _sample_on_partition,
-            args=(*get_free_ports(num_ports=2), configs, output),
-            nprocs=_NUM_PARTITIONS,
-        )
+        try:
+            mp.spawn(
+                _sample_on_partition,
+                args=(*get_free_ports(num_ports=2), configs, output),
+                nprocs=_NUM_PARTITIONS,
+            )
+        except Exception as error:
+            _SPAWN_ERROR.append(error)
+            raise
         for index, known in enumerate(configs):
             _RESULTS[known] = {
                 rank: output[(index, rank)] for rank in range(_NUM_PARTITIONS)
