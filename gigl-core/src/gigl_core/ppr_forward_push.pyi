@@ -236,11 +236,17 @@ def extract_original_edges_from_ppr_caches(
     states: Sequence[PPRForwardPush],
     selected_node_ids_by_node_type_id: dict[int, torch.Tensor],
     include_edge_ids: bool,
-) -> dict[int, OriginalEdgeExtractTensors]:
-    """Extract original graph edges from one or more completed PPR states.
+) -> list[dict[int, OriginalEdgeExtractTensors]]:
+    """Extract original graph edges from completed PPR states, one result per state.
 
-    Multiple states are used for typed PPR, where each channel owns its own cache. Duplicate
-    emitted edges shared by channels are emitted once.
+    Element ``i`` holds the edges cached by ``states[i]`` whose two endpoints are both selected.
+
+    The selected-node lookup tables are built once and shared by all states.
+
+    Multi-edges in one cached row are emitted once, and the first copy supplies the edge ID.
+
+    Edges that several states cache are not merged; callers merge them when needed, so they can
+    still tell which state cached which edges.
 
     Args:
         states: Completed ``PPRForwardPush`` states whose neighbor caches supply the edges.
@@ -249,6 +255,10 @@ def extract_original_edges_from_ppr_caches(
         include_edge_ids: Whether to populate ``OriginalEdgeExtractTensors.edge_ids``.
 
     Returns:
-        Per-edge-type ``OriginalEdgeExtractTensors`` keyed by integer edge type ID.
+        One per-edge-type ``OriginalEdgeExtractTensors`` dict per state, aligned with ``states``.
+
+    Raises:
+        RuntimeError: If ``states`` is empty, the states disagree on the node or edge type
+            schema, or edge IDs are requested but were not cached.
     """
     ...

@@ -1056,17 +1056,23 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         edge_type_id_to_cols: dict[int, list[torch.Tensor]] = defaultdict(list)
         edge_type_id_to_edge_ids: dict[int, list[torch.Tensor]] = defaultdict(list)
         cached_owner_masks_by_walk: list[dict[NodeType, torch.Tensor]] = []
+        # One C++ call extracts every state, so the selected-node lookup is built once.
+        all_states: list[PPRForwardPush] = []
+        for walk_states in ppr_cache_states_by_walk:
+            all_states.extend(walk_states)
+        all_extracted_edges = extract_original_edges_from_ppr_caches(
+            all_states,
+            selected_node_ids_by_node_type_id,
+            self.with_edge,
+        )
+        extracted_edges_by_state = iter(all_extracted_edges)
         for walk_states in ppr_cache_states_by_walk:
             cached_owner_masks = {
                 node_type: torch.zeros(node_ids.size(0), dtype=torch.long)
                 for node_type, node_ids in node_dict.items()
             }
-            for channel_index, state in enumerate(walk_states):
-                extracted_edges = extract_original_edges_from_ppr_caches(
-                    [state],
-                    selected_node_ids_by_node_type_id,
-                    self.with_edge,
-                )
+            for channel_index in range(len(walk_states)):
+                extracted_edges = next(extracted_edges_by_state)
                 for edge_type_id, extracted in extracted_edges.items():
                     owner_node_type = self._edge_type_id_to_owner_node_type[
                         edge_type_id
