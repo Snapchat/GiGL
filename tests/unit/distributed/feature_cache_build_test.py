@@ -62,16 +62,21 @@ def _build_dataset_worker(
         dataset.node_features, dataset.node_packed_features, dataset.node_labels
     )
     store.lazy_init_with_ipc_handle()
-    owned = torch.nonzero(dataset.node_feat_pb[cached.ids] == rank).flatten()
+    ids = cached.keys % cached.num_nodes
+    owners = cached.keys // cached.num_nodes
+    owned = owners == rank
     outcome: dict[str, Any] = {
-        "own_rows_match_the_store": torch.equal(
-            cached.rows[owned], store.cpu_get(cached.ids[owned])
+        "owners_match_the_partition_book": torch.equal(
+            owners, dataset.node_feat_pb[ids].to(torch.int64)
         ),
-        "owned": owned.numel(),
-        "count": cached.ids.numel(),
-        "ids": cached.ids.clone(),
+        "own_rows_match_the_store": torch.equal(
+            cached.rows[owned], store.cpu_get(ids[owned])
+        ),
+        "owned": int(owned.sum()),
+        "count": cached.keys.numel(),
+        "keys": cached.keys.clone(),
         "rows_digest": hashlib.sha256(cached.rows.numpy().tobytes()).hexdigest(),
-        "shared": cached.ids.is_shared() and cached.rows.is_shared(),
+        "shared": cached.keys.is_shared() and cached.rows.is_shared(),
         "group_alive": dist.is_initialized(),
     }
     results[rank] = outcome
@@ -92,6 +97,7 @@ class BuildDatasetWithFeatureCacheTest(TestCase):
             )
             outcomes = dict(results)
         for outcome in outcomes.values():
+            self.assertTrue(outcome["owners_match_the_partition_book"])
             self.assertTrue(outcome["own_rows_match_the_store"])
             self.assertTrue(outcome["shared"])
             # The caller created the group, so build_dataset leaves it alive.
@@ -100,7 +106,7 @@ class BuildDatasetWithFeatureCacheTest(TestCase):
         self.assertEqual(outcomes[0]["owned"] + outcomes[1]["owned"], _NUM_CACHED)
         self.assertGreater(min(outcomes[0]["owned"], outcomes[1]["owned"]), 0)
         # Every rank holds the same ids and the same bytes, so every row equals its owner's served row.
-        self.assertTrue(torch.equal(outcomes[0]["ids"], outcomes[1]["ids"]))
+        self.assertTrue(torch.equal(outcomes[0]["keys"], outcomes[1]["keys"]))
         self.assertEqual(outcomes[0]["rows_digest"], outcomes[1]["rows_digest"])
 
 

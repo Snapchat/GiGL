@@ -710,8 +710,14 @@ class FusedDistFeatureCachedRowsTest(TestCase):
             )
         return feature
 
-    def _cached_rows(self, store: FusedFeatureStore, cached_ids: torch.Tensor):
-        return CachedFeatureRows(ids=cached_ids, rows=store.cpu_get(cached_ids))
+    def _cached_rows(
+        self, store: FusedFeatureStore, cached_ids: torch.Tensor
+    ) -> CachedFeatureRows:
+        """The cache the build makes: rows grouped by owner (``id % 3``), then by id."""
+        keys = ((cached_ids % 3) * _NUM_ENTITIES + cached_ids).sort().values
+        return CachedFeatureRows(
+            keys=keys, rows=store.cpu_get(keys % _NUM_ENTITIES), num_nodes=_NUM_ENTITIES
+        )
 
     def _lookup(
         self,
@@ -805,10 +811,9 @@ class FusedDistFeatureCachedRowsTest(TestCase):
         store = self._store(3, 5, 2)
         feature = self._feature(store)
         # Ids 0 and 3 are owned here. Their cached rows are all zeros, so they would show if they were used.
-        cached_ids = torch.tensor([0, 1, 3])
-        cached_rows = store.cpu_get(cached_ids)
-        cached_rows[[0, 2]] = 0
-        feature.attach_cached_rows(CachedFeatureRows(ids=cached_ids, rows=cached_rows))
+        cached_rows = self._cached_rows(store, torch.tensor([0, 1, 3]))
+        cached_rows.rows[cached_rows.keys < _NUM_ENTITIES] = 0
+        feature.attach_cached_rows(cached_rows)
         ids = torch.tensor([0, 1, 3, 4])
         expected, _ = self._lookup(self._feature(store), store, ids)
         actual, requested = self._lookup(feature, store, ids)

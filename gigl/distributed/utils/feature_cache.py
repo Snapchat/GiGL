@@ -1,7 +1,8 @@
 """Node feature rows that every machine keeps a copy of, built once in the process that calls ``build_dataset``.
 
 Each machine holds one partition, so most feature rows a batch needs live on other machines.
-The nodes with the highest global in-degree are the ones that other machines' batches ask for most often.
+The nodes that the most stored edges pull in as a sampled neighbor are the ones that other machines' batches ask for
+most often.
 Every machine keeps a copy of their rows in shared memory, and the sampler reads them locally
 (``FusedDistFeature.attach_cached_rows``).
 
@@ -19,12 +20,12 @@ from graphlearn_torch.typing import NodeType
 
 from gigl.common.logger import Logger
 from gigl.distributed.dist_dataset import DistDataset
-from gigl.distributed.utils.degree import compute_global_in_degree
+from gigl.distributed.utils.degree import compute_global_neighbor_occurrences
 from gigl.distributed.utils.device import get_device_from_process_group
 from gigl.distributed.utils.fused_feature import CachedFeatureRows, FusedFeatureStore
 from gigl.distributed.utils.partition_book import get_total_ids
 from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE
-from gigl.utils.share_memory import allocate_preshared, is_disk_backed, share_memory
+from gigl.utils.share_memory import allocate_preshared, share_memory
 
 logger = Logger()
 
@@ -35,17 +36,17 @@ _EXCHANGE_CHUNK_BYTES: Final[int] = 64 << 20
 def build_cached_node_features(
     dataset: DistDataset, num_rows: Union[int, dict[NodeType, int]]
 ) -> Optional[Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]]:
-    """Selects the most-referenced nodes, and puts their feature rows from every owner in shared memory on every rank.
+    """Selects the most-requested nodes, and puts their feature rows from every owner in shared memory on every rank.
 
     A collective on the default process group: every rank must call it with the same ``num_rows``, and each rank must
     hold the partition of its own rank.
 
-    Per node type, the kept nodes are the ``num_rows`` nodes with the highest global in-degree; ties go to the lower
-    node id.
+    Per node type, the kept nodes are the ``num_rows`` nodes that the most stored edges pull in as a sampled neighbor;
+    ties go to the lower node id.
 
     Args:
         dataset: This rank's partition of the built dataset.
-        num_rows: Nodes to keep: one count for homogeneous data, or one per node type.
+        num_rows: Nodes to keep: one count for homogeneous or labeled homogeneous data, or one per node type.
 
     Returns:
         The cached rows, shaped like ``dataset.node_features``; ``None`` with one rank, which holds every row.
@@ -77,45 +78,52 @@ def build_cached_node_features(
             raise ValueError("The dataset has no node features to cache.")
         assert not isinstance(features, dict) and not isinstance(packed, dict)
         assert not isinstance(labels, dict) and not isinstance(partition_book, dict)
-        in_degree = compute_global_in_degree(
+        occurrences = compute_global_neighbor_occurrences(
             graph, dataset.edge_dir, get_total_ids(partition_book)
         )
         return _build_one(
             "homogeneous",
             FusedFeatureStore(features, packed, labels),
             partition_book,
-            in_degree,
+            occurrences,
             num_rows,
         )
     assert isinstance(partition_book, dict)
-    # A labeled homogeneous dataset keys its node features by the default homogeneous node type.
-    if isinstance(num_rows, int):
-        num_rows = {DEFAULT_HOMOGENEOUS_NODE_TYPE: num_rows}
     features_by_type = features or {}
     packed_by_type = packed or {}
     labels_by_type = labels or {}
+    if isinstance(num_rows, int):
+        # Labeled homogeneous data: homogeneous input whose node features are keyed by the default node type.
+        if set(features_by_type) | set(packed_by_type) != {
+            DEFAULT_HOMOGENEOUS_NODE_TYPE
+        }:
+            raise ValueError(
+                "The dataset is heterogeneous, so num_rows must be a dict of node type to count."
+            )
+        num_rows = {DEFAULT_HOMOGENEOUS_NODE_TYPE: num_rows}
     cached: dict[NodeType, CachedFeatureRows] = {}
     # Sorted, so every rank issues its collectives in the same order.
     for node_type in sorted(num_rows):
         if node_type not in features_by_type and node_type not in packed_by_type:
             raise ValueError(f"num_rows names {node_type}, which has no node features.")
         type_book = partition_book[node_type]
-        in_degree = compute_global_in_degree(
+        occurrences = compute_global_neighbor_occurrences(
             graph, dataset.edge_dir, {node_type: get_total_ids(type_book)}
         )
+        # A type may lack some of the stores (for example packed-only features, or no labels).
         store = FusedFeatureStore(
             features_by_type.get(node_type),
             packed_by_type.get(node_type),
             labels_by_type.get(node_type),
         )
         cached[node_type] = _build_one(
-            node_type, store, type_book, in_degree[node_type], num_rows[node_type]
+            node_type, store, type_book, occurrences[node_type], num_rows[node_type]
         )
     return cached
 
 
-def _select_top_ids(in_degree: torch.Tensor, count: int) -> torch.Tensor:
-    """The ids of the ``count`` largest entries of ``in_degree``, sorted ascending; ties go to the lower id.
+def _select_top_ids(occurrences: torch.Tensor, count: int) -> torch.Tensor:
+    """The ids of the ``count`` largest entries of ``occurrences``, sorted ascending; ties go to the lower id.
 
     The stable sort keeps equal entries in id order, so every rank that holds the same tensor selects the same ids.
 
@@ -124,64 +132,68 @@ def _select_top_ids(in_degree: torch.Tensor, count: int) -> torch.Tensor:
         [0, 2, 3]
     """
     return (
-        torch.sort(in_degree, descending=True, stable=True)
+        torch.sort(occurrences, descending=True, stable=True)
         .indices[:count]
         .sort()
         .values
     )
 
 
-def _allocate_shared(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
-    """An uninitialized tensor in shared memory; raises if it did not fit in memory and was placed on disk."""
-    tensor = allocate_preshared(shape, dtype, random_access=True)
-    if is_disk_backed(tensor):
-        raise RuntimeError(
-            f"The cached node features {tuple(shape)} did not fit in memory and were placed on disk, where "
-            "scattered reads are very slow. Lower num_cached_node_feature_rows."
-        )
-    return tensor
-
-
 def _build_one(
     name: str,
     store: FusedFeatureStore,
     partition_book: Union[torch.Tensor, PartitionBook],
-    in_degree: torch.Tensor,
+    occurrences: torch.Tensor,
     count: int,
 ) -> CachedFeatureRows:
-    """Selects the cached ids of one node type, and broadcasts each rank's rows of them to every other rank."""
+    """Selects the cached ids of one node type, and broadcasts each rank's rows of them to every other rank.
+
+    The rows are grouped by owner, so each broadcast fills one contiguous block, which stays fast if the rows spill to
+    disk.
+    """
     start_time = time.monotonic()
     store.lazy_init_with_ipc_handle()
-    selected = _select_top_ids(in_degree, count)
-    edge_share = int(in_degree[selected].sum(dtype=torch.int64)) / max(
-        1, int(in_degree.sum(dtype=torch.int64))
+    num_nodes = occurrences.numel()
+    selected = _select_top_ids(occurrences, count)
+    edge_share = int(occurrences[selected].sum(dtype=torch.int64)) / max(
+        1, int(occurrences.sum(dtype=torch.int64))
     )
-    del in_degree
-    ids = _allocate_shared((selected.numel(),), torch.int64)
-    ids.copy_(selected)
-    del selected
+    del occurrences
+    owners = partition_book[selected].to(torch.int64)
+    # Stable, so the ids of each owner stay ascending and the keys are sorted.
+    by_owner = torch.sort(owners, stable=True).indices
+    selected = selected[by_owner]
+    owners = owners[by_owner]
+    del by_owner
+    world_size = torch.distributed.get_world_size()
+    owner_ends = torch.bincount(owners, minlength=world_size).cumsum(0).tolist()
+    keys = allocate_preshared((selected.numel(),), torch.int64, random_access=True)
+    torch.add(selected, owners, alpha=num_nodes, out=keys)
+    del owners
     _, row_bytes = store.served_columns()
-    rows = _allocate_shared((ids.numel(), row_bytes), torch.uint8)
-    owners = partition_book[ids]
+    rows = allocate_preshared(
+        (keys.numel(), row_bytes), torch.uint8, random_access=True
+    )
     rank = torch.distributed.get_rank()
     device = get_device_from_process_group()
     chunk_rows = max(1, _EXCHANGE_CHUNK_BYTES // max(1, row_bytes))
-    for owner in range(torch.distributed.get_world_size()):
-        owned_positions = torch.nonzero(owners == owner).flatten()
-        for start in range(0, owned_positions.numel(), chunk_rows):
-            positions = owned_positions[start : start + chunk_rows]
+    owner_start = 0
+    for owner, owner_end in enumerate(owner_ends):
+        for start in range(owner_start, owner_end, chunk_rows):
+            end = min(start + chunk_rows, owner_end)
             if owner == rank:
-                chunk = store.cpu_get(ids[positions]).to(device)
+                chunk = store.cpu_get(selected[start:end]).to(device)
             else:
                 chunk = torch.empty(
-                    (positions.numel(), row_bytes), dtype=torch.uint8, device=device
+                    (end - start, row_bytes), dtype=torch.uint8, device=device
                 )
             torch.distributed.broadcast(chunk, src=owner)
-            rows[positions] = chunk.cpu()
-    share_memory(entity=ids)
+            rows[start:end] = chunk.cpu()
+        owner_start = owner_end
+    share_memory(entity=keys)
     share_memory(entity=rows)
     logger.info(
-        f"Cached node features of {name}: {ids.numel():,} rows of {row_bytes} bytes, {edge_share:.1%} of in-edges, "
-        f"built in {time.monotonic() - start_time:.1f} s"
+        f"Cached node features of {name}: {keys.numel():,} rows of {row_bytes} bytes, {edge_share:.1%} of the edges "
+        f"that pull in this type, built in {time.monotonic() - start_time:.1f} s"
     )
-    return CachedFeatureRows(ids=ids, rows=rows)
+    return CachedFeatureRows(keys=keys, rows=rows, num_nodes=num_nodes)

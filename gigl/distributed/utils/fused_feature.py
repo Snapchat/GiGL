@@ -44,34 +44,47 @@ _NODE_LABEL_DTYPE: Final = torch.int64
 class CachedFeatureRows:
     """Feature rows of one entity type that a machine keeps a local copy of, though other machines own them.
 
+    The rows are grouped by owner, and by id within an owner, so each owner's rows are one contiguous block.
+
     Attributes:
-        ids: Sorted, unique global ids.
-        rows: Row ``i`` is the served row (``FusedFeatureStore.cpu_get``) of ``ids[i]``.
+        keys: ``owner * num_nodes + id`` of each row, sorted ascending.
+        rows: Row ``i`` is the served row (``FusedFeatureStore.cpu_get``) of the id in ``keys[i]``.
+        num_nodes: The number of entities of the type, over all partitions.
     """
 
-    ids: Int64[torch.Tensor, "num_cached"]
+    keys: Int64[torch.Tensor, "num_cached"]
     rows: UInt8[torch.Tensor, "num_cached row_bytes"]
+    num_nodes: int
 
 
 def _find_cached_rows(
-    cached_ids: torch.Tensor, ids: torch.Tensor, is_candidate: torch.Tensor
+    cached: CachedFeatureRows,
+    ids: torch.Tensor,
+    partition_ids: torch.Tensor,
+    is_candidate: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Positions in ``ids`` of the candidate ids that are cached, and the row of each in ``cached_ids``.
+    """Positions in ``ids`` of the candidate ids that are cached, and the row of each in ``cached``.
 
     Example:
-        >>> positions, cached_index = _find_cached_rows(
-        ...     torch.tensor([2, 5, 9]), torch.tensor([9, 1, 5]), torch.tensor([True, True, False])
+        >>> cached = CachedFeatureRows(
+        ...     keys=torch.tensor([2, 11, 15]), rows=torch.zeros(3, 1, dtype=torch.uint8), num_nodes=10
         ... )
-        >>> positions.tolist(), cached_index.tolist()
-        ([0], [2])
+        >>> positions, rows = _find_cached_rows(
+        ...     cached, torch.tensor([5, 2, 1]), torch.tensor([1, 0, 1]), torch.tensor([True, True, True])
+        ... )
+        >>> positions.tolist(), rows.tolist()
+        ([0, 1, 2], [2, 0, 1])
     """
     candidate_positions = torch.nonzero(is_candidate).flatten()
-    candidate_ids = ids[candidate_positions]
-    cached_index = torch.searchsorted(cached_ids, candidate_ids).clamp_(
-        max=cached_ids.numel() - 1
+    candidate_keys = (
+        partition_ids[candidate_positions].to(torch.int64) * cached.num_nodes
+        + ids[candidate_positions]
     )
-    is_hit = cached_ids[cached_index] == candidate_ids
-    return candidate_positions[is_hit], cached_index[is_hit]
+    row_index = torch.searchsorted(cached.keys, candidate_keys).clamp_(
+        max=cached.keys.numel() - 1
+    )
+    is_hit = cached.keys[row_index] == candidate_keys
+    return candidate_positions[is_hit], row_index[is_hit]
 
 
 class FusedFeatureStore:
@@ -487,9 +500,12 @@ class FusedDistFeature(DistFeature):
             ]
         ] = None
         cached_rows = self._cached_rows.get(input_type)
-        if cached_rows is not None:
+        if cached_rows is not None and cached_rows.keys.numel() > 0:
             hit_positions, cached_index = _find_cached_rows(
-                cached_rows.ids, ids.cpu(), partition_ids != self.partition_idx
+                cached_rows,
+                ids.cpu(),
+                partition_ids,
+                partition_ids != self.partition_idx,
             )
             if hit_positions.numel() > 0:
                 partition_ids[hit_positions] = self.partition_idx

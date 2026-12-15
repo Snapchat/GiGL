@@ -361,39 +361,43 @@ def _all_reduce_degrees(
     return result
 
 
-# Neighbor ids scattered per step when counting in-degree; bounds the int32 ones buffer and the int64 index copy.
+# Neighbor ids scattered per step when counting neighbor occurrences; bounds the int32 ones buffer and the int64 index copy.
 _IN_DEGREE_CHUNK: Final[int] = 16_000_000
 
 
 @overload
-def compute_global_in_degree(
+def compute_global_neighbor_occurrences(
     graph: Graph, edge_dir: Literal["in", "out"], num_nodes: int
 ) -> torch.Tensor: ...
 
 
 @overload
-def compute_global_in_degree(
+def compute_global_neighbor_occurrences(
     graph: dict[EdgeType, Graph],
     edge_dir: Literal["in", "out"],
     num_nodes: dict[NodeType, int],
 ) -> dict[NodeType, torch.Tensor]: ...
 
 
-def compute_global_in_degree(
+def compute_global_neighbor_occurrences(
     graph: Union[Graph, dict[EdgeType, Graph]],
     edge_dir: Literal["in", "out"],
     num_nodes: Union[int, dict[NodeType, int]],
 ) -> Union[torch.Tensor, dict[NodeType, torch.Tensor]]:
-    """Counts, for every node, the stored edges that would pull it in as a neighbor, summed over all ranks.
+    """Counts, for every node, the stored edges that would pull it in as a sampled neighbor, summed over all ranks.
 
-    ``in_degree[v]`` is the number of entries equal to ``v`` in the neighbor-id arrays of the sampling topology, over all
-    non-label edge types whose neighbor end (the far end in the sampling direction) is of ``v``'s type.
+    ``occurrences[v]`` is the number of entries equal to ``v`` in the neighbor-id arrays of the sampling topology, over
+    all non-label edge types whose neighbor end (the far end in the sampling direction) is of ``v``'s type.
+
+    That is the in-degree for ``edge_dir="out"`` and the out-degree for ``edge_dir="in"``.
 
     It is the counterpart of ``compute_and_broadcast_degree_tensor``, which counts the neighbors of each anchor.
 
-    Every rank of the default process group must hold a different partition and call this with the same ``num_nodes``.
-    Unlike the out-degree, nothing is divided by the number of ranks on a machine: ranks of ``build_dataset`` do not
-    share data.
+    Every rank of the default process group must hold a different partition and call this with the same ``num_nodes``,
+    as the ranks of ``build_dataset`` do.
+
+    The sum is not divided by the number of ranks on a machine (``local_world_size=1``), so ranks that share one
+    partition would count it more than once.
 
     Args:
         graph: A Graph (homogeneous) or dict[EdgeType, Graph] (heterogeneous); label edge types are skipped.
@@ -402,7 +406,7 @@ def compute_global_in_degree(
             to compute for a heterogeneous graph.
 
     Returns:
-        int32 in-degrees, one tensor for a homogeneous graph, or one per requested node type, saturated at the int32
+        int32 counts, one tensor for a homogeneous graph, or one per requested node type, saturated at the int32
         maximum.
     """
     device = get_device_from_process_group()

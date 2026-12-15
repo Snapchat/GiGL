@@ -16,7 +16,7 @@ from gigl.distributed.utils.degree import (
     _get_degree_reduce_context,
     _pad_to_size,
     compute_and_broadcast_degree_tensor,
-    compute_global_in_degree,
+    compute_global_neighbor_occurrences,
 )
 from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
 from gigl.utils.csr import CompactTopology
@@ -809,7 +809,9 @@ class TestGlobalInDegree(TestCase):
             edge_indices=edge_indices, edge_dir=edge_dir
         )
         assert isinstance(dataset.graph, dict)
-        result = compute_global_in_degree(dataset.graph, edge_dir, _IN_DEGREE_NUM_NODES)
+        result = compute_global_neighbor_occurrences(
+            dataset.graph, edge_dir, _IN_DEGREE_NUM_NODES
+        )
         self.assertEqual(set(result), {USER, STORY})
         for node_type, num_nodes in _IN_DEGREE_NUM_NODES.items():
             expected = _brute_force_in_degree(
@@ -821,7 +823,7 @@ class TestGlobalInDegree(TestCase):
     def test_only_requested_types_are_computed(self):
         dataset = create_heterogeneous_dataset(edge_indices=_IN_DEGREE_EDGE_INDICES)
         assert isinstance(dataset.graph, dict)
-        result = compute_global_in_degree(dataset.graph, "out", {STORY: 4})
+        result = compute_global_neighbor_occurrences(dataset.graph, "out", {STORY: 4})
         self.assertEqual(set(result), {STORY})
 
     @parameterized.expand([param("out"), param("in")])
@@ -829,7 +831,7 @@ class TestGlobalInDegree(TestCase):
         edge_index = torch.tensor([[0, 1, 2, 3, 0, 4, 1], [1, 2, 1, 1, 3, 1, 0]])
         dataset = create_homogeneous_dataset(edge_index=edge_index, edge_dir=edge_dir)
         assert isinstance(dataset.graph, Graph)
-        result = compute_global_in_degree(dataset.graph, edge_dir, 5)
+        result = compute_global_neighbor_occurrences(dataset.graph, edge_dir, 5)
         # "out" counts the destinations of the edges, "in" their sources.
         far_ids = edge_index[1 if edge_dir == "out" else 0]
         expected = torch.bincount(far_ids, minlength=5).to(torch.int32)
@@ -838,9 +840,11 @@ class TestGlobalInDegree(TestCase):
     def test_many_chunks_match_one_chunk(self):
         dataset = create_heterogeneous_dataset(edge_indices=_IN_DEGREE_EDGE_INDICES)
         assert isinstance(dataset.graph, dict)
-        one_chunk = compute_global_in_degree(dataset.graph, "out", _IN_DEGREE_NUM_NODES)
+        one_chunk = compute_global_neighbor_occurrences(
+            dataset.graph, "out", _IN_DEGREE_NUM_NODES
+        )
         with mock.patch("gigl.distributed.utils.degree._IN_DEGREE_CHUNK", 3):
-            many_chunks = compute_global_in_degree(
+            many_chunks = compute_global_neighbor_occurrences(
                 dataset.graph, "out", _IN_DEGREE_NUM_NODES
             )
         for node_type, tensor in many_chunks.items():

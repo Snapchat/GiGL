@@ -1382,14 +1382,6 @@ class DistDataset(glt.distributed.DistDataset):
         share_memory(entity=self._node_ids)
         share_memory(entity=self._degree_tensor)
         share_memory(entity=self._edge_weights)
-        cached_rows_by_type: dict[Optional[NodeType], CachedFeatureRows] = {}
-        if isinstance(self._cached_node_features, CachedFeatureRows):
-            cached_rows_by_type[None] = self._cached_node_features
-        elif self._cached_node_features is not None:
-            cached_rows_by_type.update(self._cached_node_features)
-        for cached_rows in cached_rows_by_type.values():
-            share_memory(entity=cached_rows.ids)
-            share_memory(entity=cached_rows.rows)
         ipc_handle = (
             self._rank,
             self._world_size,

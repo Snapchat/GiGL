@@ -11,15 +11,18 @@ from parameterized import parameterized
 
 from gigl.common.data.load_torch_tensors import SerializedGraphMetadata
 from gigl.common.data.loader_types import SerializedTFRecordInfo
-from gigl.distributed.dataset_factory import _check_num_cached_node_feature_rows
+from gigl.distributed.dataset_factory import (
+    _check_num_cached_node_feature_rows,
+    build_dataset,
+)
 from gigl.distributed.dist_dataset import DistDataset
-from gigl.distributed.utils import get_free_ports
 from gigl.distributed.utils.feature_cache import (
     _select_top_ids,
     build_cached_node_features,
 )
-from gigl.distributed.utils.fused_feature import CachedFeatureRows, _find_cached_rows
+from gigl.distributed.utils.fused_feature import CachedFeatureRows
 from gigl.src.common.types.graph_data import NodeType
+from tests.test_assets.distributed.utils import create_test_process_group
 from tests.test_assets.test_case import TestCase
 
 
@@ -46,17 +49,6 @@ class SelectTopIdsTest(TestCase):
             self.assertEqual(
                 _select_top_ids(in_degree, count).tolist(), sorted(order[:count])
             )
-
-
-class FindCachedRowsTest(TestCase):
-    def test_only_cached_candidates_are_found(self) -> None:
-        positions, cached_index = _find_cached_rows(
-            torch.tensor([2, 5, 9]),
-            torch.tensor([9, 1, 5, 2, 10]),
-            torch.tensor([True, True, False, True, True]),
-        )
-        self.assertEqual(positions.tolist(), [0, 3])
-        self.assertEqual(cached_index.tolist(), [2, 0])
 
 
 def _metadata(heterogeneous: bool) -> SerializedGraphMetadata:
@@ -105,14 +97,23 @@ class CheckNumCachedNodeFeatureRowsTest(TestCase):
             _check_num_cached_node_feature_rows(_metadata(heterogeneous), num_rows)
 
 
+class BuildDatasetNeedsAGroupTest(TestCase):
+    def test_the_cache_without_a_process_group_raises_before_the_build(self) -> None:
+        self.assertFalse(dist.is_initialized())
+        with mock.patch("gigl.distributed.dataset_factory.mp.spawn") as spawn:
+            with self.assertRaises(ValueError):
+                build_dataset(
+                    serialized_graph_metadata=_metadata(heterogeneous=False),
+                    sample_edge_direction="in",
+                    num_cached_node_feature_rows=5,
+                )
+        spawn.assert_not_called()
+        self.assertFalse(dist.is_initialized())
+
+
 class OneRankTest(TestCase):
     def test_one_rank_caches_nothing(self) -> None:
-        dist.init_process_group(
-            "gloo",
-            init_method=f"tcp://127.0.0.1:{get_free_ports(1)[0]}",
-            rank=0,
-            world_size=1,
-        )
+        create_test_process_group()
         try:
             self.assertIsNone(build_cached_node_features(mock.Mock(), 5))
         finally:
@@ -126,8 +127,9 @@ class DistDatasetIpcTest(TestCase):
     ) -> None:
         dataset = DistDataset(rank=0, world_size=1, edge_dir="out")
         cached = CachedFeatureRows(
-            ids=torch.tensor([2, 5, 9]),
+            keys=torch.tensor([2, 5, 19]),
             rows=torch.arange(12, dtype=torch.uint8).reshape(3, 4),
+            num_nodes=10,
         )
         dataset.cached_node_features = (
             {NodeType("item"): cached} if heterogeneous else cached
@@ -139,9 +141,10 @@ class DistDatasetIpcTest(TestCase):
             assert isinstance(rebuilt, dict)
             rebuilt = rebuilt[NodeType("item")]
         assert isinstance(rebuilt, CachedFeatureRows)
-        self.assertTrue(torch.equal(rebuilt.ids, cached.ids))
+        self.assertTrue(torch.equal(rebuilt.keys, cached.keys))
         self.assertTrue(torch.equal(rebuilt.rows, cached.rows))
-        self.assertTrue(rebuilt.ids.is_shared())
+        self.assertEqual(rebuilt.num_nodes, 10)
+        self.assertTrue(rebuilt.keys.is_shared())
         self.assertTrue(rebuilt.rows.is_shared())
 
     def test_a_dataset_without_a_cache_round_trips_with_none(self) -> None:

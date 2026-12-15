@@ -573,9 +573,8 @@ def build_dataset(
         process_group_timeout (Optional[datetime.timedelta]): Timeout for the gloo process groups
             this function creates.
 
-            The ``env://`` group, created only when the caller has none, carries the rendezvous,
-            the setup broadcasts (master IP address and free ports) and the exchange of
-            ``num_cached_node_feature_rows``.
+            The ``env://`` group, created only when the caller has none, carries the rendezvous and
+            the setup broadcasts (master IP address and free ports).
 
             The distributed splitter's group carries its ``all_gather``, which waits for the slowest
             rank to finish loading, partitioning and building its partition.
@@ -588,16 +587,17 @@ def build_dataset(
             RPC timeouts, such as those of the partitioner, are unaffected.
         num_cached_node_feature_rows (Optional[Union[int, dict[NodeType, int]]]): How many nodes, per node
             type, every machine keeps a copy of the feature rows of: an int for a homogeneous dataset, or a
-            dict of node type to count. The kept nodes are those with the highest global in-degree (ties go
-            to the lower node id), which other machines' batches ask for most often; samplers built with
-            node features then read these rows from local shared memory instead of asking their owners.
-            Batches are unchanged.
+            dict of node type to count. The kept nodes are those that the most stored edges pull in as a
+            sampled neighbor (ties go to the lower node id), which other machines' batches ask for most
+            often; samplers built with node features then read these rows from local memory instead of
+            asking their owners. Batches are unchanged.
 
-            Costs, per machine, ``count x (8 + bytes per served row)`` of shared memory, and while the
-            nodes are chosen, about 24 bytes per node of the type.
+            Costs, per machine, ``count x (8 + bytes per served row)`` of shared memory (spilled to
+            disk if memory is short), and while the nodes are chosen, about 24 bytes per node of the
+            type.
 
-            Needs a process group in this process (one is created if there is none and no
-            ``distributed_context``). ``None`` (the default) caches nothing.
+            Needs a ``torch.distributed`` process group that the caller initialized; a failure on one
+            rank stops the others at that group's timeout. ``None`` (the default) caches nothing.
 
     Node and edge feature columns are losslessly compressed unless the ``GIGL_FEATURE_COMPRESSION`` environment variable is
     ``off`` (case-insensitive). ``on`` compresses: every column that is integral on all ranks (for example
@@ -616,7 +616,7 @@ def build_dataset(
         ValueError: If ``excluded_edge_types`` is set on a homogeneous graph, names an edge type that is
             not in the graph or a supervision or label edge type, or would exclude every edge type; or if
             ``num_cached_node_feature_rows`` names a node type without node features, has a count below 1,
-            or does not match the shape of the dataset.
+            does not match the shape of the dataset, or is set without a process group.
     """
     serialized_graph_metadata, weight_edge_feat_name = _exclude_edge_types(
         serialized_graph_metadata=serialized_graph_metadata,
@@ -644,6 +644,10 @@ def build_dataset(
         )
 
     if num_cached_node_feature_rows is not None:
+        if not torch.distributed.is_initialized():
+            raise ValueError(
+                "num_cached_node_feature_rows needs a torch.distributed process group that the caller initialized."
+            )
         _check_num_cached_node_feature_rows(
             serialized_graph_metadata, num_cached_node_feature_rows
         )
@@ -662,8 +666,8 @@ def build_dataset(
     node_rank: int
     master_ip_address: str
     master_dataset_building_ports: tuple[int, int]
-    should_cleanup_distributed_context: bool = False
     if distributed_context is None:
+        should_cleanup_distributed_context: bool = False
         if _dataset_building_port is not None:
             logger.warning(
                 f"Found specified dataset building port {_dataset_building_port} but no distributed context is provided, will instead infer free ports automatically for dataset building"
@@ -684,6 +688,12 @@ def build_dataset(
         master_ip_address = get_internal_ip_from_master_node()
         ports = get_free_ports_from_master_node(num_ports=2)
         master_dataset_building_ports = (ports[0], ports[1])
+
+        if should_cleanup_distributed_context and torch.distributed.is_initialized():
+            logger.info(
+                "Cleaning up process group as it was initialized inside build_dataset."
+            )
+            torch.distributed.destroy_process_group()
     else:
         node_world_size = distributed_context.global_world_size
         node_rank = distributed_context.global_rank
@@ -700,15 +710,6 @@ def build_dataset(
                 _dataset_building_port
                 + 1,  # Used for distributed communication with the splitter, will not be used if no splitter is provided
             )
-
-    if (
-        num_cached_node_feature_rows is not None
-        and not torch.distributed.is_initialized()
-    ):
-        raise ValueError(
-            "num_cached_node_feature_rows needs an initialized process group in the process that calls "
-            "build_dataset."
-        )
 
     logger.info(
         f"Dataset Building started on {node_rank} of {node_world_size} nodes, using following node as main: "
@@ -745,12 +746,6 @@ def build_dataset(
         output_dataset.cached_node_features = build_cached_node_features(
             output_dataset, num_cached_node_feature_rows
         )
-
-    if should_cleanup_distributed_context and torch.distributed.is_initialized():
-        logger.info(
-            "Cleaning up process group as it was initialized inside build_dataset."
-        )
-        torch.distributed.destroy_process_group()
 
     logger.info(
         f"Dataset Building finished on rank {node_rank} of {node_world_size}, which took {time.time() - dataset_building_start_time:.2f} seconds"
