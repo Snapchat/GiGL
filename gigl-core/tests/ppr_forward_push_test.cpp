@@ -212,10 +212,12 @@ TEST(PPRForwardPush, ExtractOriginalEdgesFiltersToSelectedEndpoints) {
     state.pushResiduals(
         makeFetched(/*edgeTypeId=*/0, /*nodeIds=*/{0, 2}, /*flatNeighborIds=*/{0, 1, 2, 0}, /*counts=*/{3, 1}));
 
-    auto result = extractOriginalEdgesFromPPRCaches(std::vector<const PPRForwardPush*>{&state},
-                                                    {{0, torch::tensor({0, 1}, torch::kLong)}},
-                                                    /*includeEdgeIds=*/false);
+    auto results = extractOriginalEdgesFromPPRCaches(std::vector<const PPRForwardPush*>{&state},
+                                                     {{0, torch::tensor({0, 1}, torch::kLong)}},
+                                                     /*includeEdgeIds=*/false);
 
+    ASSERT_EQ(results.size(), 1U);
+    const auto& result = results.front();
     ASSERT_NE(result.find(0), result.end());
     const auto& [rows, cols, edgeIds] = result.at(0);
     EXPECT_EQ(tensorToInt64Vector(rows), std::vector<int64_t>({0, 0}));
@@ -233,10 +235,12 @@ TEST(PPRForwardPush, ExtractOriginalEdgesPreservesEdgeIds) {
                                                /*counts=*/{3, 1},
                                                /*edgeIds=*/{10, 11, 12, 13}));
 
-    auto result = extractOriginalEdgesFromPPRCaches(std::vector<const PPRForwardPush*>{&state},
-                                                    {{0, torch::tensor({0, 1}, torch::kLong)}},
-                                                    /*includeEdgeIds=*/true);
+    auto results = extractOriginalEdgesFromPPRCaches(std::vector<const PPRForwardPush*>{&state},
+                                                     {{0, torch::tensor({0, 1}, torch::kLong)}},
+                                                     /*includeEdgeIds=*/true);
 
+    ASSERT_EQ(results.size(), 1U);
+    const auto& result = results.front();
     ASSERT_NE(result.find(0), result.end());
     const auto& [rows, cols, edgeIds] = result.at(0);
     ASSERT_TRUE(edgeIds.has_value());
@@ -245,101 +249,69 @@ TEST(PPRForwardPush, ExtractOriginalEdgesPreservesEdgeIds) {
     EXPECT_EQ(tensorToInt64Vector(edgeIds.value()), std::vector<int64_t>({10, 11}));
 }
 
-TEST(PPRForwardPush, ExtractOriginalEdgesDeduplicatesDuplicateEdgesAcrossStates) {
-    auto channel0 = makeState(/*seeds=*/{0}, /*alpha=*/0.5, /*requeueThresholdFactor=*/1e-9, /*degrees=*/{1, 0});
-    auto channel1 = makeState(/*seeds=*/{0}, /*alpha=*/0.5, /*requeueThresholdFactor=*/1e-9, /*degrees=*/{1, 0});
-
-    channel0.drainQueue();
-    channel0.pushResiduals(makeFetched(/*edgeTypeId=*/0, /*nodeIds=*/{0}, /*flatNeighborIds=*/{1}, /*counts=*/{1}));
-    channel1.drainQueue();
-    channel1.pushResiduals(makeFetched(/*edgeTypeId=*/0, /*nodeIds=*/{0}, /*flatNeighborIds=*/{1}, /*counts=*/{1}));
-
-    auto result = extractOriginalEdgesFromPPRCaches(std::vector<const PPRForwardPush*>{&channel0, &channel1},
-                                                    {{0, torch::tensor({0, 1}, torch::kLong)}},
-                                                    /*includeEdgeIds=*/false);
-
-    ASSERT_NE(result.find(0), result.end());
-    const auto& [rows, cols, edgeIds] = result.at(0);
-    EXPECT_EQ(tensorToInt64Vector(rows), std::vector<int64_t>({0}));
-    EXPECT_EQ(tensorToInt64Vector(cols), std::vector<int64_t>({1}));
-    EXPECT_FALSE(edgeIds.has_value());
-}
-
-TEST(PPRForwardPush, ExtractOriginalEdgesKeepsDifferentNeighborsFromSameRowAcrossStates) {
+// Each state gets its own result, so an edge cached by two states appears in both. The
+// stamps keep increasing across states, so the first state's stamp must not hide the edge
+// from the second state.
+TEST(PPRForwardPush, ExtractOriginalEdgesReturnsEachStatesEdgesSeparately) {
     auto channel0 = makeState(/*seeds=*/{0}, /*alpha=*/0.5, /*requeueThresholdFactor=*/1e-9, /*degrees=*/{2, 0, 0});
     auto channel1 = makeState(/*seeds=*/{0}, /*alpha=*/0.5, /*requeueThresholdFactor=*/1e-9, /*degrees=*/{2, 0, 0});
 
     channel0.drainQueue();
     channel0.pushResiduals(makeFetched(/*edgeTypeId=*/0, /*nodeIds=*/{0}, /*flatNeighborIds=*/{1}, /*counts=*/{1}));
     channel1.drainQueue();
-    channel1.pushResiduals(makeFetched(/*edgeTypeId=*/0, /*nodeIds=*/{0}, /*flatNeighborIds=*/{2}, /*counts=*/{1}));
+    channel1.pushResiduals(makeFetched(/*edgeTypeId=*/0, /*nodeIds=*/{0}, /*flatNeighborIds=*/{1, 2}, /*counts=*/{2}));
 
-    auto result = extractOriginalEdgesFromPPRCaches(std::vector<const PPRForwardPush*>{&channel0, &channel1},
-                                                    {{0, torch::tensor({0, 1, 2}, torch::kLong)}},
-                                                    /*includeEdgeIds=*/false);
+    auto results = extractOriginalEdgesFromPPRCaches(std::vector<const PPRForwardPush*>{&channel0, &channel1},
+                                                     {{0, torch::tensor({0, 1, 2}, torch::kLong)}},
+                                                     /*includeEdgeIds=*/false);
 
-    ASSERT_NE(result.find(0), result.end());
-    const auto& [rows, cols, edgeIds] = result.at(0);
-    EXPECT_EQ(tensorToInt64Vector(rows), std::vector<int64_t>({0, 0}));
-    EXPECT_EQ(tensorToInt64Vector(cols), std::vector<int64_t>({1, 2}));
-    EXPECT_FALSE(edgeIds.has_value());
+    ASSERT_EQ(results.size(), 2U);
+    ASSERT_NE(results[0].find(0), results[0].end());
+    EXPECT_EQ(tensorToInt64Vector(results[0].at(0).rows), std::vector<int64_t>({0}));
+    EXPECT_EQ(tensorToInt64Vector(results[0].at(0).cols), std::vector<int64_t>({1}));
+    ASSERT_NE(results[1].find(0), results[1].end());
+    EXPECT_EQ(tensorToInt64Vector(results[1].at(0).rows), std::vector<int64_t>({0, 0}));
+    EXPECT_EQ(tensorToInt64Vector(results[1].at(0).cols), std::vector<int64_t>({1, 2}));
 }
 
-TEST(PPRForwardPush, ExtractOriginalEdgesOrdersBySourceLocalIndexThenStateThenNeighborOrder) {
+TEST(PPRForwardPush, ExtractOriginalEdgesOrdersBySourceLocalIndexThenNeighborOrder) {
     // Selected nodes {2, 0, 1} have local indices {0, 1, 2}, so source node 2 comes before source node 0.
-    auto channel0 = makeState(/*seeds=*/{0}, /*alpha=*/0.5, /*requeueThresholdFactor=*/1e-9, /*degrees=*/{2, 0, 1});
-    auto channel1 = makeState(/*seeds=*/{0}, /*alpha=*/0.5, /*requeueThresholdFactor=*/1e-9, /*degrees=*/{1, 0, 1});
+    auto state = makeState(/*seeds=*/{0}, /*alpha=*/0.5, /*requeueThresholdFactor=*/1e-9, /*degrees=*/{2, 0, 1});
 
-    channel0.drainQueue();
-    channel0.pushResiduals(
+    state.drainQueue();
+    state.pushResiduals(
         makeFetched(/*edgeTypeId=*/0, /*nodeIds=*/{0, 2}, /*flatNeighborIds=*/{2, 1, 1}, /*counts=*/{2, 1}));
-    channel1.drainQueue();
-    channel1.pushResiduals(
-        makeFetched(/*edgeTypeId=*/0, /*nodeIds=*/{0, 2}, /*flatNeighborIds=*/{0, 0}, /*counts=*/{1, 1}));
 
-    auto result = extractOriginalEdgesFromPPRCaches(std::vector<const PPRForwardPush*>{&channel0, &channel1},
-                                                    {{0, torch::tensor({2, 0, 1}, torch::kLong)}},
-                                                    /*includeEdgeIds=*/false);
+    auto results = extractOriginalEdgesFromPPRCaches(std::vector<const PPRForwardPush*>{&state},
+                                                     {{0, torch::tensor({2, 0, 1}, torch::kLong)}},
+                                                     /*includeEdgeIds=*/false);
 
-    ASSERT_NE(result.find(0), result.end());
-    const auto& [rows, cols, edgeIds] = result.at(0);
-    // Source local 0 (node 2): state 0 gives node 1 (local 2), then state 1 gives node 0 (local 1).
-    // Source local 1 (node 0): state 0 gives nodes 2, 1 (locals 0, 2) in cached order, then state 1 gives node 0
-    // (local 1).
-    EXPECT_EQ(tensorToInt64Vector(rows), std::vector<int64_t>({0, 0, 1, 1, 1}));
-    EXPECT_EQ(tensorToInt64Vector(cols), std::vector<int64_t>({2, 1, 0, 2, 1}));
+    ASSERT_EQ(results.size(), 1U);
+    ASSERT_NE(results[0].find(0), results[0].end());
+    const auto& [rows, cols, edgeIds] = results[0].at(0);
+    // Source local 0 (node 2) gives node 1 (local 2). Source local 1 (node 0) gives nodes 2, 1
+    // (locals 0, 2) in cached order.
+    EXPECT_EQ(tensorToInt64Vector(rows), std::vector<int64_t>({0, 1, 1}));
+    EXPECT_EQ(tensorToInt64Vector(cols), std::vector<int64_t>({2, 0, 2}));
 }
 
-TEST(PPRForwardPush, ExtractOriginalEdgesDeduplicatesStructurallyWhenEdgeIdsAreAvailable) {
-    auto channel0 = makeState(/*seeds=*/{0}, /*alpha=*/0.5, /*requeueThresholdFactor=*/1e-9, /*degrees=*/{2, 0});
-    auto channel1 = makeState(/*seeds=*/{0}, /*alpha=*/0.5, /*requeueThresholdFactor=*/1e-9, /*degrees=*/{2, 0});
-    auto channel2 = makeState(/*seeds=*/{0}, /*alpha=*/0.5, /*requeueThresholdFactor=*/1e-9, /*degrees=*/{2, 0});
+TEST(PPRForwardPush, ExtractOriginalEdgesDeduplicatesMultiEdgesKeepingTheFirstEdgeId) {
+    auto state = makeState(/*seeds=*/{0}, /*alpha=*/0.5, /*requeueThresholdFactor=*/1e-9, /*degrees=*/{2, 0});
 
-    channel0.drainQueue();
-    channel0.pushResiduals(makeFetchedWithEdgeIds(/*edgeTypeId=*/0,
-                                                  /*nodeIds=*/{0},
-                                                  /*flatNeighborIds=*/{1},
-                                                  /*counts=*/{1},
-                                                  /*edgeIds=*/{10}));
-    channel1.drainQueue();
-    channel1.pushResiduals(makeFetchedWithEdgeIds(/*edgeTypeId=*/0,
-                                                  /*nodeIds=*/{0},
-                                                  /*flatNeighborIds=*/{1},
-                                                  /*counts=*/{1},
-                                                  /*edgeIds=*/{10}));
-    channel2.drainQueue();
-    channel2.pushResiduals(makeFetchedWithEdgeIds(/*edgeTypeId=*/0,
-                                                  /*nodeIds=*/{0},
-                                                  /*flatNeighborIds=*/{1},
-                                                  /*counts=*/{1},
-                                                  /*edgeIds=*/{11}));
+    state.drainQueue();
+    state.pushResiduals(makeFetchedWithEdgeIds(/*edgeTypeId=*/0,
+                                               /*nodeIds=*/{0},
+                                               /*flatNeighborIds=*/{1, 1},
+                                               /*counts=*/{2},
+                                               /*edgeIds=*/{10, 11}));
 
-    auto result = extractOriginalEdgesFromPPRCaches(std::vector<const PPRForwardPush*>{&channel0, &channel1, &channel2},
-                                                    {{0, torch::tensor({0, 1}, torch::kLong)}},
-                                                    /*includeEdgeIds=*/true);
+    auto results = extractOriginalEdgesFromPPRCaches(std::vector<const PPRForwardPush*>{&state},
+                                                     {{0, torch::tensor({0, 1}, torch::kLong)}},
+                                                     /*includeEdgeIds=*/true);
 
-    ASSERT_NE(result.find(0), result.end());
-    const auto& [rows, cols, edgeIds] = result.at(0);
+    ASSERT_EQ(results.size(), 1U);
+    ASSERT_NE(results[0].find(0), results[0].end());
+    const auto& [rows, cols, edgeIds] = results[0].at(0);
     ASSERT_TRUE(edgeIds.has_value());
     EXPECT_EQ(tensorToInt64Vector(rows), std::vector<int64_t>({0}));
     EXPECT_EQ(tensorToInt64Vector(cols), std::vector<int64_t>({1}));
@@ -1102,28 +1074,22 @@ TEST(PPRForwardPush, ExtractOriginalEdgesMatchesReferenceOnRandomMultigraphs) {
             cachePointers.push_back(&caches[static_cast<size_t>(stateIndex)]);
         }
 
-        // All states merged into one result.
-        auto expectedMerged = referenceExtract(cachePointers, selected, includeEdgeIds);
-        for (const auto& [edgeTypeId, triples] : expectedMerged) {
-            totalExpectedEdges += triples.size();
-        }
-        EXPECT_EQ(toTripleSets(extractOriginalEdgesFromPPRCaches(statePointers, selectedTensors, includeEdgeIds)),
-                  expectedMerged);
-
         // One result per state, each deduplicated on its own.
-        auto perState = gigl::extractOriginalEdgesFromPPRCachesPerState(statePointers, selectedTensors, includeEdgeIds);
+        auto perState = extractOriginalEdgesFromPPRCaches(statePointers, selectedTensors, includeEdgeIds);
         ASSERT_EQ(perState.size(), statePointers.size());
         for (size_t stateIndex = 0; stateIndex < statePointers.size(); ++stateIndex) {
-            EXPECT_EQ(toTripleSets(perState[stateIndex]),
-                      referenceExtract({cachePointers[stateIndex]}, selected, includeEdgeIds))
-                << "state " << stateIndex;
+            auto expected = referenceExtract({cachePointers[stateIndex]}, selected, includeEdgeIds);
+            for (const auto& [edgeTypeId, triples] : expected) {
+                totalExpectedEdges += triples.size();
+            }
+            EXPECT_EQ(toTripleSets(perState[stateIndex]), expected) << "state " << stateIndex;
         }
     }
     // Guard against a vacuous comparison where nothing is ever extracted.
     EXPECT_GT(totalExpectedEdges, 500U);
 }
 
-TEST(PPRForwardPush, ExtractOriginalEdgesMergesChannelsWithDifferentEdgeTypeTables) {
+TEST(PPRForwardPush, ExtractOriginalEdgesHandlesChannelsWithDifferentEdgeTypeTables) {
     // Node types 0 and 1; edge type 0 goes 0 -> 1 and edge type 1 goes 1 -> 0. One channel
     // traverses both edge types, the other only edge type 0, so its table has no source node
     // type (-1) for edge type 1.
@@ -1157,16 +1123,17 @@ TEST(PPRForwardPush, ExtractOriginalEdgesMergesChannelsWithDifferentEdgeTypeTabl
 
     std::unordered_map<int32_t, torch::Tensor> selected = {{0, torch::tensor({0}, torch::kLong)},
                                                            {1, torch::tensor({1}, torch::kLong)}};
-    for (bool bothFirst : {true, false}) {
-        SCOPED_TRACE(::testing::Message() << "bothFirst " << bothFirst);
-        std::vector<const PPRForwardPush*> states =
-            bothFirst ? std::vector<const PPRForwardPush*>{&bothEdgeTypes, &firstEdgeTypeOnly} :
-                        std::vector<const PPRForwardPush*>{&firstEdgeTypeOnly, &bothEdgeTypes};
-        auto result = extractOriginalEdgesFromPPRCaches(states, selected, /*includeEdgeIds=*/true);
-        ASSERT_EQ(result.size(), 2U);
-        EXPECT_EQ(tensorToInt64Vector(result.at(0).rows), std::vector<int64_t>({0}));
-        EXPECT_EQ(tensorToInt64Vector(result.at(0).cols), std::vector<int64_t>({0}));
-        EXPECT_EQ(tensorToInt64Vector(result.at(1).rows), std::vector<int64_t>({0}));
-        EXPECT_EQ(tensorToInt64Vector(result.at(1).cols), std::vector<int64_t>({0}));
-    }
+    auto results = extractOriginalEdgesFromPPRCaches(
+        std::vector<const PPRForwardPush*>{&bothEdgeTypes, &firstEdgeTypeOnly}, selected, /*includeEdgeIds=*/true);
+    ASSERT_EQ(results.size(), 2U);
+    // The channel that traverses both edge types returns both.
+    ASSERT_EQ(results[0].size(), 2U);
+    EXPECT_EQ(tensorToInt64Vector(results[0].at(0).rows), std::vector<int64_t>({0}));
+    EXPECT_EQ(tensorToInt64Vector(results[0].at(0).cols), std::vector<int64_t>({0}));
+    EXPECT_EQ(tensorToInt64Vector(results[0].at(1).rows), std::vector<int64_t>({0}));
+    EXPECT_EQ(tensorToInt64Vector(results[0].at(1).cols), std::vector<int64_t>({0}));
+    // The channel without edge type 1 records -1 for it and returns only edge type 0.
+    ASSERT_EQ(results[1].size(), 1U);
+    EXPECT_EQ(tensorToInt64Vector(results[1].at(0).rows), std::vector<int64_t>({0}));
+    EXPECT_EQ(tensorToInt64Vector(results[1].at(0).cols), std::vector<int64_t>({0}));
 }

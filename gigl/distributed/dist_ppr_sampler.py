@@ -13,7 +13,7 @@ from gigl_core import (
     PPRExtractTensors,
     PPRForwardPush,
     drain_typed_ppr_channel_queues,
-    extract_original_edges_from_ppr_caches_per_state,
+    extract_original_edges_from_ppr_caches,
     extract_typed_top_k_with_residual_top_up,
 )
 from graphlearn_torch.sampler import (
@@ -1060,7 +1060,7 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         all_states: list[PPRForwardPush] = []
         for walk_states in ppr_cache_states_by_walk:
             all_states.extend(walk_states)
-        all_extracted_edges = extract_original_edges_from_ppr_caches_per_state(
+        all_extracted_edges = extract_original_edges_from_ppr_caches(
             all_states,
             selected_node_ids_by_node_type_id,
             self.with_edge,

@@ -158,8 +158,8 @@ public:
     friend PPRExtractResult extractTypedTopKWithResidualTopUp(const std::vector<PPRForwardPush*>& states,
                                                               const std::vector<int32_t>& channelTargetCounts,
                                                               bool enableResidualTopUp);
-    friend std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesByGroup(
-        const std::vector<std::vector<const PPRForwardPush*>>& stateGroups,
+    friend std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCaches(
+        const std::vector<const PPRForwardPush*>& states,
         const std::unordered_map<int32_t, torch::Tensor>& selectedNodeIdsByNodeTypeId,
         bool includeEdgeIds);
 
@@ -265,27 +265,13 @@ PPRExtractResult extractTypedTopKWithResidualTopUp(const std::vector<PPRForwardP
                                                    const std::vector<int32_t>& channelTargetCounts,
                                                    bool enableResidualTopUp);
 
-// Extract original graph edges from one or more completed PPR states. Multiple
-// states are used for typed PPR, where each channel owns its own cache. Duplicate
-// emitted edges shared by channels are emitted once.
-OriginalEdgeExtractResult extractOriginalEdgesFromPPRCaches(
-    const std::vector<const PPRForwardPush*>& states,
-    const std::unordered_map<int32_t, torch::Tensor>& selectedNodeIdsByNodeTypeId,
-    bool includeEdgeIds);
-
-// Same as calling extractOriginalEdgesFromPPRCaches once per group, but the
-// selected-node lookup tables are built once and shared by all groups. Edges
-// are deduplicated within each group only, so result[i] covers stateGroups[i].
-// Within a group the first state to cache an edge supplies its edge ID.
-std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesByGroup(
-    const std::vector<std::vector<const PPRForwardPush*>>& stateGroups,
-    const std::unordered_map<int32_t, torch::Tensor>& selectedNodeIdsByNodeTypeId,
-    bool includeEdgeIds);
-
-// Convenience form of the above with one group per state: result[i] equals
-// extractOriginalEdgesFromPPRCaches({states[i]}, ...). Per-state attribution is
-// kept, so callers can still tell which state cached which edges.
-std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesPerState(
+// Extract original graph edges from completed PPR states, one result per state:
+// result[i] holds the edges cached by states[i] whose two endpoints are both selected.
+// The selected-node lookup tables are built once and shared by all states. Multi-edges
+// in one cached row are emitted once, and the first copy supplies the edge ID. Edges
+// that several states cache are not merged here; callers merge them when needed, so
+// they can still tell which state cached which edges.
+std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCaches(
     const std::vector<const PPRForwardPush*>& states,
     const std::unordered_map<int32_t, torch::Tensor>& selectedNodeIdsByNodeTypeId,
     bool includeEdgeIds);

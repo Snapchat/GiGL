@@ -186,10 +186,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("selected_node_ids_by_node_type_id"),
           py::arg("include_edge_ids"),
           py::call_guard<py::gil_scoped_release>());
-    m.def("extract_original_edges_from_ppr_caches_per_state",
-          &gigl::extractOriginalEdgesFromPPRCachesPerState,
-          py::arg("states"),
-          py::arg("selected_node_ids_by_node_type_id"),
-          py::arg("include_edge_ids"),
-          py::call_guard<py::gil_scoped_release>());
 }
