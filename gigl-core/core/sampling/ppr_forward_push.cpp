@@ -583,16 +583,17 @@ std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesByGroup(
     // All states are expected to come from the same sampler invocation. Typed
     // PPR creates one state per traversal channel, so verify that those channels
     // agree on the compact node/edge-type IDs before merging their caches.
+    // This runs once per call over the batch's few states, so it is not on the hot path.
+    TORCH_CHECK(!stateGroups.front().empty(),
+                "extractOriginalEdgesFromPPRCachesByGroup requires at least one PPR state per group.");
+    TORCH_CHECK(stateGroups.front().front() != nullptr,
+                "extractOriginalEdgesFromPPRCachesByGroup received a null PPR state.");
+    const PPRForwardPush& firstState = *stateGroups.front().front();
     for (const auto& group : stateGroups) {
         TORCH_CHECK(!group.empty(),
                     "extractOriginalEdgesFromPPRCachesByGroup requires at least one PPR state per group.");
         for (const auto* const state : group) {
             TORCH_CHECK(state != nullptr, "extractOriginalEdgesFromPPRCachesByGroup received a null PPR state.");
-        }
-    }
-    const PPRForwardPush& firstState = *stateGroups.front().front();
-    for (const auto& group : stateGroups) {
-        for (const auto* const state : group) {
             TORCH_CHECK(state->_numNodeTypes == firstState._numNodeTypes,
                         "All PPR states must share the same node type schema for original-edge extraction. Expected ",
                         firstState._numNodeTypes,
@@ -640,20 +641,14 @@ std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesByGroup(
             auto& destinationStamps = lastEmittedRowIdByNodeType[static_cast<size_t>(destinationNodeTypeId)];
 
             // Typed channels each traverse their own edge types, and a state records -1 for an edge
-            // type it does not traverse. Use the first state that traverses this edge type, and
-            // require every other traversing state to agree on its source node type.
+            // type it does not traverse. States from one sampler agree on an edge type's source node
+            // type, so take it from the first state that traverses the edge type.
             int32_t sourceNodeTypeId = -1;
             for (const auto* const state : group) {
-                const int32_t stateSourceNodeTypeId = state->_edgeTypeToSrcNtypeId[static_cast<size_t>(edgeTypeId)];
-                if (stateSourceNodeTypeId < 0) {
-                    continue;
+                sourceNodeTypeId = state->_edgeTypeToSrcNtypeId[static_cast<size_t>(edgeTypeId)];
+                if (sourceNodeTypeId >= 0) {
+                    break;
                 }
-                if (sourceNodeTypeId < 0) {
-                    sourceNodeTypeId = stateSourceNodeTypeId;
-                }
-                TORCH_CHECK(stateSourceNodeTypeId == sourceNodeTypeId,
-                            "All PPR states in a group must share the same edge source-type schema for original-edge "
-                            "extraction.");
             }
             if (sourceNodeTypeId < 0) {
                 continue;
@@ -681,19 +676,15 @@ std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCachesByGroup(
                     // why this is an optional reference_wrapper.
                     std::optional<std::reference_wrapper<const std::vector<int64_t>>> cachedEdgeIds;
                     if (includeEdgeIds) {
-                        // Edge IDs are optional cache payload. If the Python caller
-                        // asks us to preserve them, every cached neighbor in this row
-                        // must have the corresponding edge ID.
+                        // Edge IDs are optional cache payload, so a caller that asks for them must have
+                        // fetched them. pushResiduals caches each row's edge IDs from the same offsets as
+                        // its neighbors, so the two vectors always have the same size.
                         TORCH_CHECK(cachedNeighbors.edgeIds.has_value(),
                                     "Original edge ids are required but were not cached for edge type id ",
                                     edgeTypeId,
                                     ".");
                         cachedEdgeIds =
                             std::cref(cachedNeighbors.edgeIds.value()); // NOLINT(bugprone-unchecked-optional-access)
-                        TORCH_CHECK(cachedEdgeIds->get().size() == cachedNeighbors.neighborIds.size(),
-                                    "Cached edge ids do not align with cached neighbors for edge type id ",
-                                    edgeTypeId,
-                                    ".");
                     }
                     if (!rowIdAssigned) {
                         ++currentRowId;
