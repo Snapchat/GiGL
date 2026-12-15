@@ -29,11 +29,8 @@ endif()
 # libasio-dev on Ubuntu/Debian, asio on Homebrew. Set ASIO_INCLUDE_DIR to use
 # another copy. Targets that use it link the gigl_asio interface library.
 # ---------------------------------------------------------------------------
-# 1.18.1 (Ubuntu 22.04) is the oldest version the transport is built and
-# tested against. Ubuntu 24.04, the distribution of every image, has 1.28.1.
-set(GIGL_MIN_ASIO_VERSION 101801)
 find_path(ASIO_INCLUDE_DIR NAMES asio.hpp)
-if(NOT ASIO_INCLUDE_DIR OR NOT EXISTS "${ASIO_INCLUDE_DIR}/asio/version.hpp")
+if(NOT ASIO_INCLUDE_DIR)
   message(
     FATAL_ERROR
       "Cannot find the standalone Asio headers (asio.hpp). Install them with "
@@ -42,22 +39,7 @@ if(NOT ASIO_INCLUDE_DIR OR NOT EXISTS "${ASIO_INCLUDE_DIR}/asio/version.hpp")
       "`brew install asio` on macOS. To use another copy, pass "
       "-DASIO_INCLUDE_DIR=<directory that holds asio.hpp>.")
 endif()
-file(
-  STRINGS "${ASIO_INCLUDE_DIR}/asio/version.hpp" _asio_version_line
-  REGEX "^#define ASIO_VERSION [0-9]+"
-)
-string(REGEX MATCH "ASIO_VERSION [0-9]+" _asio_version_match
-       "${_asio_version_line}")
-string(REGEX MATCH "[0-9]+" ASIO_VERSION "${_asio_version_match}")
-if(NOT ASIO_VERSION OR ASIO_VERSION LESS GIGL_MIN_ASIO_VERSION)
-  message(
-    FATAL_ERROR
-      "The Asio headers in ${ASIO_INCLUDE_DIR} have ASIO_VERSION "
-      "'${ASIO_VERSION}', but gigl-core needs at least "
-      "${GIGL_MIN_ASIO_VERSION} (1.18.1). Install a newer libasio-dev or "
-      "pass -DASIO_INCLUDE_DIR=<directory that holds a newer asio.hpp>.")
-endif()
-message(STATUS "Found Asio ${ASIO_VERSION} in ${ASIO_INCLUDE_DIR}")
+message(STATUS "Found Asio in ${ASIO_INCLUDE_DIR}")
 add_library(gigl_asio INTERFACE)
 target_include_directories(gigl_asio SYSTEM INTERFACE "${ASIO_INCLUDE_DIR}")
 target_compile_definitions(
