@@ -72,6 +72,7 @@ from torch_geometric.utils import to_torch_sparse_tensor
 
 from gigl.src.common.types.graph_data import EdgeType as GiGLEdgeType
 from gigl.transforms.sequence_layout import select_sequences
+from gigl.types.graph import PPR_RELATION
 
 TokenInputData = dict[str, Tensor]
 
@@ -750,7 +751,7 @@ def validate_ppr_sequence_input(
     # The batch may also contain original relation edge types when
     # include_sampled_edges is on (they feed the relation-message channel via
     # lookup_pairwise_relation_indices); only the "ppr" edges drive the sequence.
-    ppr_edge_types = [et for et in edge_index_dict if et[1] == "ppr"]
+    ppr_edge_types = [et for et in edge_index_dict if et[1] == PPR_RELATION]
     if not ppr_edge_types:
         raise ValueError(
             "sequence_construction_method='ppr' requires at least one PPR edge type."
@@ -1279,6 +1280,18 @@ def build_ppr_sequence_grids(
     The padded and packed encoder paths both use these grids, so both see the
     same tokens, PPR features and relation-filter mask.
 
+    Tokens are ranked by descending PPR weight.
+
+    Exact ties are common: forward push splits residual equally, so hop-1
+    neighbours of different node types often share a score. They are broken by
+    destination node type name, then by the order the PPR sampler emits each
+    seed's edges (global node id ascending for untyped PPR). Neither depends on
+    the batch, so a seed gets the same tokens in the same slots whether it is
+    sampled in an ABLP batch or a node-only batch.
+
+    ``"ppr"`` edges built by hand, not by the sampler, keep their given order
+    within a node type.
+
     Args:
         edge_index_dict: Batch edges by edge type; only ``"ppr"`` relations are read.
         edge_attr_dict: Edge features by edge type; a ``"ppr"`` edge's first column
@@ -1310,7 +1323,15 @@ def build_ppr_sequence_grids(
     # node_type_offsets the caller used for the node features, so the indices
     # line up with anchor_indices and num_nodes (both computed over every node
     # type).
-    ppr_edge_types = [et for et in edge_index_dict if et[1] == "ppr"]
+    #
+    # The sequence builder breaks equal weights by edge order, so that order
+    # must not depend on the batch. An anchor's edges share its source type, so
+    # sorting the edge types orders them by destination type name; the batch's
+    # edge type insertion order varies (ABLP vs node-only batches) and must not
+    # decide ties. Within a type the edges keep the PPR kernel's emission order:
+    # each seed's edges by (score desc, global id asc), or the typed-channel
+    # ranking, both independent of the batch.
+    ppr_edge_types = sorted(et for et in edge_index_dict if et[1] == PPR_RELATION)
     ppr_source_indices: list[Tensor] = []
     ppr_target_indices: list[Tensor] = []
     ppr_edge_features: list[Tensor] = []
