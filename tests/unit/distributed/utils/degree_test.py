@@ -12,8 +12,9 @@ from gigl.distributed.utils.degree import (
     _clamp_to_int32,
     _compute_degrees_from_topology,
     _pad_to_size,
+    all_reduce_in_degree,
     compute_and_broadcast_degree_tensor,
-    compute_global_in_degree,
+    count_local_in_degree,
     in_degree_bytes,
 )
 from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
@@ -394,6 +395,13 @@ _IN_DEGREE_NUM_NODES: dict[NodeType, int] = {USER: 6, STORY: 4}
 _HOMOGENEOUS_EDGE_INDEX: torch.Tensor = torch.tensor(
     [[0, 1, 2, 3, 0, 4, 1], [1, 2, 1, 1, 3, 1, 0]]
 )
+
+
+def compute_global_in_degree(graph, edge_dir, node_types, num_nodes_per_type):
+    """The two phases of the global in-degree, one after the other."""
+    return all_reduce_in_degree(
+        count_local_in_degree(graph, edge_dir, node_types, num_nodes_per_type)
+    )
 
 
 def _brute_force_in_degree(

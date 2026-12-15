@@ -37,11 +37,11 @@ from gigl.distributed.utils.partition_book import get_total_ids
 from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE
 from gigl.utils.host_memory import available_memory_bytes
 from gigl.utils.share_memory import (
-    _human_bytes,
-    _shared_memory_shortfall,
     allocate_preshared,
+    human_bytes,
     is_disk_backed,
     share_memory,
+    shared_memory_shortfall,
 )
 
 if TYPE_CHECKING:
@@ -258,12 +258,12 @@ def _stores_by_type(dataset: "DistDataset") -> dict[NodeType, "FusedFeatureStore
 def _node_book(
     dataset: "DistDataset", node_type: NodeType
 ) -> Union[torch.Tensor, PartitionBook]:
-    """The node partition book of ``node_type``: the owner of every global node id."""
-    node_pb = dataset.node_pb
-    if isinstance(node_pb, dict):
-        return node_pb[node_type]
-    assert node_pb is not None
-    return node_pb
+    """The feature partition book of ``node_type``, which the samplers route feature requests by."""
+    node_feat_pb = dataset.node_feat_pb
+    if isinstance(node_feat_pb, dict):
+        return node_feat_pb[node_type]
+    assert node_feat_pb is not None
+    return node_feat_pb
 
 
 def agree_on_outcome(
@@ -284,6 +284,10 @@ def agree_on_outcome(
 
     Returns:
         Every rank's payload, in rank order.
+
+    Raises:
+        RuntimeError: On every rank that did not fail itself, if any rank failed.
+        BaseException: On a rank that failed, its own error.
     """
     reason: Optional[str] = None
     if failure is not None:
@@ -316,25 +320,6 @@ def agree_on_outcome(
             f"{HOT_FEATURE_ROWS_ENV}: step '{step}' failed on " + "; ".join(failed)
         )
     return payloads
-
-
-def raise_unless_every_rank_succeeded(
-    step: str, failure: Optional[Union[str, BaseException]]
-) -> None:
-    """Exchanges every rank's outcome of ``step`` and raises on every rank if any rank failed.
-
-    Every rank must call it at the same point, so that an error on one rank never leaves the others waiting in a later
-    collective. The rank that failed raises its own error; the others raise a ``RuntimeError`` that names
-    ``HOT_FEATURE_ROWS_ENV``, the step, and each failed rank.
-
-    Args:
-        step: What was being done, for the message.
-        failure: This rank's error or the reason it failed, or ``None``.
-
-    Raises:
-        RuntimeError: On every rank that did not fail itself, if any rank failed.
-    """
-    agree_on_outcome(step, failure)
 
 
 def _run_step(
@@ -403,7 +388,7 @@ def _check_request(
     available = available_memory_bytes()
     if needed > available:
         raise ValueError(
-            f"Building the hot rows needs {_human_bytes(needed)} of private memory but {_human_bytes(available)} is "
+            f"Building the hot rows needs {human_bytes(needed)} of private memory but {human_bytes(available)} is "
             "available."
         )
     return stores, node_counts
@@ -424,20 +409,24 @@ def _count_local_in_degree(
 def _select(
     in_degrees: dict[NodeType, torch.Tensor],
     requested: Mapping[NodeType, Optional[int]],
+    node_counts: dict[NodeType, int],
 ) -> tuple[dict[NodeType, torch.Tensor], dict[NodeType, float]]:
-    """The hot ids of every requested type, and the share of the type's in-edges that point at them."""
+    """The hot ids of every requested type, and the share of the type's in-edges that point at them.
+
+    A type kept whole needs no in-degree: its ids are all of its nodes and its share is 100%.
+    """
     hot_ids: dict[NodeType, torch.Tensor] = {}
     shares: dict[NodeType, float] = {}
     for node_type, count in requested.items():
+        if count is None:
+            hot_ids[node_type] = torch.arange(node_counts[node_type], dtype=torch.int64)
+            shares[node_type] = 1.0
+            continue
         hot_ids[node_type] = select_hot_ids(in_degrees[node_type], count)
         shares[node_type] = edge_share_of_hot_ids(
             in_degrees[node_type], hot_ids[node_type]
         )
     return hot_ids, shares
-
-
-def _row_bytes_of(store: "FusedFeatureStore") -> int:
-    return store.served_columns()[1]
 
 
 def _row_layouts(
@@ -467,16 +456,22 @@ def _check_shared_memory(
     """
     bytes_by_type: dict[NodeType, int] = {}
     for node_type, ids in hot_ids.items():
-        bytes_by_type[node_type] = ids.numel() * (8 + _row_bytes_of(stores[node_type]))
+        bytes_by_type[node_type] = ids.numel() * (
+            8 + stores[node_type].served_columns()[1]
+        )
     total = sum(bytes_by_type.values())
-    shortfall = _shared_memory_shortfall(total)
+    shortfall = shared_memory_shortfall(total)
+    available = available_memory_bytes()
+    if shortfall is None and total > available:
+        # Shared memory pages count against the container's memory limit as well as against /dev/shm.
+        shortfall = f"only {human_bytes(available)} of memory is available under the container limit"
     if shortfall is not None:
         described = ", ".join(
-            f"{node_type}: {_human_bytes(size)}"
+            f"{node_type}: {human_bytes(size)}"
             for node_type, size in sorted(bytes_by_type.items())
         )
         raise RuntimeError(
-            f"{HOT_FEATURE_ROWS_ENV} needs {_human_bytes(total)} of shared memory ({described}) but {shortfall}. "
+            f"{HOT_FEATURE_ROWS_ENV} needs {human_bytes(total)} of shared memory ({described}) but {shortfall}. "
             "Lower the counts, or raise the shared-memory limit of the container."
         )
     return _row_layouts(stores)
@@ -513,13 +508,20 @@ class _Exchange:
     send: torch.Tensor
     staging: torch.Tensor
 
+    def owner_counts(self) -> dict[NodeType, list[int]]:
+        """Per type, how many rows each rank owns; the number of broadcasts depends on them."""
+        return {
+            node_type: [owned.numel() for owned in owners]
+            for node_type, owners in self.positions.items()
+        }
+
 
 def _allocate_shared(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
     """An uninitialized tensor in shared memory, which must not have spilled to disk."""
     tensor = allocate_preshared(shape, dtype, random_access=True)
     if is_disk_backed(tensor):
         raise RuntimeError(
-            f"{HOT_FEATURE_ROWS_ENV}: the hot rows ({_human_bytes(tensor.numel() * tensor.element_size())}) did not "
+            f"{HOT_FEATURE_ROWS_ENV}: the hot rows ({human_bytes(tensor.numel() * tensor.element_size())}) did not "
             "fit in memory and were placed on disk, where scattered reads are very slow. Lower the counts."
         )
     return tensor
@@ -541,7 +543,7 @@ def _allocate_and_fill(
     buffer_bytes = 1
     for node_type in sorted(hot_ids):
         ids = hot_ids.pop(node_type)
-        row_bytes = _row_bytes_of(stores[node_type])
+        row_bytes = stores[node_type].served_columns()[1]
         shared_ids = _allocate_shared((ids.numel(),), torch.int64)
         shared_ids.copy_(ids)
         del ids
@@ -608,10 +610,11 @@ def build_hot_feature_rows(
 
     Runs in the process that called ``build_dataset``, on its default process group; every rank must call it with the
     same setting.
+    With one rank every row is local, so nothing is built and the result is empty.
     Each step runs on this rank only, and then every rank agrees on whether every rank succeeded, so that every rank
     issues the same collectives and raises together.
-    The steps are: local validation and the private memory check; the local in-degree counts; the sum of the counts
-    over the ranks; the selection, with the agreement on the selected ids; the ``/dev/shm`` check, with the agreement
+    The steps are: local validation and the private memory check; the local in-degree counts and their sum over the
+    ranks, for the types that keep a count; the selection, with the agreement on the selected ids; the ``/dev/shm`` check, with the agreement
     on the served row layout; the allocation, the filling of the rows this rank owns and the preparation of the
     broadcasts; and the broadcasts of the rows from their owners.
     Everything that can fail locally happens before the collective of its step, so only a collective failing or a rank
@@ -628,37 +631,52 @@ def build_hot_feature_rows(
 
     Raises:
         RuntimeError: On every rank that did not fail itself, if any rank failed a step or the ranks disagree on the
-            node types, node counts, selected ids or row layout.
+            setting, node counts, selected ids, row layout or owned row counts.
     """
+
+    if torch.distributed.get_world_size() == 1:
+        logger.info(
+            f"{HOT_FEATURE_ROWS_ENV} is set, but there is one rank, which holds every row: nothing to keep."
+        )
+        return {}
 
     def validate() -> tuple[
         tuple[dict[NodeType, "FusedFeatureStore"], dict[NodeType, int]],
-        tuple[list[NodeType], dict[NodeType, int]],
+        tuple[list[tuple[NodeType, Optional[int]]], dict[NodeType, int]],
     ]:
         checked = _check_request(dataset, requested)
-        return checked, (sorted(requested), checked[1])
+        return checked, (sorted(requested.items()), checked[1])
 
-    stores_and_counts, type_names_and_counts = _run_step("validation", validate)
+    stores_and_counts, setting_and_counts = _run_step("validation", validate)
     assert stores_and_counts is not None
     stores, node_counts = stores_and_counts
-    _require_same_on_every_rank("node types and node counts", type_names_and_counts)
+    _require_same_on_every_rank("setting and node counts", setting_and_counts)
 
     select_start = time.monotonic()
-    local, _ = _run_step(
-        "in-degree (local counts)",
-        lambda: (_count_local_in_degree(dataset, node_counts), None),
-    )
-    assert local is not None
-    in_degrees, _ = _run_step(
-        "in-degree (sum over ranks)", lambda: (all_reduce_in_degree(local), None)
-    )
-    assert in_degrees is not None
-    del local
+    counted_counts = {
+        node_type: node_counts[node_type]
+        for node_type, count in requested.items()
+        if count is not None
+    }
+    in_degrees: dict[NodeType, torch.Tensor] = {}
+    # Types kept whole need no in-degree; the setting is the same on every rank, so every rank skips or runs both steps.
+    if counted_counts:
+        local, _ = _run_step(
+            "in-degree (local counts)",
+            lambda: (_count_local_in_degree(dataset, counted_counts), None),
+        )
+        assert local is not None
+        summed, _ = _run_step(
+            "in-degree (sum over ranks)", lambda: (all_reduce_in_degree(local), None)
+        )
+        assert summed is not None
+        in_degrees = summed
+        del local
 
     def select_and_digest() -> tuple[
         tuple[dict[NodeType, torch.Tensor], dict[NodeType, float]], dict[NodeType, str]
     ]:
-        selection = _select(in_degrees, requested)
+        selection = _select(in_degrees, requested, node_counts)
         digests: dict[NodeType, str] = {}
         for node_type, ids in selection[0].items():
             digests[node_type] = hot_ids_digest(ids)
@@ -676,10 +694,14 @@ def build_hot_feature_rows(
         "shared memory", lambda: (None, _check_shared_memory(hot_ids, stores))
     )
     _require_same_on_every_rank("served row layout", layouts)
-    exchange, _ = _run_step(
-        "allocation", lambda: (_allocate_and_fill(dataset, stores, hot_ids), None)
-    )
+
+    def allocate() -> tuple[_Exchange, dict[NodeType, list[int]]]:
+        prepared = _allocate_and_fill(dataset, stores, hot_ids)
+        return prepared, prepared.owner_counts()
+
+    exchange, owner_counts = _run_step("allocation", allocate)
     assert exchange is not None
+    _require_same_on_every_rank("number of rows each rank owns", owner_counts)
     exchange_start = time.monotonic()
     _run_step("exchange", lambda: (_exchange_rows(exchange), None))
     exchange_seconds = time.monotonic() - exchange_start
@@ -688,7 +710,7 @@ def build_hot_feature_rows(
         rows = hot_rows[node_type]
         logger.info(
             f"Hot feature rows of {node_type}: {rows.ids.numel():,} nodes, "
-            f"{_human_bytes(rows.ids.numel() * (8 + rows.rows.shape[1]))}, {shares[node_type]:.1%} of in-edges, "
+            f"{human_bytes(rows.ids.numel() * (8 + rows.rows.shape[1]))}, {shares[node_type]:.1%} of in-edges, "
             f"selected in {select_seconds:.1f} s, exchanged in {exchange_seconds:.1f} s"
         )
     return hot_rows

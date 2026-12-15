@@ -356,8 +356,22 @@ def count_local_in_degree(
 ) -> LocalInDegree:
     """Counts, per requested type, the edges this rank stores that name each node as the neighbor of a sampled node.
 
-    This is the local phase of ``compute_global_in_degree``: it does every check and allocation that can fail, and no
-    collective, so that every rank can agree on its outcome before ``all_reduce_in_degree`` starts the collectives.
+    ``in_degree[v]`` is the number of entries equal to ``v`` in the neighbor-id arrays of the sampling topology, over all
+    non-label edge types whose neighbor end (the far end in the sampling direction) is of ``v``'s type: how many
+    (anchor, edge) pairs would pull ``v`` in as a neighbor.
+    It is the counterpart of ``compute_and_broadcast_degree_tensor``, which counts the neighbors of each anchor.
+    The global in-degree is these counts summed over the ranks by ``all_reduce_in_degree``.
+
+    Every rank of the default process group must hold a different partition and call both functions with the same
+    arguments, so the per-rank counts are summed as they are. Unlike the out-degree, nothing is divided by the number
+    of ranks on the same machine: ranks of ``build_dataset`` do not share data, whatever machine they run on.
+
+    This is the local phase: it does every check and allocation that can fail, with a chunked scatter-add into one
+    int32 tensor per node type, and no collective, so that every rank can agree on its outcome before
+    ``all_reduce_in_degree`` starts the collectives.
+    Peak extra memory over the counts is about ``_IN_DEGREE_CHUNK`` x 20 bytes; the counts take 4 bytes per node, in
+    private memory.
+    A single rank's count wraps beyond the int32 maximum, which needs one node with over 2 billion local in-edges.
 
     Args:
         graph: A Graph (homogeneous) or dict[EdgeType, Graph] (heterogeneous); label edge types are skipped.
@@ -402,7 +416,7 @@ def count_local_in_degree(
                 local_sources.setdefault(neighbor_type, []).append(topology)
     if not torch.distributed.is_initialized():
         raise RuntimeError(
-            "compute_global_in_degree requires torch.distributed to be initialized."
+            "The in-degree requires torch.distributed to be initialized."
         )
 
     device = get_device_from_process_group()
@@ -450,56 +464,6 @@ def all_reduce_in_degree(local: LocalInDegree) -> dict[NodeType, torch.Tensor]:
             f"In-degree of {node_type}: {counts.numel()} nodes, took {time.monotonic() - start_time:.1f} s"
         )
     return local.counts
-
-
-def compute_global_in_degree(
-    graph: Union[Graph, dict[EdgeType, Graph]],
-    edge_dir: Literal["in", "out"],
-    node_types: Collection[NodeType],
-    num_nodes_per_type: dict[NodeType, int],
-) -> dict[NodeType, torch.Tensor]:
-    """Counts, per requested type, the edges over all ranks that name each node as the neighbor of a sampled node.
-
-    ``in_degree[v]`` is the number of entries equal to ``v`` in the neighbor-id arrays of the sampling topology, over all
-    non-label edge types whose neighbor end (the far end in the sampling direction) is of ``v``'s type: how many
-    (anchor, edge) pairs would pull ``v`` in as a neighbor.
-    It is the counterpart of ``compute_and_broadcast_degree_tensor``, which counts the neighbors of each anchor.
-
-    Every rank of the default process group must hold a different partition and call this with the same arguments, so
-    the per-rank counts are summed as they are. Unlike the out-degree, nothing is divided by the number of ranks on the
-    same machine: ranks of ``build_dataset`` do not share data, whatever machine they run on.
-
-    Each rank counts the edges it stores with a chunked scatter-add into one int32 tensor per node type, then every slice
-    of it is all-reduced.
-    Peak extra memory over the result is about ``_IN_DEGREE_CHUNK`` x 20 bytes; the result takes 4 bytes per node, in
-    private memory, with no int64 copy of it.
-    A count that does not fit in int32 saturates at the int32 maximum on summing across ranks; a single rank's count
-    wraps beyond it, which needs one node with over 2 billion local in-edges.
-
-    Example:
-        >>> # Two ranks, each holding half of the edges 0->1, 1->2, 2->1, 3->1 (``edge_dir="out"``, one node type):
-        >>> # compute_global_in_degree(graph, "out", [node_type], {node_type: 4})[node_type]
-        >>> # tensor([0, 3, 1, 0], dtype=torch.int32) on both ranks.
-
-    Args:
-        graph: A Graph (homogeneous) or dict[EdgeType, Graph] (heterogeneous); label edge types are skipped.
-        edge_dir: Sampling direction. ``"out"`` samples from the source to the destination, so an edge counts for its
-            destination type; ``"in"`` for its source type.
-        node_types: The node types to compute. For a homogeneous graph it must be
-            ``{DEFAULT_HOMOGENEOUS_NODE_TYPE}``.
-        num_nodes_per_type: The total number of nodes of every requested type, over all ranks.
-
-    Returns:
-        An int32 tensor of shape ``[num_nodes]`` per requested type; a homogeneous graph is keyed by
-        ``DEFAULT_HOMOGENEOUS_NODE_TYPE``.
-
-    Raises:
-        RuntimeError: If torch.distributed is not initialized.
-        ValueError: If a type has no node count, or a homogeneous graph is asked for a type other than the default one.
-    """
-    return all_reduce_in_degree(
-        count_local_in_degree(graph, edge_dir, node_types, num_nodes_per_type)
-    )
 
 
 def _add_neighbor_counts(counts: torch.Tensor, neighbor_ids: torch.Tensor) -> None:

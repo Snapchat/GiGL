@@ -504,6 +504,16 @@ def _shared_memory_shortfall(n_bytes: int) -> Optional[str]:
     )
 
 
+def shared_memory_shortfall(n_bytes: int) -> Optional[str]:
+    """A human-readable reason a shared allocation of ``n_bytes`` would not fit, or None if it fits."""
+    return _shared_memory_shortfall(n_bytes)
+
+
+def human_bytes(n_bytes: int) -> str:
+    """A byte count in the unit that makes it readable, for messages."""
+    return _human_bytes(n_bytes)
+
+
 def _human_bytes(n_bytes: int) -> str:
     """A byte count in the unit that makes it readable, so small tensors do not log as "0.0 GiB"."""
     if n_bytes >= 2**30:

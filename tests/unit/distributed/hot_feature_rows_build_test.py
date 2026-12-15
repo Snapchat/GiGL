@@ -12,8 +12,9 @@ from gigl.distributed.constants import HOT_FEATURE_ROWS_ENV
 from gigl.distributed.utils import get_free_ports, hot_feature_rows
 from gigl.distributed.utils.hot_feature_rows import (
     HotFeatureRows,
+    _check_shared_memory,
+    agree_on_outcome,
     build_hot_feature_rows,
-    raise_unless_every_rank_succeeded,
 )
 from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE
 from tests.test_assets.test_case import TestCase
@@ -122,7 +123,7 @@ def _worker(
                 "_EXCHANGE_CHUNK_BYTES",
                 scenario.get("chunk_bytes", 1 << 26),
             ),
-            patch.object(hot_feature_rows, "_shared_memory_shortfall", shortfall),
+            patch.object(hot_feature_rows, "shared_memory_shortfall", shortfall),
             patch.object(hot_feature_rows, "available_memory_bytes", available_memory),
         ):
             hot = build_hot_feature_rows(dataset, setting)
@@ -276,7 +277,7 @@ class BuildHotFeatureRowsTest(TestCase):
         results = _run({"setting_by_rank": {1: {DEFAULT_HOMOGENEOUS_NODE_TYPE: 6}}})
         for outcome in results.values():
             self.assertIsNotNone(outcome["error"])
-            self.assertIn("digest", outcome["error"])
+            self.assertIn("disagree", outcome["error"])
 
     def test_type_without_features_raises_everywhere(self) -> None:
         results = _run({"labels_only_rank": 1})
@@ -327,8 +328,14 @@ _TYPE = "item"
 class _Peer:
     """Scripted behavior of the second rank at each outcome collective."""
 
-    def __init__(self, failing_call: Optional[int], world_size: int = 2) -> None:
+    def __init__(
+        self,
+        failing_call: Optional[int],
+        world_size: int = 2,
+        differing_call: Optional[int] = None,
+    ) -> None:
         self.failing_call = failing_call
+        self.differing_call = differing_call
         self.world_size = world_size
         self.calls = 0
 
@@ -338,6 +345,8 @@ class _Peer:
         for rank in range(1, self.world_size):
             if self.calls == self.failing_call:
                 gathered[rank] = ("RuntimeError: peer broke", None)
+            elif self.calls == self.differing_call:
+                gathered[rank] = (None, "a different payload")
             else:
                 gathered[rank] = (None, own[1])
 
@@ -444,14 +453,87 @@ class OutcomeOrderingTest(TestCase):
             patch.object(dist, "all_gather_object", side_effect=collective_error),
         ):
             with self.assertRaises(RuntimeError) as context:
-                raise_unless_every_rank_succeeded("step", None)
+                agree_on_outcome("step", None)
         self.assertIs(context.exception, collective_error)
+
+    def test_ranks_that_own_different_row_counts_raise_after_the_allocation(
+        self,
+    ) -> None:
+        peer = _Peer(
+            failing_call=None, differing_call=_STEPS.index("_allocate_and_fill") + 1
+        )
+        mocks, _, raised = self._run(peer)
+        self.assertIsInstance(raised, RuntimeError)
+        self.assertIn("disagree", str(raised))
+        mocks["_exchange_rows"].assert_not_called()
+
+    def test_types_kept_whole_need_no_in_degree(self) -> None:
+        peer = _Peer(failing_call=None)
+        mocks, patchers = self._patches(peer)
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        result = build_hot_feature_rows(MagicMock(), {_TYPE: None})
+        self.assertEqual(list(result), [_TYPE])
+        mocks["_count_local_in_degree"].assert_not_called()
+        mocks["all_reduce_in_degree"].assert_not_called()
+        self.assertEqual(peer.calls, len(_STEPS) - 2)
+
+    def test_one_rank_builds_nothing(self) -> None:
+        peer = _Peer(failing_call=None)
+        mocks, patchers = self._patches(peer)
+        patchers.append(patch.object(dist, "get_world_size", return_value=1))
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.assertEqual(build_hot_feature_rows(MagicMock(), {_TYPE: 3}), {})
+        mocks["_check_request"].assert_not_called()
+        self.assertEqual(peer.calls, 0)
 
     def test_the_message_names_the_setting_and_the_step(self) -> None:
         peer = _Peer(failing_call=1)
         _, _, raised = self._run(peer)
         assert raised is not None
         self.assertIn(HOT_FEATURE_ROWS_ENV, str(raised))
+
+
+class SharedMemoryCheckTest(TestCase):
+    def _store(self) -> MagicMock:
+        store = MagicMock()
+        store.served_columns.return_value = ([], 8)
+        return store
+
+    def test_the_container_memory_limit_is_checked_as_well_as_dev_shm(self) -> None:
+        hot_ids = {_TYPE: torch.arange(100)}
+        with (
+            patch.object(
+                hot_feature_rows, "shared_memory_shortfall", return_value=None
+            ),
+            patch.object(hot_feature_rows, "available_memory_bytes", return_value=10),
+        ):
+            with self.assertRaises(RuntimeError):
+                _check_shared_memory(hot_ids, {_TYPE: self._store()})
+        with (
+            patch.object(
+                hot_feature_rows, "shared_memory_shortfall", return_value=None
+            ),
+            patch.object(
+                hot_feature_rows, "available_memory_bytes", return_value=1 << 30
+            ),
+        ):
+            _check_shared_memory(hot_ids, {_TYPE: self._store()})
+
+    def test_a_dev_shm_shortfall_raises(self) -> None:
+        with (
+            patch.object(
+                hot_feature_rows, "shared_memory_shortfall", return_value="full"
+            ),
+            patch.object(
+                hot_feature_rows, "available_memory_bytes", return_value=1 << 30
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                _check_shared_memory({_TYPE: torch.arange(100)}, {_TYPE: self._store()})
 
 
 if __name__ == "__main__":
