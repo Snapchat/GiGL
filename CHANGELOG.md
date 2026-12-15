@@ -29,7 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Add `GIGL_HOT_FEATURE_ROWS` (for example `item=1000000,category=all`), which makes every machine keep a copy of the
   feature rows of the highest in-degree nodes of the named node types, so samplers read them from local shared memory
   instead of requesting them from the machine that owns them. Batches are identical with it on or off; it applies to
-  colocated mode, and `build_dataset` checks the setting on every node before building by @kmonte
+  colocated mode, and `build_dataset` checks the setting on every node before building by @kmontemayor2-sc
 
 ### Changed
 
