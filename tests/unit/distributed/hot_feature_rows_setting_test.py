@@ -1,3 +1,5 @@
+"""Tests for parsing and validating the hot feature rows setting and its use in `build_dataset`."""
+
 import datetime
 import os
 from typing import Any
@@ -9,6 +11,7 @@ from absl.testing import absltest
 from parameterized import parameterized
 
 from gigl.common.data.load_torch_tensors import SerializedGraphMetadata
+from gigl.common.data.loader_types import SerializedTFRecordInfo
 from gigl.distributed import dataset_factory
 from gigl.distributed.constants import HOT_FEATURE_ROWS_ENV, resolve_hot_feature_rows
 from gigl.distributed.dataset_factory import _validated_hot_feature_rows
@@ -65,7 +68,10 @@ def _metadata(heterogeneous: bool = True) -> SerializedGraphMetadata:
             edge_entity_info={},
         )
     return SerializedGraphMetadata(
-        node_entity_info=mock.Mock(), edge_entity_info=mock.Mock()
+        node_entity_info=mock.Mock(
+            spec=SerializedTFRecordInfo, feature_keys=["feat"], packed_feature_key=None
+        ),
+        edge_entity_info=mock.Mock(),
     )
 
 

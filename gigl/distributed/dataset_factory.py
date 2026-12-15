@@ -509,12 +509,12 @@ def _validated_hot_feature_rows(
         for name, count in resolve_hot_feature_rows().items():
             requested[NodeType(name)] = count
         node_entity_info = serialized_graph_metadata.node_entity_info
-        if isinstance(node_entity_info, dict):
-            known_types = set(node_entity_info.keys())
-            infos = node_entity_info
-        else:
-            known_types = {DEFAULT_HOMOGENEOUS_NODE_TYPE}
+        infos: dict[NodeType, SerializedTFRecordInfo]
+        if isinstance(node_entity_info, SerializedTFRecordInfo):
             infos = {DEFAULT_HOMOGENEOUS_NODE_TYPE: node_entity_info}
+        else:
+            infos = node_entity_info
+        known_types = set(infos.keys())
         unknown = [name for name in requested if name not in known_types]
         if unknown:
             raise ValueError(
