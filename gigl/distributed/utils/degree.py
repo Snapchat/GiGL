@@ -35,8 +35,10 @@ produced ``RuntimeError: Invalid scalar type``. Values above the int32 maximum
 are clamped before casting to avoid wraparound.
 """
 
+import time
 from collections import Counter
-from typing import Final, Union, overload
+from collections.abc import Collection
+from typing import Final, Literal, Union, overload
 
 import torch
 from graphlearn_torch.data import Graph, Topology
@@ -46,7 +48,7 @@ from torch_geometric.typing import EdgeType
 from gigl.common.logger import Logger
 from gigl.distributed.utils.device import get_device_from_process_group
 from gigl.distributed.utils.networking import get_internal_ip_from_all_ranks
-from gigl.types.graph import is_label_edge_type
+from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE, is_label_edge_type
 from gigl.utils.csr import get_compressed_id_offset
 
 logger = Logger()
@@ -308,3 +310,126 @@ def _all_reduce_degrees(
             local_degrees[node_type], local_world_size, device
         )
     return result
+
+
+# Entries of the neighbor-id array scattered per step, and entries all-reduced per collective, when computing in-degree.
+# They bound the temporaries (an int32 ones buffer, an int64 index copy and an int64 collective buffer: 20 bytes per
+# entry), so the whole computation holds the int32 result (4 bytes per node) plus well under 1 GB.
+_IN_DEGREE_CHUNK: Final[int] = 16_000_000
+
+
+def in_degree_bytes(
+    num_nodes_per_type: dict[NodeType, int], node_types: Collection[NodeType]
+) -> int:
+    """Private memory the in-degree of ``node_types`` needs: 4 bytes per node plus the chunk temporaries."""
+    result_bytes = 4 * sum(num_nodes_per_type[node_type] for node_type in node_types)
+    return result_bytes + 20 * _IN_DEGREE_CHUNK
+
+
+def compute_global_in_degree(
+    graph: Union[Graph, dict[EdgeType, Graph]],
+    edge_dir: Literal["in", "out"],
+    node_types: Collection[NodeType],
+    num_nodes_per_type: dict[NodeType, int],
+) -> dict[NodeType, torch.Tensor]:
+    """Counts, per requested type, the edges over all ranks that name each node as the neighbor of a sampled node.
+
+    ``in_degree[v]`` is the number of entries equal to ``v`` in the neighbor-id arrays of the sampling topology, over all
+    non-label edge types whose neighbor end (the far end in the sampling direction) is of ``v``'s type: how many
+    (anchor, edge) pairs would pull ``v`` in as a neighbor.
+    It is the counterpart of ``compute_and_broadcast_degree_tensor``, which counts the neighbors of each anchor.
+
+    Every rank of the default process group must hold a different partition and call this with the same arguments, so
+    the per-rank counts are summed as they are. Unlike the out-degree, nothing is divided by the number of ranks on the
+    same machine: ranks of ``build_dataset`` do not share data, whatever machine they run on.
+
+    Each rank counts the edges it stores with a chunked scatter-add into one int32 tensor per node type, then every slice
+    of it is all-reduced.
+    Peak extra memory over the result is about ``_IN_DEGREE_CHUNK`` x 20 bytes; the result takes 4 bytes per node, in
+    private memory, with no int64 copy of it.
+    A count that does not fit in int32 saturates at the int32 maximum on summing across ranks; a single rank's count
+    wraps beyond it, which needs one node with over 2 billion local in-edges.
+
+    Example:
+        >>> # Two ranks, each holding half of the edges 0->1, 1->2, 2->1, 3->1 (``edge_dir="out"``, one node type):
+        >>> # compute_global_in_degree(graph, "out", [node_type], {node_type: 4})[node_type]
+        >>> # tensor([0, 3, 1, 0], dtype=torch.int32) on both ranks.
+
+    Args:
+        graph: A Graph (homogeneous) or dict[EdgeType, Graph] (heterogeneous); label edge types are skipped.
+        edge_dir: Sampling direction. ``"out"`` samples from the source to the destination, so an edge counts for its
+            destination type; ``"in"`` for its source type.
+        node_types: The node types to compute. For a homogeneous graph it must be
+            ``{DEFAULT_HOMOGENEOUS_NODE_TYPE}``.
+        num_nodes_per_type: The total number of nodes of every requested type, over all ranks.
+
+    Returns:
+        An int32 tensor of shape ``[num_nodes]`` per requested type; a homogeneous graph is keyed by
+        ``DEFAULT_HOMOGENEOUS_NODE_TYPE``.
+
+    Raises:
+        RuntimeError: If torch.distributed is not initialized.
+        ValueError: If a type has no node count, or a homogeneous graph is asked for a type other than the default one.
+    """
+    requested = sorted(set(node_types))
+    for node_type in requested:
+        if node_type not in num_nodes_per_type:
+            raise ValueError(f"No node count for requested node type {node_type}.")
+    local_sources: dict[NodeType, list[Topology]] = {}
+    if isinstance(graph, Graph):
+        if requested != [DEFAULT_HOMOGENEOUS_NODE_TYPE]:
+            raise ValueError(
+                f"A homogeneous graph has only the node type {DEFAULT_HOMOGENEOUS_NODE_TYPE}, got {requested}."
+            )
+        if graph.topo is None or graph.topo.indices is None:
+            raise ValueError("Topology/indices not available for graph.")
+        local_sources[DEFAULT_HOMOGENEOUS_NODE_TYPE] = [graph.topo]
+    else:
+        for edge_type, edge_graph in graph.items():
+            if is_label_edge_type(edge_type):
+                continue
+            neighbor_type: NodeType = (
+                edge_type[0] if edge_dir == "in" else edge_type[-1]
+            )
+            topology = edge_graph.topo
+            if neighbor_type in requested and topology is not None:
+                local_sources.setdefault(neighbor_type, []).append(topology)
+    if not torch.distributed.is_initialized():
+        raise RuntimeError(
+            "compute_global_in_degree requires torch.distributed to be initialized."
+        )
+
+    device = get_device_from_process_group()
+    result: dict[NodeType, torch.Tensor] = {}
+    # Sorted, so every rank issues its collectives in the same order.
+    for node_type in requested:
+        start_time = time.monotonic()
+        counts = torch.zeros(num_nodes_per_type[node_type], dtype=torch.int32)
+        for topology in local_sources.get(node_type, []):
+            _add_neighbor_counts(counts, topology.indices)
+        _all_reduce_counts_in_place(counts, device)
+        result[node_type] = counts
+        logger.info(
+            f"In-degree of {node_type}: {counts.numel()} nodes, took {time.monotonic() - start_time:.1f} s"
+        )
+    return result
+
+
+def _add_neighbor_counts(counts: torch.Tensor, neighbor_ids: torch.Tensor) -> None:
+    """Adds one to ``counts[id]`` for every id in ``neighbor_ids``, a chunk at a time, in place."""
+    ones = torch.ones(_IN_DEGREE_CHUNK, dtype=torch.int32)
+    for start in range(0, neighbor_ids.numel(), _IN_DEGREE_CHUNK):
+        chunk = neighbor_ids[start : start + _IN_DEGREE_CHUNK].to(torch.int64)
+        counts.scatter_add_(0, chunk, ones[: chunk.numel()])
+
+
+def _all_reduce_counts_in_place(counts: torch.Tensor, device: torch.device) -> None:
+    """Sums ``counts`` over the ranks one slice at a time, in place.
+
+    Every rank holds a tensor of the same size, so all ranks issue the same collectives.
+    """
+    for start in range(0, counts.numel(), _IN_DEGREE_CHUNK):
+        end = min(start + _IN_DEGREE_CHUNK, counts.numel())
+        chunk = counts[start:end].to(device=device, dtype=torch.int64)
+        torch.distributed.all_reduce(chunk, op=torch.distributed.ReduceOp.SUM)
+        counts[start:end] = _clamp_to_int32(chunk.cpu())
