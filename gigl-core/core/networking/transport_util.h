@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace gigl::transport {
+namespace gigl::networking {
 
 // The name of a wire error code, for messages.
 std::string errorCodeName(uint32_t errorCode);
@@ -110,4 +110,4 @@ void setCloseOnExecAndNoDelay(SocketType& socket) {
     socket.set_option(asio::ip::tcp::no_delay(/*v=*/true), ignored);
 }
 
-} // namespace gigl::transport
+} // namespace gigl::networking

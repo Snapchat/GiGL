@@ -1,11 +1,11 @@
-#include "sampling/transport/feature_types.h"
+#include "networking/feature_types.h"
 
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
-namespace gigl::transport {
+namespace gigl::networking {
 namespace {
 
 const std::array<const char*, kFeatureStoreCount> kStoreNames{"node labels", "raw", "packed"};
@@ -116,4 +116,4 @@ std::vector<FeatureTypeSchema> schemasOf(const std::vector<ValidatedFeatureType>
     return schemas;
 }
 
-} // namespace gigl::transport
+} // namespace gigl::networking

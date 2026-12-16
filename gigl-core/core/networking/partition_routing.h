@@ -12,7 +12,7 @@
 #include <optional>
 #include <vector>
 
-namespace gigl::transport {
+namespace gigl::networking {
 
 // Maps a global node id to the index of the partition that owns it. Either a dense table (one entry per node) or a
 // list of range upper bounds, like GLT's RangePartitionBook.
@@ -78,4 +78,4 @@ struct FetchRows {
 // withEdgeIds false gives edgeIds == std::nullopt. totalIds 0 gives empty int64 tensors.
 FetchRows stitchRows(int64_t totalIds, const std::vector<PartialRowsView>& partials, bool withEdgeIds);
 
-} // namespace gigl::transport
+} // namespace gigl::networking
