@@ -68,6 +68,7 @@ std::unique_ptr<NeighborFetchServer> startServer(int32_t partitionIndex,
     config.edgeDirection = edgeDirection;
     config.edgeTypes = toServedEdgeTypes(csrs);
     config.bindHost = "127.0.0.1";
+    config.ioThreads = 1;
     config.lookupThreads = 2;
     config.maxFrameBytes = maxFrameBytes;
     return std::make_unique<NeighborFetchServer>(std::move(config));
