@@ -99,9 +99,9 @@ enum class MessageType : uint16_t {
 struct FrameHeader {
     uint32_t magic; // kFrameMagic: rejects a peer that does not speak this protocol or a stream that lost sync
     uint16_t protocolVersion; // kProtocolVersion: rejects a peer built with another wire format
-    MessageType messageType;
-    uint32_t flags;      // kFlagWithEdgeIds on neighbor messages, else 0
-    uint32_t entryCount; // the number of sub-request or sub-response entries; 0 for other message types
+    MessageType messageType;  // fixes the payload layout
+    uint32_t flags;           // kFlagWithEdgeIds on neighbor messages, else 0
+    uint32_t entryCount;      // the number of sub-request or sub-response entries; 0 for other message types
     // Pairs a response or Error with its request. The sender chooses it; the Hello, HelloAck and Goodbye encoders take
     // it as an argument and the decoders do not check it.
     uint64_t requestId;
@@ -129,26 +129,26 @@ struct HelloAckMessage {
 };
 
 struct NeighborSubRequest {
-    uint64_t subRequestId;
-    uint32_t edgeTypeId;
-    int64_t requestedNeighborsPerId;
-    std::vector<int64_t> ids;
+    uint64_t subRequestId;           // the client's id for this sub-request; the sub-response echoes it
+    uint32_t edgeTypeId;             // index into the sorted edge type keys of the schema fingerprint
+    int64_t requestedNeighborsPerId; // the most neighbors to return per id (lookupNeighbors' reqNum)
+    std::vector<int64_t> ids;        // the ids to look up
 };
 
 // A sub-response with a non-zero status has no counts, neighbors or edge ids.
 struct NeighborSubResponse {
-    uint64_t subRequestId;
-    uint32_t status; // 0 = ok
-    std::vector<int64_t> counts;
-    std::vector<int64_t> neighbors;
-    std::vector<int64_t> edgeIds; // empty unless the response carries edge ids
+    uint64_t subRequestId;          // the subRequestId of the sub-request it answers
+    uint32_t status;                // 0 = ok
+    std::vector<int64_t> counts;    // neighbors returned for each requested id, in request order
+    std::vector<int64_t> neighbors; // the neighbors of every id, concatenated in request order
+    std::vector<int64_t> edgeIds;   // empty unless the response carries edge ids
 };
 
 struct FeatureSubRequest {
-    uint64_t subRequestId;
-    uint32_t featureTypeId;
-    uint32_t storeMask;
-    std::vector<int64_t> ids;
+    uint64_t subRequestId;    // the client's id for this sub-request; the sub-response echoes it
+    uint32_t featureTypeId;   // index into the sorted feature type keys of the feature schema fingerprint
+    uint32_t storeMask;       // which stores (node labels, raw, packed bits) to return
+    std::vector<int64_t> ids; // the ids to look up
 };
 
 // One sub-response of a FeatureResponse, as it is on the wire (32 bytes, no padding). A sub-response with a non-zero

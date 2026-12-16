@@ -19,7 +19,7 @@ static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the wire format is lit
 struct WireHeader {
     uint32_t magic; // kFrameMagic: rejects a peer that does not speak this protocol or a stream that lost sync
     uint16_t protocolVersion; // kProtocolVersion: rejects a peer built with another wire format
-    uint16_t messageType;     // a MessageType
+    uint16_t messageType;     // a MessageType: fixes the payload layout
     uint32_t flags;           // kFlagWithEdgeIds on neighbor messages, else 0
     uint32_t entryCount;      // the number of sub-request or sub-response entries; 0 for other message types
     uint64_t requestId;       // pairs a response or Error with its request
@@ -28,28 +28,28 @@ struct WireHeader {
 // The payload of a Hello or FeatureHello is a HelloMessage, which is its own wire form.
 struct WireHelloAck {
     uint32_t serverPartitionIndex; // the client checks it against the partition it dialed
-    uint32_t reserved;             // must be zero
-    uint64_t maxFrameBytes;        // the server's frame size limit, in bytes
+    uint32_t reserved;             // must be zero; pads the next field to an 8-byte offset
+    uint64_t maxFrameBytes; // the server's frame size limit, in bytes; the client checks that its request frames fit
 };
 struct WireNeighborSubRequest {
-    uint64_t subRequestId;
-    uint32_t edgeTypeId;
-    uint32_t reserved;               // must be zero
+    uint64_t subRequestId;           // the client's id for this sub-request; the sub-response echoes it
+    uint32_t edgeTypeId;             // index into the sorted edge type keys of the schema fingerprint
+    uint32_t reserved;               // must be zero; pads the next field to an 8-byte offset
     uint64_t idCount;                // number of ids of this sub-request in the id array
-    int64_t requestedNeighborsPerId; // neighbors to sample per id; the codec carries it as is
+    int64_t requestedNeighborsPerId; // the most neighbors to return per id (lookupNeighbors' reqNum)
 };
 struct WireNeighborSubResponse {
     uint64_t subRequestId;  // the subRequestId of the sub-request it answers
     uint32_t status;        // 0 = ok, else the sub-request failed and carries no data
-    uint32_t reserved;      // must be zero
+    uint32_t reserved;      // must be zero; pads the next field to an 8-byte offset
     uint64_t idCount;       // number of counts of this sub-response (one per requested id)
     uint64_t neighborCount; // number of neighbors of this sub-response; the counts sum to it
 };
 struct WireFeatureSubRequest {
-    uint64_t subRequestId;
-    uint32_t featureTypeId;
-    uint32_t storeMask; // which stores (node labels, raw, packed bits) to return
-    uint64_t idCount;   // number of ids of this sub-request in the id array
+    uint64_t subRequestId;  // the client's id for this sub-request; the sub-response echoes it
+    uint32_t featureTypeId; // index into the sorted feature type keys of the feature schema fingerprint
+    uint32_t storeMask;     // which stores (node labels, raw, packed bits) to return
+    uint64_t idCount;       // number of ids of this sub-request in the id array
 };
 struct WireError {
     uint64_t requestId; // the request the error answers

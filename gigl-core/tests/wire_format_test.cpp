@@ -36,15 +36,11 @@ DecodeResult decodeWholeFrame(const std::vector<uint8_t>& frame, uint64_t maxFra
         return headerResult;
     }
     const std::vector<uint8_t> payload(frame.begin() + kFrameHeaderBytes, frame.end());
+    if (header.messageType == MessageType::Hello || header.messageType == MessageType::FeatureHello) {
+        HelloMessage out{};
+        return decodeHello(header, payload.data(), payload.size(), out);
+    }
     switch (header.messageType) {
-        case MessageType::Hello: {
-            HelloMessage out{};
-            return decodeHello(header, payload.data(), payload.size(), out);
-        }
-        case MessageType::FeatureHello: {
-            HelloMessage out{};
-            return decodeHello(header, payload.data(), payload.size(), out);
-        }
         case MessageType::HelloAck: {
             HelloAckMessage out{};
             return decodeHelloAck(header, payload.data(), payload.size(), out);
