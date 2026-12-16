@@ -39,8 +39,13 @@ import gigl.distributed.utils
 from gigl.common.logger import Logger
 from gigl.distributed.constants import (
     DEFAULT_MASTER_INFERENCE_PORT,
+    FEATURE_TRANSPORT_ENV,
+    NATIVE_NEIGHBOR_LOOKUP_ENV,
     PPR_NEIGHBOR_TRANSPORT_ENV,
+    FeatureTransport,
     NeighborTransport,
+    resolve_feature_transport,
+    resolve_native_neighbor_lookup,
     resolve_ppr_neighbor_transport,
     sampling_rpc_init_timeout_seconds,
 )
@@ -665,12 +670,40 @@ class BaseDistLoader(DistLoader):
                 ``rpc`` nor ``tcp``, or is ``tcp`` and the dataset has no native neighbor server address (the flag
                 was set after ``build_dataset``) or the sampling config asks for weighted sampling. Both are raised
                 before any sampling worker starts, so a misconfigured job fails at once and not at the worker barrier.
+            ValueError: If ``GIGL_FEATURE_TRANSPORT`` is neither ``rpc`` nor ``tcp``, or is ``tcp`` and the dataset has
+                no native neighbor server address, ``GIGL_NATIVE_NEIGHBOR_LOOKUP`` is off, or a worker device is not
+                the CPU. Raised before the channel is created.
 
         Note:
             For PPR, the neighbor transport is resolved here once and handed to every sampling worker of this
             loader, so it is consistent inside one process. It must also be identical in every process of the job.
             The producer gets ``None`` for ``rpc``, so the default path builds the same worker arguments as before.
+
+            The feature transport is resolved the same way for k-hop and PPR samplers. The samplers compare it across
+            ranks themselves, so no extra cross-rank check is made here.
         """
+        feature_transport: Optional[FeatureTransport] = resolve_feature_transport()
+        if feature_transport is FeatureTransport.TCP:
+            if dataset.native_neighbor_server_address is None:
+                raise ValueError(
+                    f"{FEATURE_TRANSPORT_ENV}=tcp, but this dataset has no native neighbor server. The flag "
+                    f"must be set before build_dataset, which starts the server."
+                )
+            if not resolve_native_neighbor_lookup():
+                raise ValueError(
+                    f"{FEATURE_TRANSPORT_ENV}=tcp requires {NATIVE_NEIGHBOR_LOOKUP_ENV} to be on."
+                )
+            for worker_device in worker_options.worker_devices:
+                if worker_device.type != "cpu":
+                    raise ValueError(
+                        f"{FEATURE_TRANSPORT_ENV}=tcp requires CPU sampling devices, got {worker_device}."
+                    )
+            logger.info(
+                f"{FEATURE_TRANSPORT_ENV}=tcp: samplers of this loader fetch remote features over the native TCP "
+                f"servers. {FEATURE_TRANSPORT_ENV} must be identical in every process of the job."
+            )
+        else:
+            feature_transport = None
         neighbor_transport: Optional[NeighborTransport] = None
         if isinstance(sampler_options, PPRSamplerOptions):
             neighbor_transport = resolve_ppr_neighbor_transport()
@@ -722,6 +755,7 @@ class BaseDistLoader(DistLoader):
             sampler_options=sampler_options,
             degree_tensors=degree_tensors,
             neighbor_transport=neighbor_transport,
+            feature_transport=feature_transport,
         )
 
     @staticmethod

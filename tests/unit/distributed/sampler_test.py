@@ -162,6 +162,7 @@ def _build_sampler_stub(edge_dir: str = "out") -> BaseDistNeighborSampler:
     sampler = BaseDistNeighborSampler.__new__(BaseDistNeighborSampler)
     sampler.device = torch.device("cpu")
     sampler.edge_dir = edge_dir
+    sampler._feature_fetch_client = None
     return sampler
 
 

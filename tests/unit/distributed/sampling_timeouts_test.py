@@ -14,19 +14,22 @@ import torch
 import torch.multiprocessing as mp
 from absl.testing import absltest
 from graphlearn_torch.distributed import all_gather, barrier, shutdown_rpc
-from graphlearn_torch.sampler import NodeSamplerInput
+from graphlearn_torch.sampler import HeteroSamplerOutput, NodeSamplerInput
 
 from gigl.distributed.constants import (
     DEFAULT_SAMPLING_RPC_INIT_TIMEOUT_SECONDS,
+    FEATURE_TRANSPORT_ENV,
     NATIVE_FETCH_REQUEST_TIMEOUT_SECONDS_ENV,
     PPR_NEIGHBOR_TRANSPORT_ENV,
     SAMPLING_RPC_INIT_TIMEOUT_ENV,
     SAMPLING_STEADY_STATE_RPC_TIMEOUT_SECONDS,
     SAMPLING_WORKER_INIT_TIMEOUT_MULTIPLIER,
+    FeatureTransport,
     sampling_rpc_init_timeout_seconds,
     sampling_worker_init_timeout_seconds,
 )
 from gigl.distributed.dist_dataset import DistDataset
+from gigl.distributed.dist_neighbor_sampler import DistNeighborSampler
 from gigl.distributed.dist_sampling_producer import (
     DistSamplingProducer,
     _narrow_rpc_timeout_after_init,
@@ -45,6 +48,7 @@ from gigl.distributed.utils.sampling_errors import (
 from tests.test_assets.distributed.multi_partition_graph import (
     HETEROGENEOUS_EDGE_TYPES,
     USER,
+    build_featured_partition,
     build_heterogeneous_partition,
     init_partition_rpc,
     native_neighbor_server_if_tcp,
@@ -560,6 +564,182 @@ class NativeFetchFailureTest(TestCase):
             args=(get_free_port(),),
             nprocs=2,
         )
+
+
+# The error names the partition that did not answer, as "partition 1 (host:port)".
+_PARTITION_ONE_FRAGMENT: Final[str] = "partition 1 ("
+
+
+@contextlib.contextmanager
+def _feature_fetch_sampler(
+    rank: int, master_port: int, channel: Any = None, start_server: bool = True
+) -> Iterator[tuple[DistNeighborSampler, DistDataset]]:
+    """The k-hop sampler of this rank with the tcp feature transport and the rpc neighbor transport.
+
+    The graph is the 2-partition featured heterogeneous graph; everything is stopped on exit.
+    Sets the transports and the request deadline in this process, the same in both ranks.
+    The server is started with the TCP helper unless ``start_server`` is false, and then it is the caller's to stop.
+    """
+    os.environ.pop(PPR_NEIGHBOR_TRANSPORT_ENV, None)
+    os.environ[FEATURE_TRANSPORT_ENV] = "tcp"
+    os.environ[NATIVE_FETCH_REQUEST_TIMEOUT_SECONDS_ENV] = str(
+        _FAILURE_TEST_REQUEST_TIMEOUT_SECONDS
+    )
+    dataset = build_featured_partition(rank, 2, "heterogeneous")
+    server_context = contextlib.nullcontext()
+    if start_server:
+        server_context = native_neighbor_server_if_tcp(dataset)
+    sampler: Optional[DistNeighborSampler] = None
+    try:
+        with server_context:
+            if not start_server:
+                start_native_neighbor_server(
+                    dataset, serve_features=True, advertised_host="127.0.0.1"
+                )
+            init_partition_rpc(rank, 2, master_port)
+            try:
+                sampler = DistNeighborSampler(
+                    data=dataset,
+                    num_neighbors={
+                        edge_type: [5] for edge_type in HETEROGENEOUS_EDGE_TYPES
+                    },
+                    with_edge=False,
+                    collect_features=True,
+                    concurrency=1,
+                    device=torch.device("cpu"),
+                    channel=channel,
+                    feature_transport=FeatureTransport.TCP,
+                )
+                sampler.start_loop()
+                yield sampler, dataset
+            finally:
+                if sampler is not None:
+                    sampler.shutdown_loop()
+                shutdown_rpc()
+    finally:
+        stop_native_neighbor_server(dataset)
+
+
+def _users_output(user_ids: list[int]) -> HeteroSamplerOutput:
+    """A sampler output with only these users: it needs no neighbor request, only their features."""
+    return HeteroSamplerOutput(
+        node={USER: torch.tensor(user_ids)},
+        row={},
+        col={},
+        edge=None,
+        input_type=USER,
+    )
+
+
+def _collate_users(sampler: DistNeighborSampler, user_ids: list[int]) -> None:
+    sampler.run_task(sampler._collate_fn(_users_output(user_ids)))
+
+
+def _rank_for_a_stopped_feature_peer(rank: int, master_port: int) -> None:
+    def run() -> None:
+        channel = _RecordingChannel() if rank == 0 else None
+        with _feature_fetch_sampler(rank, master_port, channel) as (sampler, _):
+            peer_process_id = _peer_process_id(rank)
+            barrier()
+            failure: Optional[BaseException] = None
+            if rank == 1:
+                _stop_this_process_until_resumed()
+            else:
+
+                def check() -> None:
+                    _wait_until_stopped(peer_process_id, limit_seconds=10)
+                    minimum = (
+                        _FAILURE_TEST_REQUEST_TIMEOUT_SECONDS - _DEADLINE_MARGIN_SECONDS
+                    )
+                    assert channel is not None
+
+                    # The sampler output is built by hand, so that no neighbor request is needed.
+                    async def sample_users(_: Any) -> HeteroSamplerOutput:
+                        return _users_output([0, 1, 3])
+
+                    start = time.monotonic()
+                    with mock.patch.object(sampler, "_sample_from_nodes", sample_users):
+                        sampler.sample_from_nodes(
+                            NodeSamplerInput(node=torch.tensor([0]), input_type=USER)
+                        )
+                        sampler.wait_all()
+                    elapsed = time.monotonic() - start
+                    print(
+                        f"WAIT_ALL_ELAPSED_SECONDS {elapsed:.3f} limit 15", flush=True
+                    )
+                    assert minimum <= elapsed < 15, f"wait_all took {elapsed:.3f}s"
+                    assert len(channel.messages) == 1, len(channel.messages)
+                    message = channel.messages[0]
+                    assert SAMPLING_ERROR_KEY in message
+                    try:
+                        raise_if_sampling_error(message)
+                    except RuntimeError as error:
+                        assert _PARTITION_ONE_FRAGMENT in str(error), str(error)
+                    else:
+                        raise AssertionError("raise_if_sampling_error did not raise.")
+                    os.kill(peer_process_id, signal.SIGCONT)
+                    # Users 0 and 2 are this rank's: no fetch. The peer is kept, so a remote fetch works again.
+                    _collate_users(sampler, [0, 2])
+                    _collate_users(sampler, [1, 3])
+
+                failure = _check_then_release_peer(check, peer_process_id)
+            barrier()
+            if failure is not None:
+                raise failure
+
+    run_with_timeout(run, _FAILURE_TEST_RANK_LIMIT_SECONDS)
+
+
+def _rank_for_a_stopped_feature_server(rank: int, master_port: int) -> None:
+    def run() -> None:
+        with _feature_fetch_sampler(rank, master_port, start_server=False) as (
+            sampler,
+            dataset,
+        ):
+            failure: Optional[BaseException] = None
+            if rank == 0:
+                try:
+                    _collate_users(sampler, [0, 1, 3])
+                    # The first batch really went over the wire.
+                    assert sampler._feature_fetch_client is not None
+                    counters = sampler._feature_fetch_client.client.take_counters()
+                    assert counters["tcp_feature_ids_sent"] > 0, counters
+                except BaseException as error:
+                    failure = error
+            barrier()
+            if rank == 1:
+                stop_native_neighbor_server(dataset)
+            barrier()
+            if rank == 0 and failure is None:
+                try:
+                    for limit_seconds in (5, 1):
+                        _time_failing_call(
+                            lambda: _collate_users(sampler, [0, 1, 3]),
+                            "The collate of users 0, 1 and 3",
+                            limit_seconds=limit_seconds,
+                            required_message_fragment=_PARTITION_ONE_FRAGMENT,
+                        )
+                except BaseException as error:
+                    failure = error
+            barrier()
+            if failure is not None:
+                raise failure
+
+    run_with_timeout(run, _FAILURE_TEST_RANK_LIMIT_SECONDS)
+
+
+class NativeFeatureFetchFailureTest(TestCase):
+    def test_a_failed_feature_fetch_reaches_the_loader_as_a_sampling_error(
+        self,
+    ) -> None:
+        mp.spawn(
+            _rank_for_a_stopped_feature_peer,
+            args=(get_free_port(),),
+            nprocs=2,
+        )
+
+    def test_a_stopped_server_fails_later_feature_fetches_quickly(self) -> None:
+        mp.spawn(_rank_for_a_stopped_feature_server, args=(get_free_port(),), nprocs=2)
 
 
 if __name__ == "__main__":
