@@ -39,6 +39,9 @@ import gigl.distributed.utils
 from gigl.common.logger import Logger
 from gigl.distributed.constants import (
     DEFAULT_MASTER_INFERENCE_PORT,
+    PPR_NEIGHBOR_TRANSPORT_ENV,
+    NeighborTransport,
+    resolve_ppr_neighbor_transport,
     sampling_rpc_init_timeout_seconds,
 )
 from gigl.distributed.dist_context import DistributedContext
@@ -656,7 +659,31 @@ class BaseDistLoader(DistLoader):
         Returns:
             A fully constructed DistSamplingProducer, ready to be passed to
             ``_init_colocated_connections``.
+
+        Raises:
+            ValueError: If ``sampler_options`` is PPR and ``GIGL_PPR_NEIGHBOR_TRANSPORT`` is neither
+                ``rpc`` nor ``tcp``, or is ``tcp`` and the dataset has no native neighbor server address (the flag
+                was set after ``build_dataset``) or the sampling config asks for weighted sampling. Both are raised
+                before any sampling worker starts, so a misconfigured job fails at once and not at the worker barrier.
+
+        Note:
+            For PPR, the neighbor transport is resolved here once and handed to every sampling worker of this
+            loader, so it is consistent inside one process. It must also be identical in every process of the job.
+            The producer gets ``None`` for ``rpc``, so the default path builds the same worker arguments as before.
         """
+        neighbor_transport: Optional[NeighborTransport] = None
+        if isinstance(sampler_options, PPRSamplerOptions):
+            neighbor_transport = resolve_ppr_neighbor_transport()
+            if neighbor_transport is NeighborTransport.TCP:
+                if dataset.native_neighbor_server_address is None:
+                    raise ValueError(
+                        f"{PPR_NEIGHBOR_TRANSPORT_ENV}=tcp, but this dataset has no native neighbor server. The flag "
+                        f"must be set before build_dataset, which starts the server."
+                    )
+                if sampling_config.with_weight:
+                    raise ValueError(
+                        f"{PPR_NEIGHBOR_TRANSPORT_ENV}=tcp does not support weighted sampling: PPR samples uniformly."
+                    )
         channel = BaseDistLoader.create_colocated_channel(
             worker_options,
             channel_name=channel_name,
@@ -674,8 +701,18 @@ class BaseDistLoader(DistLoader):
                     f"Pre-computed degree tensor for PPR sampling with "
                     f"{degree_tensors.size(0)} nodes."
                 )
+            if neighbor_transport is NeighborTransport.TCP:
+                logger.info(
+                    f"{PPR_NEIGHBOR_TRANSPORT_ENV}=tcp: PPR samplers of this loader fetch remote neighbors "
+                    f"over the native TCP servers. {PPR_NEIGHBOR_TRANSPORT_ENV} must be identical in every "
+                    f"process of the job; a process that builds the plain sampler never joins the extra "
+                    f"peer-discovery gather and the job can wait without end."
+                )
+            else:
+                neighbor_transport = None
         else:
             degree_tensors = None
+            neighbor_transport = None
         return DistSamplingProducer(
             data=dataset,
             sampler_input=sampler_input,
@@ -684,6 +721,7 @@ class BaseDistLoader(DistLoader):
             channel=channel,
             sampler_options=sampler_options,
             degree_tensors=degree_tensors,
+            neighbor_transport=neighbor_transport,
         )
 
     @staticmethod
