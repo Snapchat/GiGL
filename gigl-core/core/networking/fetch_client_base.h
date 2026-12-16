@@ -45,13 +45,18 @@
 #include <unordered_map>
 #include <vector>
 
-#include "networking/neighbor_fetch_client.h" // PeerAddress, SubmitGate
+#include "networking/fetch_client_types.h"
 #include "networking/transport_util.h"
 #include "networking/wire_format.h"
 
 namespace gigl::networking {
 
 using SteadyClock = std::chrono::steady_clock;
+
+// The milliseconds from `start` to now. Used by the clients for their per-fetch timings.
+inline double millisecondsSince(SteadyClock::time_point start) {
+    return std::chrono::duration<double, std::milli>(SteadyClock::now() - start).count();
+}
 
 // What the base needs to know of one fetch. A client's fetch state derives from it.
 struct FetchCore {
@@ -448,7 +453,7 @@ protected:
     // to kInputBufferBytes), and the following small reads, which are usually the headers and payloads of the next
     // frames, are served from it with no system call. A read of more than kDirectReadMinBytes goes straight to
     // `destination` after the bytes already buffered are copied there, so rows and large payloads are not copied
-    // through the buffer. Bytes arrive in order, and `next` runs after exactly byteCount bytes, as before. The bytes
+    // through the buffer. Bytes arrive in order, and `next` runs after exactly byteCount bytes. The bytes
     // received counter counts the bytes handed to a read, not the bytes read ahead into the buffer.
     // A `next` that is satisfied from the buffer is posted, not called from inside readExactly.
     template<typename Next>
@@ -753,6 +758,11 @@ private:
                           });
     }
 
+    // The frames the base reads itself: HelloAck and Error. Every other type is a client's reply.
+    static bool isControlFrame(MessageType messageType) {
+        return messageType == MessageType::HelloAck || messageType == MessageType::Error;
+    }
+
     void onHeader(Connection& connection) {
         FrameHeader header{};
         // The client applies its own size limit to reply frames, so that it can name the setting.
@@ -762,30 +772,27 @@ private:
             protocolError(connection, result.errorMessage);
             return;
         }
-        switch (header.messageType) {
-            case MessageType::HelloAck:
-            case MessageType::Error:
-                if (header.payloadBytes > std::min(kMaxControlPayloadBytes, _base.maxFrameBytes)) {
-                    protocolError(connection, "a control frame of " + std::to_string(header.payloadBytes) + " bytes");
-                    return;
-                }
-                connection.controlPayload.assign(header.payloadBytes, /*value=*/0);
-                if (header.payloadBytes == 0) {
-                    onControlFrame(connection, header);
-                    return;
-                }
-                readExactly(connection,
-                            connection.controlPayload.data(),
-                            connection.controlPayload.size(),
-                            [this, &connection, header] { onControlFrame(connection, header); });
+        if (isControlFrame(header.messageType)) {
+            if (header.payloadBytes > std::min(kMaxControlPayloadBytes, _base.maxFrameBytes)) {
+                protocolError(connection, "a control frame of " + std::to_string(header.payloadBytes) + " bytes");
                 return;
-            case MessageType::Goodbye:
-                failPeer(*connection.peer, "the peer sent GOODBYE and is shutting down");
+            }
+            connection.controlPayload.assign(header.payloadBytes, /*value=*/0);
+            if (header.payloadBytes == 0) {
+                onControlFrame(connection, header);
                 return;
-            default:
-                onReplyHeader(connection, header);
-                return;
+            }
+            readExactly(connection,
+                        connection.controlPayload.data(),
+                        connection.controlPayload.size(),
+                        [this, &connection, header] { onControlFrame(connection, header); });
+            return;
         }
+        if (header.messageType == MessageType::Goodbye) {
+            failPeer(*connection.peer, "the peer sent GOODBYE and is shutting down");
+            return;
+        }
+        onReplyHeader(connection, header);
     }
 
     void onControlFrame(Connection& connection, const FrameHeader& header) {

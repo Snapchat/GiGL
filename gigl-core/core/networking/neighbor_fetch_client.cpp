@@ -11,26 +11,6 @@
 
 namespace gigl::networking {
 
-void SubmitGate::open() {
-    {
-        const std::lock_guard<std::mutex> lock(_mutex);
-        _isOpen = true;
-    }
-    _opened.notify_all();
-}
-
-bool SubmitGate::isWaiting() const {
-    const std::lock_guard<std::mutex> lock(_mutex);
-    return _waiterCount > 0;
-}
-
-void SubmitGate::waitUntilOpen() {
-    std::unique_lock<std::mutex> lock(_mutex);
-    ++_waiterCount;
-    _opened.wait(lock, [this] { return _isOpen; });
-    --_waiterCount;
-}
-
 namespace {
 
 using IdsByEdgeTypeIndex = std::vector<std::pair<int32_t, torch::Tensor>>;
@@ -38,10 +18,9 @@ using IdsByEdgeTypeIndex = std::vector<std::pair<int32_t, torch::Tensor>>;
 constexpr double kAdaptiveWindowMicrosecondsPerFetch = 3.125;
 constexpr double kAdaptiveWindowMinimumMicroseconds = 50;
 constexpr double kAdaptiveWindowMaximumMicroseconds = 200;
-// The wire size of a request frame is the 32-byte header, then a 32-byte entry per sub-request and 8 bytes per id. The
-// frame is packed against this size and its real size is checked after encoding.
+// The wire size of a request frame is the frame header, then kNeighborSubRequestEntryBytes per sub-request and 8 bytes
+// per id. The frame is packed against this size and its real size is checked after encoding.
 constexpr uint64_t kRequestFrameFixedBytes = kFrameHeaderBytes;
-constexpr uint64_t kSubRequestTableEntryBytes = 32;
 constexpr uint64_t kBytesPerId = sizeof(int64_t);
 constexpr size_t kDiscardChunkBytes = 64 * 1024;
 constexpr size_t kKeptPayloadCapacityBytes = 1 << 20;
@@ -54,10 +33,6 @@ const int64_t kNonNullSentinel = 0;
 // stitchRows rejects a null edgeIds pointer, and an empty vector or tensor may have a null data pointer.
 const int64_t* nonNull(const int64_t* pointer) {
     return pointer != nullptr ? pointer : &kNonNullSentinel;
-}
-
-double millisecondsSince(SteadyClock::time_point start) {
-    return std::chrono::duration<double, std::milli>(SteadyClock::now() - start).count();
 }
 
 // The rows one partition answers for a slice of one edge type's ids, in the order of `positions`.
@@ -505,7 +480,7 @@ private:
             if (entry.fetch->finished) {
                 continue; // failed while it waited; its pending entry is already gone
             }
-            const uint64_t entryBytes = kSubRequestTableEntryBytes + entry.request.ids.size() * kBytesPerId;
+            const uint64_t entryBytes = kNeighborSubRequestEntryBytes + entry.request.ids.size() * kBytesPerId;
             const bool startsNewGroup =
                 !group.empty() && (groupBytes + entryBytes > connection.serverMaxFrameBytes ||
                                    (separateBySubmit && entry.submitSequence != group.back().submitSequence));

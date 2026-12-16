@@ -17,44 +17,19 @@
 
 #include <torch/torch.h>
 
-#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "networking/fetch_client_types.h"
 #include "networking/partition_routing.h"
 #include "networking/wire_format.h"
 
 namespace gigl::networking {
-
-struct PeerAddress {
-    std::string host;
-    uint16_t port;
-    int32_t partitionIndex;
-};
-
-// Tests only: lets a test hold submit() inside C++ (no lock held) until another thread opens the gate. It is used to
-// prove that the Python binding releases the GIL.
-class SubmitGate {
-public:
-    // Idempotent.
-    void open();
-    // True while a submit is blocked on this gate.
-    bool isWaiting() const;
-    // Called by submit. Returns at once when the gate is already open.
-    void waitUntilOpen();
-
-private:
-    mutable std::mutex _mutex;
-    std::condition_variable _opened;
-    bool _isOpen = false;
-    int32_t _waiterCount = 0;
-};
 
 struct LocalEdgeType {
     std::string key;
