@@ -60,7 +60,7 @@ endforeach()
 # the test. It links neither gigl_core_kernels nor torch.
 # ---------------------------------------------------------------------------
 add_executable(wire_format_test wire_format_test.cpp
-               ../core/sampling/transport/wire_format.cpp)
+               ../core/networking/wire_format.cpp)
 target_include_directories(
   wire_format_test
   PRIVATE "${CMAKE_SOURCE_DIR}/core" "${CMAKE_CURRENT_SOURCE_DIR}")

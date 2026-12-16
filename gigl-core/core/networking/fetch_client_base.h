@@ -1,4 +1,4 @@
-// The part of a fetch client that does not depend on what is fetched: the IO threads, the connections to the servers
+// The part of a fetch client that does not depend on what is fetched: the IO thread, the connections to the servers
 // of the other partitions (connect, handshake, write queue, frame header loop), the table of fetches in flight with
 // their deadlines, the queue of finished fetches with its eventfd, and shutdown.
 //
@@ -9,9 +9,8 @@
 //   - Caller threads run beginSubmit(), handOff(), publish(), takeCompletions(), shutdown(), numPendingFetches() and
 //     takeBaseCounters(). They never touch a peer, a connection or a socket.
 //   - One IO thread runs one asio::io_context. It owns every peer, connection, socket and timer, and everything the
-//     clients keep per fetch and per connection. The base keeps a vector of IO threads so that the thread count is a
-//     parameter, but only a count of exactly 1 is accepted: the clients' per-fetch and per-connection state is not
-//     guarded for use from a second thread.
+//     clients keep per fetch and per connection. The clients' per-fetch and per-connection state is not guarded for
+//     use from a second thread.
 //   - The fetch table and the completion queue each have a mutex, so any thread may complete a fetch.
 // Invariant: every fetch that beginSubmit() returns ends in exactly one completion: from publish() before it is
 // handed off, or from completeFetch()/failFetch() after. FetchCore::finished decides the race; the loser does nothing.
@@ -46,13 +45,18 @@
 #include <unordered_map>
 #include <vector>
 
-#include "sampling/transport/neighbor_fetch_client.h" // PeerAddress, SubmitGate
-#include "sampling/transport/transport_util.h"
-#include "sampling/transport/wire_format.h"
+#include "networking/fetch_client_types.h"
+#include "networking/transport_util.h"
+#include "networking/wire_format.h"
 
-namespace gigl::transport {
+namespace gigl::networking {
 
 using SteadyClock = std::chrono::steady_clock;
+
+// The milliseconds from `start` to now. Used by the clients for their per-fetch timings.
+inline double millisecondsSince(SteadyClock::time_point start) {
+    return std::chrono::duration<double, std::milli>(SteadyClock::now() - start).count();
+}
 
 // What the base needs to know of one fetch. A client's fetch state derives from it.
 struct FetchCore {
@@ -73,7 +77,6 @@ struct FetchClientBaseConfig {
     double requestTimeoutSeconds;   // > 0
     uint64_t maxFrameBytes;         // >= 1
     int32_t connectionsPerPeer = 1; // [1, 8]
-    int32_t ioThreads = 1;          // exactly 1
     std::shared_ptr<SubmitGate> testSubmitGate;
 };
 
@@ -86,7 +89,7 @@ class FetchClientBase {
 public:
     struct Peer;
 
-    // Owned by the IO thread of its peer.
+    // Owned by the IO thread.
     // NOLINTBEGIN(misc-non-private-member-variables-in-classes): the constructor makes this more than a plain struct
     struct Connection {
         Connection(asio::io_context& context, Peer* owner, int32_t connectionIndex)
@@ -111,9 +114,8 @@ public:
     // NOLINTEND(misc-non-private-member-variables-in-classes)
 
     struct Peer {
-        PeerAddress address;  // immutable; caller threads read it for messages
-        size_t ioThreadIndex; // immutable
-        bool failed = false;  // for good; owning IO thread only, like everything below
+        PeerAddress address; // immutable; caller threads read it for messages
+        bool failed = false; // for good; IO thread only, like everything below
         std::string failureReason;
         std::vector<std::unique_ptr<Connection>> connections;
     };
@@ -139,7 +141,7 @@ public:
     }
 
     // Idempotent. Fails every fetch in flight with the shutdown message, sends GOODBYE, closes the sockets and joins
-    // the IO threads.
+    // the IO thread.
     void shutdown() {
         requireCreatorProcess("shutdown");
         const std::lock_guard<std::mutex> shutdownGuard(_shutdownMutex); // the joins below run under it
@@ -151,23 +153,17 @@ public:
             const std::lock_guard<std::mutex> lock(_lifecycleMutex);
             _accepting = false;
         }
-        // Thread 0 first: it fails the fetches. Every hand-off was posted before _accepting was cleared, so it has run.
-        runOnIoThreadAndWait(0, [this] {
+        // Fail the fetches first. Every hand-off was posted before _accepting was cleared, so it has run.
+        runOnIoThreadAndWait([this] {
             _closed = true;
             _deadlineTimer.cancel();
             for (const std::shared_ptr<Fetch>& fetch : fetchesInFlight()) {
                 failFetch(fetch, _shutdownMessage);
             }
         });
-        for (size_t threadIndex = 0; threadIndex < _ioThreads.size(); ++threadIndex) {
-            runOnIoThreadAndWait(threadIndex, [this, threadIndex] { closePeersOf(threadIndex); });
-        }
-        for (const std::unique_ptr<IoThread>& ioThread : _ioThreads) {
-            ioThread->workGuard.reset();
-        }
-        for (const std::unique_ptr<IoThread>& ioThread : _ioThreads) {
-            ioThread->thread.join();
-        }
+        runOnIoThreadAndWait([this] { closePeers(); });
+        _ioThread.workGuard.reset();
+        _ioThread.thread.join();
         _shutdownComplete = true;
     }
 
@@ -185,9 +181,8 @@ protected:
         : _base(validated(std::move(config))),
           _shutdownMessage(_base.fetchName + " client shut down"),
           _creatorProcessId(::getpid()),
-          _ioThreads(makeIoThreads(_base.ioThreads)),
           _completionFd(::eventfd(/*initval=*/0, EFD_CLOEXEC | EFD_NONBLOCK)),
-          _deadlineTimer(_ioThreads.front()->context) {
+          _deadlineTimer(_ioThread.context) {
         if (_completionFd.get() < 0) {
             throw std::runtime_error(_base.className + ": eventfd failed");
         }
@@ -196,46 +191,42 @@ protected:
             return left.partitionIndex < right.partitionIndex;
         });
         _peers.resize(static_cast<size_t>(_base.numPartitions));
-        for (size_t ordinal = 0; ordinal < sortedPeers.size(); ++ordinal) {
+        for (const PeerAddress& address : sortedPeers) {
             auto peer = std::make_unique<Peer>();
-            peer->address = sortedPeers[ordinal];
-            peer->ioThreadIndex = ordinal % _ioThreads.size();
+            peer->address = address;
             for (int32_t index = 0; index < _base.connectionsPerPeer; ++index) {
-                peer->connections.push_back(
-                    std::make_unique<Connection>(_ioThreads[peer->ioThreadIndex]->context, peer.get(), index));
+                peer->connections.push_back(std::make_unique<Connection>(_ioThread.context, peer.get(), index));
             }
             _peers[static_cast<size_t>(peer->address.partitionIndex)] = std::move(peer);
         }
     }
 
-    // Starts the IO threads. The most derived constructor calls it as its last statement, so that no constructor that
-    // can still throw runs with a thread alive, and no thread can reach a hook before the client is fully built.
-    void startIoThreads() {
-        for (const std::unique_ptr<IoThread>& ioThread : _ioThreads) {
-            ioThread->thread = std::thread([&context = ioThread->context, name = _base.className] {
-                try {
-                    context.run();
-                } catch (const std::exception& exception) {
-                    std::cerr << name << ": an IO thread failed: " << exception.what() << std::endl;
-                    std::abort();
-                } catch (...) {
-                    std::cerr << name << ": an IO thread failed with an unknown exception" << std::endl;
-                    std::abort();
-                }
-            });
-        }
-        _ioThreadsStarted = true;
+    // Starts the IO thread. The most derived constructor calls it as its last statement, so that no constructor that
+    // can still throw runs with the thread alive, and the thread cannot reach a hook before the client is fully built.
+    void startIoThread() {
+        _ioThread.thread = std::thread([&context = _ioThread.context, name = _base.className] {
+            try {
+                context.run();
+            } catch (const std::exception& exception) {
+                std::cerr << name << ": an IO thread failed: " << exception.what() << std::endl;
+                std::abort();
+            } catch (...) {
+                std::cerr << name << ": an IO thread failed with an unknown exception" << std::endl;
+                std::abort();
+            }
+        });
+        _ioThreadStarted = true;
     }
 
     // The most derived destructor must call shutdownQuietly(): the hooks are gone by the time this one runs. A client
-    // whose IO threads are still running here would call a destroyed hook, so that is a fatal programming error. It
+    // whose IO thread is still running here would call a destroyed hook, so that is a fatal programming error. It
     // aborts with a message instead of using assert(), which release builds drop; this is the pattern the IO thread
     // wrapper uses for its fatal errors. The check does not apply in a forked child: the client's destructor leaks the
-    // implementation there, because the child owns copies of the memory but not the threads.
+    // implementation there, because the child owns copies of the memory but not the thread.
     ~FetchClientBase() {
-        if (_ioThreadsStarted && !_shutdownComplete && ::getpid() == _creatorProcessId) {
+        if (_ioThreadStarted && !_shutdownComplete && ::getpid() == _creatorProcessId) {
             std::cerr << _base.className
-                      << ": destroyed with its IO threads running; the most derived destructor must call "
+                      << ": destroyed with its IO thread running; the most derived destructor must call "
                          "shutdownQuietly()"
                       << std::endl;
             std::abort();
@@ -246,11 +237,11 @@ protected:
         try {
             shutdown();
         } catch (...) {
-            // shutdown only throws in a process that does not own the threads (a forked child), which leaks them.
+            // shutdown only throws in a process that does not own the thread (a forked child), which leaks it.
         }
     }
 
-    // ---- What a client supplies. All run on the IO thread of the connection, peer or fetch they are given. ---------
+    // ---- What a client supplies. All run on the IO thread. ---------------------------------------------------------
 
     // The handshake is done: send what was waiting for it.
     virtual void onConnectionReady(Connection& connection) = 0;
@@ -276,13 +267,11 @@ protected:
         }
     }
 
-    // Waiting for an IO thread from an IO thread would never return, so that is a fatal programming error.
+    // Waiting for the IO thread from the IO thread would never return, so that is a fatal programming error.
     void requireNotIoThread(const char* operation) const {
-        for (const std::unique_ptr<IoThread>& ioThread : _ioThreads) {
-            if (ioThread->thread.get_id() == std::this_thread::get_id()) {
-                std::cerr << _base.className << "::" << operation << " was called from an IO thread" << std::endl;
-                std::abort();
-            }
+        if (_ioThread.thread.get_id() == std::this_thread::get_id()) {
+            std::cerr << _base.className << "::" << operation << " was called from the IO thread" << std::endl;
+            std::abort();
         }
     }
 
@@ -322,10 +311,10 @@ protected:
         ::eventfd_write(_completionFd.get(), /*value=*/1);
     }
 
-    // Registers the fetch and runs tasks[i] on IO thread i (an empty task is skipped). Registration and posting happen
-    // under the lifecycle lock, which shutdown() takes before it fails the registered fetches, so a fetch handed off
-    // here is always completed. std::runtime_error after shutdown.
-    void handOff(const std::shared_ptr<Fetch>& fetch, std::vector<std::function<void()>> tasks) {
+    // Registers the fetch and runs `task` on the IO thread unless the fetch has finished by then. Registration and
+    // posting happen under the lifecycle lock, which shutdown() takes before it fails the registered fetches, so a
+    // fetch handed off here is always completed. std::runtime_error after shutdown.
+    void handOff(const std::shared_ptr<Fetch>& fetch, std::function<void()> task) {
         {
             const std::lock_guard<std::mutex> lock(_lifecycleMutex);
             if (_accepting) {
@@ -333,20 +322,12 @@ protected:
                     const std::lock_guard<std::mutex> fetchesLock(_fetchesMutex);
                     _fetches[fetch->token] = fetch;
                 }
-                for (size_t threadIndex = 0; threadIndex < _ioThreads.size(); ++threadIndex) {
-                    std::function<void()> task = threadIndex < tasks.size() ? std::move(tasks[threadIndex]) : nullptr;
-                    if (threadIndex != 0 && !task) {
-                        continue;
+                asio::post(_ioThread.context, [this, fetch, task = std::move(task)] {
+                    armDeadlineTimer();
+                    if (!fetch->finished) {
+                        task();
                     }
-                    asio::post(_ioThreads[threadIndex]->context, [this, threadIndex, fetch, task = std::move(task)] {
-                        if (threadIndex == 0) {
-                            armDeadlineTimer();
-                        }
-                        if (task && !fetch->finished) {
-                            task();
-                        }
-                    });
-                }
+                });
                 return;
             }
         }
@@ -357,7 +338,7 @@ protected:
         throw std::runtime_error(_base.className + ": submit after shutdown");
     }
 
-    // Runs `task` on IO thread 0 and waits for it. Does nothing after shutdown.
+    // Runs `task` on the IO thread and waits for it. Does nothing after shutdown.
     template<typename Task>
     void runOnIoThread(Task task) {
         auto done = std::make_shared<std::promise<void>>();
@@ -366,8 +347,8 @@ protected:
             if (!_accepting) {
                 return;
             }
-            requireNotIoThread("runOnIoThread"); // the threads are joined only after _accepting is cleared
-            asio::post(_ioThreads.front()->context, [task = std::move(task), done]() mutable {
+            requireNotIoThread("runOnIoThread"); // the thread is joined only after _accepting is cleared
+            asio::post(_ioThread.context, [task = std::move(task), done]() mutable {
                 task();
                 done->set_value();
             });
@@ -375,7 +356,7 @@ protected:
         done->get_future().wait();
     }
 
-    // ---- IO threads -----------------------------------------------------------------------------------------------
+    // ---- IO thread ------------------------------------------------------------------------------------------------
 
     Peer& peerOf(int32_t partitionIndex) {
         return *_peers[static_cast<size_t>(partitionIndex)];
@@ -472,7 +453,7 @@ protected:
     // to kInputBufferBytes), and the following small reads, which are usually the headers and payloads of the next
     // frames, are served from it with no system call. A read of more than kDirectReadMinBytes goes straight to
     // `destination` after the bytes already buffered are copied there, so rows and large payloads are not copied
-    // through the buffer. Bytes arrive in order, and `next` runs after exactly byteCount bytes, as before. The bytes
+    // through the buffer. Bytes arrive in order, and `next` runs after exactly byteCount bytes. The bytes
     // received counter counts the bytes handed to a read, not the bytes read ahead into the buffer.
     // A `next` that is satisfied from the buffer is posted, not called from inside readExactly.
     template<typename Next>
@@ -634,9 +615,6 @@ private:
         if (config.connectionsPerPeer < 1 || config.connectionsPerPeer > 8) {
             reject("connectionsPerPeer must be in [1, 8]");
         }
-        if (config.ioThreads != 1) {
-            reject("ioThreads must be 1; more than one IO thread is not supported yet");
-        }
         if (config.peers.size() != static_cast<size_t>(config.numPartitions - 1)) {
             reject("there must be exactly one peer per other partition");
         }
@@ -653,18 +631,10 @@ private:
         return config;
     }
 
-    static std::vector<std::unique_ptr<IoThread>> makeIoThreads(int32_t count) {
-        std::vector<std::unique_ptr<IoThread>> threads;
-        for (int32_t index = 0; index < count; ++index) {
-            threads.push_back(std::make_unique<IoThread>());
-        }
-        return threads;
-    }
-
     template<typename Task>
-    void runOnIoThreadAndWait(size_t threadIndex, Task task) {
+    void runOnIoThreadAndWait(Task task) {
         std::promise<void> done;
-        asio::post(_ioThreads[threadIndex]->context, [&task, &done] {
+        asio::post(_ioThread.context, [&task, &done] {
             task();
             done.set_value();
         });
@@ -686,7 +656,7 @@ private:
         _fetches.erase(fetch.token);
     }
 
-    // ---- Deadlines (IO thread 0) ----------------------------------------------------------------------------------
+    // ---- Deadlines (IO thread) ------------------------------------------------------------------------------------
 
     void armDeadlineTimer() {
         if (_deadlineTimerArmed || _closed) {
@@ -714,7 +684,7 @@ private:
         });
     }
 
-    // ---- Connections (IO thread of the peer) ----------------------------------------------------------------------
+    // ---- Connections (IO thread) ----------------------------------------------------------------------------------
 
     void connectTo(Connection& connection,
                    const std::shared_ptr<std::vector<asio::ip::tcp::endpoint>>& endpoints,
@@ -788,6 +758,11 @@ private:
                           });
     }
 
+    // The frames the base reads itself: HelloAck and Error. Every other type is a client's reply.
+    static bool isControlFrame(MessageType messageType) {
+        return messageType == MessageType::HelloAck || messageType == MessageType::Error;
+    }
+
     void onHeader(Connection& connection) {
         FrameHeader header{};
         // The client applies its own size limit to reply frames, so that it can name the setting.
@@ -797,30 +772,27 @@ private:
             protocolError(connection, result.errorMessage);
             return;
         }
-        switch (header.messageType) {
-            case MessageType::HelloAck:
-            case MessageType::Error:
-                if (header.payloadBytes > std::min(kMaxControlPayloadBytes, _base.maxFrameBytes)) {
-                    protocolError(connection, "a control frame of " + std::to_string(header.payloadBytes) + " bytes");
-                    return;
-                }
-                connection.controlPayload.assign(header.payloadBytes, /*value=*/0);
-                if (header.payloadBytes == 0) {
-                    onControlFrame(connection, header);
-                    return;
-                }
-                readExactly(connection,
-                            connection.controlPayload.data(),
-                            connection.controlPayload.size(),
-                            [this, &connection, header] { onControlFrame(connection, header); });
+        if (isControlFrame(header.messageType)) {
+            if (header.payloadBytes > std::min(kMaxControlPayloadBytes, _base.maxFrameBytes)) {
+                protocolError(connection, "a control frame of " + std::to_string(header.payloadBytes) + " bytes");
                 return;
-            case MessageType::Goodbye:
-                failPeer(*connection.peer, "the peer sent GOODBYE and is shutting down");
+            }
+            connection.controlPayload.assign(header.payloadBytes, /*value=*/0);
+            if (header.payloadBytes == 0) {
+                onControlFrame(connection, header);
                 return;
-            default:
-                onReplyHeader(connection, header);
-                return;
+            }
+            readExactly(connection,
+                        connection.controlPayload.data(),
+                        connection.controlPayload.size(),
+                        [this, &connection, header] { onControlFrame(connection, header); });
+            return;
         }
+        if (header.messageType == MessageType::Goodbye) {
+            failPeer(*connection.peer, "the peer sent GOODBYE and is shutting down");
+            return;
+        }
+        onReplyHeader(connection, header);
     }
 
     void onControlFrame(Connection& connection, const FrameHeader& header) {
@@ -835,7 +807,7 @@ private:
                 return;
             }
             const std::string text = "the peer reported " + errorCodeName(error.errorCode) + ": " + error.message;
-            if (error.errorCode == kErrorCodeLookupFailed) {
+            if (error.errorCode == static_cast<uint32_t>(ErrorCode::LookupFailed)) {
                 onLookupFailed(connection, error.requestId, text);
             } else {
                 failPeer(*connection.peer, text);
@@ -883,9 +855,9 @@ private:
         connection.socket.close(ignored);
     }
 
-    void closePeersOf(size_t threadIndex) {
+    void closePeers() {
         for (const std::unique_ptr<Peer>& peer : _peers) {
-            if (peer == nullptr || peer->ioThreadIndex != threadIndex || peer->failed) {
+            if (peer == nullptr || peer->failed) {
                 continue;
             }
             for (const std::unique_ptr<Connection>& connection : peer->connections) {
@@ -906,8 +878,8 @@ private:
     const std::string _shutdownMessage;
     const pid_t _creatorProcessId;
 
-    // The contexts outlive every socket and timer below; the threads are joined before any member is destroyed.
-    const std::vector<std::unique_ptr<IoThread>> _ioThreads;
+    // The context outlives every socket and timer below; the thread is joined before any member is destroyed.
+    IoThread _ioThread;
 
     // Finished fetches and the eventfd. Guarded by _completionMutex.
     FileDescriptor _completionFd;
@@ -924,16 +896,16 @@ private:
     bool _accepting = true;
     std::mutex _shutdownMutex; // serializes shutdown(); guards _shutdownComplete
     bool _shutdownComplete = false;
-    bool _ioThreadsStarted = false; // set by startIoThreads()
+    bool _ioThreadStarted = false; // set by startIoThread()
 
     // Fetches handed off and not completed.
     mutable std::mutex _fetchesMutex;
     std::unordered_map<uint64_t, std::shared_ptr<Fetch>> _fetches;
 
     std::atomic<bool> _closed{false};
-    std::vector<std::unique_ptr<Peer>> _peers; // the vector is immutable; each peer belongs to its IO thread
-    asio::steady_timer _deadlineTimer;         // IO thread 0
-    bool _deadlineTimerArmed = false;          // IO thread 0
+    std::vector<std::unique_ptr<Peer>> _peers; // the vector is immutable; the peers belong to the IO thread
+    asio::steady_timer _deadlineTimer;         // IO thread only
+    bool _deadlineTimerArmed = false;          // IO thread only
 
     std::atomic<int64_t> _framesSent{0};
     std::atomic<int64_t> _subRequestsSent{0};
@@ -942,4 +914,4 @@ private:
     std::atomic<int64_t> _bytesReceived{0};
 };
 
-} // namespace gigl::transport
+} // namespace gigl::networking
