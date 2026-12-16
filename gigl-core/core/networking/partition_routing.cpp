@@ -1,4 +1,4 @@
-#include "sampling/transport/partition_routing.h"
+#include "networking/partition_routing.h"
 
 #include <algorithm>
 #include <cstring>
@@ -7,7 +7,7 @@
 #include <string>
 #include <utility>
 
-namespace gigl::transport {
+namespace gigl::networking {
 
 namespace {
 
@@ -197,4 +197,4 @@ FetchRows stitchRows(int64_t totalIds, const std::vector<PartialRowsView>& parti
     return rows;
 }
 
-} // namespace gigl::transport
+} // namespace gigl::networking

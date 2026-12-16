@@ -46,8 +46,8 @@ struct RegisteredCsr {
 // A row of one edge is always copied, never drawn from, so its weight may be zero.
 torch::Tensor cumulativeRowWeights(const torch::Tensor& indptr, const torch::Tensor& edgeWeights);
 
-// The validation registerCsr does, without the registry. Error messages are unchanged and keep the "registerCsr:"
-// prefix. registerCsr calls this, then inserts into the registry.
+// The validation registerCsr does, without the registry. Its error messages carry the "registerCsr:" prefix.
+// registerCsr calls this, then inserts into the registry.
 RegisteredCsr makeRegisteredCsr(torch::Tensor indptr,
                                 torch::Tensor indices,
                                 std::optional<torch::Tensor> edgeIds,

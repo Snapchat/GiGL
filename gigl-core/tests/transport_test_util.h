@@ -36,14 +36,14 @@
 #include <utility>
 #include <vector>
 
-#include "sampling/neighbor_lookup.h"
-#include "sampling/transport/feature_types.h"
+#include "networking/feature_types.h"
 #include "sampling/transport/neighbor_fetch_client.h"
-#include "sampling/transport/neighbor_fetch_server.h"
-#include "sampling/transport/partition_routing.h"
-#include "sampling/transport/wire_format.h"
+#include "networking/neighbor_fetch_server.h"
+#include "networking/partition_routing.h"
+#include "networking/wire_format.h"
+#include "sampling/neighbor_lookup.h"
 
-namespace gigl::transport::test {
+namespace gigl::networking::test {
 
 // A blocking client socket. Every read has a timeout; a timeout throws, which fails the test.
 class TestSocket {
@@ -874,4 +874,4 @@ private:
     std::thread _acceptThread;
 };
 
-} // namespace gigl::transport::test
+} // namespace gigl::networking::test
