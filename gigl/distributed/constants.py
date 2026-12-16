@@ -267,7 +267,7 @@ class NeighborTransport(str, Enum):
 
 # How the PPR sampler fetches neighbor rows from other partitions in colocated mode.
 # Allowed values (case-insensitive): "rpc" or "tcp". Unset or empty means "rpc".
-#   rpc: GLT's torch RPC, as before.
+#   rpc: GLT's torch RPC.
 #   tcp: a native C++ client talks to one native C++ neighbor server per machine over framed TCP. ``build_dataset``
 #        starts that server in the parent process for any colocated job, and its address travels in the ``DistDataset``.
 #        Graph Store mode never starts the server.
@@ -432,7 +432,7 @@ class FeatureTransport(str, Enum):
 
 # How colocated k-hop and PPR samplers fetch feature rows from other partitions.
 # Allowed values (case-insensitive): "rpc" or "tcp". Unset or empty means "rpc".
-#   rpc: ``FusedDistFeature`` over torch RPC, as before.
+#   rpc: ``FusedDistFeature`` over torch RPC.
 #   tcp: one native feature fetch per batch to the per-machine native servers, over TCP connections that are separate
 #        from the neighbor connections. Requires ``GIGL_NATIVE_NEIGHBOR_LOOKUP`` on (the default) and a CPU sampling
 #        device. ``build_dataset`` starts the native server when this or ``GIGL_PPR_NEIGHBOR_TRANSPORT`` is "tcp".

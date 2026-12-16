@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace gigl::transport {
+namespace gigl::networking {
 
 // The name of a wire error code, for messages.
 std::string errorCodeName(uint32_t errorCode);
@@ -98,16 +98,20 @@ private:
     size_t _size;
 };
 
-// Sets close-on-exec and TCP_NODELAY. Failures are ignored: the socket still works without them.
-template<typename SocketType>
-void setCloseOnExecAndNoDelay(SocketType& socket) {
-    const int descriptor = socket.native_handle();
+// Sets close-on-exec on `descriptor`. A failure is ignored: the descriptor still works without it.
+inline void setCloseOnExec(int descriptor) {
     const int flags = ::fcntl(descriptor, F_GETFD);
     if (flags >= 0) {
         ::fcntl(descriptor, F_SETFD, flags | FD_CLOEXEC);
     }
+}
+
+// Sets close-on-exec and TCP_NODELAY. Failures are ignored: the socket still works without them.
+template<typename SocketType>
+void setCloseOnExecAndNoDelay(SocketType& socket) {
+    setCloseOnExec(socket.native_handle());
     asio::error_code ignored;
     socket.set_option(asio::ip::tcp::no_delay(/*v=*/true), ignored);
 }
 
-} // namespace gigl::transport
+} // namespace gigl::networking

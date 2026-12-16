@@ -1,11 +1,11 @@
-#include "sampling/transport/feature_types.h"
+#include "networking/feature_types.h"
 
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
-namespace gigl::transport {
+namespace gigl::networking {
 namespace {
 
 const std::array<const char*, kFeatureStoreCount> kStoreNames{"node labels", "raw", "packed"};
@@ -91,7 +91,7 @@ int64_t wireRowBytes(const ValidatedFeatureType& type, uint32_t storeMask) {
     }
     int64_t total = 0;
     for (int32_t storeIndex = 0; storeIndex < kFeatureStoreCount; ++storeIndex) {
-        if ((storeMask & (1U << storeIndex)) == 0) {
+        if ((storeMask & featureStoreBit(static_cast<size_t>(storeIndex))) == 0) {
             continue;
         }
         const std::optional<gigl::RegisteredFeatureColumns>& store = type.stores[storeIndex];
@@ -116,4 +116,4 @@ std::vector<FeatureTypeSchema> schemasOf(const std::vector<ValidatedFeatureType>
     return schemas;
 }
 
-} // namespace gigl::transport
+} // namespace gigl::networking

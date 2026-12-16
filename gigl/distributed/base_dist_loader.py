@@ -695,7 +695,8 @@ class BaseDistLoader(DistLoader):
         Note:
             For PPR, the neighbor transport is resolved here once and handed to every sampling worker of this
             loader, so it is consistent inside one process. It must also be identical in every process of the job.
-            The producer gets ``None`` for ``rpc``, so the default path builds the same worker arguments as before.
+            The producer gets ``None`` for ``rpc``, so the default path builds the same worker arguments as without a
+            native transport.
 
             The feature transport is resolved the same way for k-hop and PPR samplers. The samplers compare it across
             ranks themselves, so no extra cross-rank check is made here.

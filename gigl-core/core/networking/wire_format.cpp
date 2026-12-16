@@ -1,5 +1,6 @@
-#include "sampling/transport/wire_format.h"
+#include "networking/wire_format.h"
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -7,71 +8,98 @@
 #include <type_traits>
 #include <utility>
 
-namespace gigl::transport {
+namespace gigl::networking {
 namespace {
 
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the wire format is little-endian and copies fields as is");
 
 // What is on the wire. Every struct is copied as is, so it must have no padding of its own: each static_assert below
-// checks that the size is the sum of the fields.
+// checks that the size is the sum of the fields. Every `reserved` field must be zero; it exists so that the next field
+// sits at an 8-byte offset with no implicit padding.
 struct WireHeader {
-    uint32_t magic;
-    uint16_t protocolVersion;
-    uint16_t messageType;
-    uint32_t flags;
-    uint32_t entryCount;
-    uint64_t requestId;
-    uint64_t payloadBytes;
+    uint32_t magic; // kFrameMagic: rejects a peer that does not speak this protocol or a stream that lost sync
+    uint16_t protocolVersion; // kProtocolVersion: rejects a peer built with another wire format
+    uint16_t messageType;     // a MessageType: fixes the payload layout
+    uint32_t flags;           // kFlagWithEdgeIds on neighbor messages, else 0
+    uint32_t entryCount;      // the number of sub-request or sub-response entries; 0 for other message types
+    uint64_t requestId;       // pairs a response or Error with its request
+    uint64_t payloadBytes;    // bytes after the header, a multiple of 8
 };
-struct WireHello {
-    uint64_t schemaFingerprint;
-    uint32_t clientPartitionIndex;
-    uint32_t clientProcessId;
-};
+// The payload of a Hello or FeatureHello is a HelloMessage, which is its own wire form.
 struct WireHelloAck {
-    uint32_t serverPartitionIndex;
-    uint32_t reserved;
-    uint64_t maxFrameBytes;
+    uint32_t serverPartitionIndex; // the client checks it against the partition it dialed
+    uint32_t reserved;             // must be zero; pads the next field to an 8-byte offset
+    uint64_t maxFrameBytes; // the server's frame size limit, in bytes; the client checks that its request frames fit
 };
 struct WireNeighborSubRequest {
-    uint64_t subRequestId;
-    uint32_t edgeTypeId;
-    uint32_t reserved;
-    uint64_t idCount;
-    int64_t requestedNeighborsPerId;
+    uint64_t subRequestId;           // the client's id for this sub-request; the sub-response echoes it
+    uint32_t edgeTypeId;             // index into the sorted edge type keys of the schema fingerprint
+    uint32_t reserved;               // must be zero; pads the next field to an 8-byte offset
+    uint64_t idCount;                // number of ids of this sub-request in the id array
+    int64_t requestedNeighborsPerId; // the most neighbors to return per id (lookupNeighbors' reqNum)
 };
 struct WireNeighborSubResponse {
-    uint64_t subRequestId;
-    uint32_t status;
-    uint32_t reserved;
-    uint64_t idCount;
-    uint64_t neighborCount;
+    uint64_t subRequestId;  // the subRequestId of the sub-request it answers
+    uint32_t status;        // 0 = ok, else the sub-request failed and carries no data
+    uint32_t reserved;      // must be zero; pads the next field to an 8-byte offset
+    uint64_t idCount;       // number of counts of this sub-response (one per requested id)
+    uint64_t neighborCount; // number of neighbors of this sub-response; the counts sum to it
 };
 struct WireFeatureSubRequest {
-    uint64_t subRequestId;
-    uint32_t featureTypeId;
-    uint32_t storeMask;
-    uint64_t idCount;
+    uint64_t subRequestId;  // the client's id for this sub-request; the sub-response echoes it
+    uint32_t featureTypeId; // index into the sorted feature type keys of the feature schema fingerprint
+    uint32_t storeMask;     // which stores (node labels, raw, packed bits) to return
+    uint64_t idCount;       // number of ids of this sub-request in the id array
 };
 struct WireError {
-    uint64_t requestId;
-    uint32_t errorCode;
-    uint32_t textBytes;
+    uint64_t requestId; // the request the error answers
+    uint32_t errorCode; // an ErrorCode, or any value the peer sent
+    uint32_t textBytes; // bytes of the message text that follows
 };
 static_assert(sizeof(WireHeader) == kFrameHeaderBytes);
-static_assert(sizeof(WireHello) == 16 && sizeof(WireHelloAck) == 16 && sizeof(WireError) == 16);
-static_assert(sizeof(WireNeighborSubRequest) == 32 && sizeof(WireNeighborSubResponse) == 32);
-static_assert(sizeof(WireFeatureSubRequest) == 24);
-// A FeatureSubResponseEntry is its own wire form.
-static_assert(sizeof(FeatureSubResponseEntry) == kFeatureSubResponseEntryBytes);
-static_assert(std::is_trivially_copyable<FeatureSubResponseEntry>::value);
+static_assert(sizeof(WireHelloAck) == 16 && sizeof(WireError) == 16);
+static_assert(sizeof(WireNeighborSubRequest) == kNeighborSubRequestEntryBytes);
+static_assert(sizeof(WireNeighborSubResponse) == 32);
+static_assert(sizeof(WireFeatureSubRequest) == kFeatureSubRequestEntryBytes);
+// HelloMessage and FeatureSubResponse are their own wire forms.
+static_assert(sizeof(HelloMessage) == 16);
+static_assert(std::is_trivially_copyable<HelloMessage>::value);
+static_assert(sizeof(FeatureSubResponse) == kFeatureSubResponseEntryBytes);
+static_assert(std::is_trivially_copyable<FeatureSubResponse>::value);
 
-constexpr uint64_t kFnvOffsetBasis = 14695981039346656037ULL;
-constexpr uint64_t kFnvPrime = 1099511628211ULL;
+// FNV-1a 64-bit parameters, as published by Fowler, Noll and Vo.
+constexpr uint64_t kFnv1a64OffsetBasis = 14695981039346656037ULL;
+constexpr uint64_t kFnv1a64Prime = 1099511628211ULL;
 constexpr uint64_t kInt64Bytes = sizeof(int64_t);
 
-uint64_t alignEight(uint64_t value) {
-    return (value + 7) & ~uint64_t{7};
+// What a message type may carry in its header.
+struct MessageTypeRules {
+    MessageType type;
+    bool hasEntries;       // entryCount may be non-zero
+    uint32_t allowedFlags; // flag bits the type may set
+    bool hasPayload;       // payloadBytes may be non-zero
+};
+
+constexpr std::array<MessageTypeRules, 9> kMessageTypeRules{{
+    {MessageType::Hello, /*hasEntries=*/false, /*allowedFlags=*/0, /*hasPayload=*/true},
+    {MessageType::HelloAck, /*hasEntries=*/false, /*allowedFlags=*/0, /*hasPayload=*/true},
+    {MessageType::FeatureHello, /*hasEntries=*/false, /*allowedFlags=*/0, /*hasPayload=*/true},
+    {MessageType::NeighborRequest, /*hasEntries=*/true, /*allowedFlags=*/kFlagWithEdgeIds, /*hasPayload=*/true},
+    {MessageType::NeighborResponse, /*hasEntries=*/true, /*allowedFlags=*/kFlagWithEdgeIds, /*hasPayload=*/true},
+    {MessageType::FeatureRequest, /*hasEntries=*/true, /*allowedFlags=*/0, /*hasPayload=*/true},
+    {MessageType::FeatureResponse, /*hasEntries=*/true, /*allowedFlags=*/0, /*hasPayload=*/true},
+    {MessageType::Error, /*hasEntries=*/false, /*allowedFlags=*/0, /*hasPayload=*/true},
+    {MessageType::Goodbye, /*hasEntries=*/false, /*allowedFlags=*/0, /*hasPayload=*/false},
+}};
+
+// Null for a value that is not a MessageType.
+const MessageTypeRules* rulesOf(MessageType type) {
+    for (const MessageTypeRules& rules : kMessageTypeRules) {
+        if (rules.type == type) {
+            return &rules;
+        }
+    }
+    return nullptr;
 }
 
 bool addWithoutOverflow(uint64_t left, uint64_t right, uint64_t& sum) {
@@ -219,9 +247,9 @@ DecodeResult checkPayload(const FrameHeader& header, MessageType expectedType, s
 }
 
 // rowsBytes = sum(rowCount x rowBytes). False on overflow.
-bool sumRowBytes(const std::vector<FeatureSubResponseEntry>& entries, uint64_t& rowsBytes) {
+bool sumRowBytes(const std::vector<FeatureSubResponse>& entries, uint64_t& rowsBytes) {
     rowsBytes = 0;
-    for (const FeatureSubResponseEntry& entry : entries) {
+    for (const FeatureSubResponse& entry : entries) {
         uint64_t entryRowBytes = 0;
         if (!multiplyWithoutOverflow(entry.rowCount, entry.rowBytes, entryRowBytes) ||
             !addWithoutOverflow(rowsBytes, entryRowBytes, rowsBytes)) {
@@ -231,12 +259,16 @@ bool sumRowBytes(const std::vector<FeatureSubResponseEntry>& entries, uint64_t& 
     return true;
 }
 
-class Fnv1a {
+// FNV-1a, 64-bit (Fowler-Noll-Vo): a fixed, published hash, so a fingerprint is the same on every machine, compiler and
+// standard library, and in Python. std::hash is implementation-defined and is not. Used only to build the schema
+// fingerprints, once when a server or client is created, over a few hundred bytes; the result is compared once per
+// connection, never per request. Not a security check.
+class Fnv1a64Hasher {
 public:
     void mix(const void* source, size_t byteCount) {
         const auto* bytes = static_cast<const uint8_t*>(source);
         for (size_t index = 0; index < byteCount; ++index) {
-            _hash = (_hash ^ bytes[index]) * kFnvPrime;
+            _hash = (_hash ^ bytes[index]) * kFnv1a64Prime;
         }
     }
 
@@ -255,17 +287,21 @@ public:
     }
 
 private:
-    uint64_t _hash = kFnvOffsetBasis;
+    uint64_t _hash = kFnv1a64OffsetBasis;
 };
 
 } // namespace
+
+uint64_t alignEight(uint64_t value) {
+    return (value + 7) & ~uint64_t{7};
+}
 
 std::vector<uint8_t> encodeHello(uint64_t requestId, const HelloMessage& hello, MessageType type) {
     if (type != MessageType::Hello && type != MessageType::FeatureHello) {
         throw std::invalid_argument("a hello must be of type Hello or FeatureHello");
     }
-    FrameWriter writer(type, /*flags=*/0, /*entryCount=*/0, requestId, sizeof(WireHello));
-    writer.put(WireHello{hello.schemaFingerprint, hello.clientPartitionIndex, hello.clientProcessId});
+    FrameWriter writer(type, /*flags=*/0, /*entryCount=*/0, requestId, sizeof(HelloMessage));
+    writer.put(hello);
     return writer.release();
 }
 
@@ -367,7 +403,7 @@ uint64_t featureResponseFrameBytes(size_t subResponseCount, uint64_t rowsBytes) 
 void writeFeatureResponseHead(uint8_t* frame,
                               uint64_t frameBytes,
                               uint64_t requestId,
-                              const std::vector<FeatureSubResponseEntry>& entries) {
+                              const std::vector<FeatureSubResponse>& entries) {
     uint64_t rowsBytes = 0;
     if (!sumRowBytes(entries, rowsBytes)) {
         throw std::overflow_error("feature response row bytes overflow");
@@ -427,45 +463,21 @@ DecodeResult decodeFrameHeader(const uint8_t* data, size_t size, uint64_t maxFra
     if (header.protocolVersion != kProtocolVersion) {
         return protocolError("unsupported protocol version");
     }
-    if ((header.flags & ~kFlagWithEdgeIds) != 0) {
-        return protocolError("unknown flag bits");
+    const MessageTypeRules* rules = rulesOf(header.messageType);
+    if (rules == nullptr) {
+        return protocolError("unknown message type");
+    }
+    if ((header.flags & ~rules->allowedFlags) != 0) {
+        return protocolError("flags are not allowed for the message type");
     }
     if (header.payloadBytes > maxFrameBytes) {
         return protocolError("payloadBytes exceeds maxFrameBytes");
     }
-    bool hasEntries = false;
-    bool mayHaveFlags = false;
-    switch (header.messageType) {
-        case MessageType::NeighborRequest:
-        case MessageType::NeighborResponse:
-            hasEntries = true;
-            mayHaveFlags = true;
-            break;
-        case MessageType::FeatureRequest:
-        case MessageType::FeatureResponse:
-            hasEntries = true;
-            break;
-        case MessageType::Hello:
-        case MessageType::HelloAck:
-        case MessageType::Error:
-            mayHaveFlags = true; // as before: only feature messages are checked
-            break;
-        case MessageType::FeatureHello:
-            break;
-        case MessageType::Goodbye:
-            mayHaveFlags = true;
-            if (header.payloadBytes != 0) {
-                return protocolError("Goodbye carries a payload");
-            }
-            break;
-        default:
-            return protocolError("unknown message type");
-    }
-    if (!mayHaveFlags && header.flags != 0) {
-        return protocolError("a feature message carries flags");
-    }
-    if (!hasEntries && header.entryCount != 0) {
+    if (!rules->hasEntries && header.entryCount != 0) {
         return protocolError("entry count is not allowed for the message type");
+    }
+    if (!rules->hasPayload && header.payloadBytes != 0) {
+        return protocolError("payload is not allowed for the message type");
     }
     out = header;
     return ok();
@@ -479,11 +491,11 @@ DecodeResult decodeHello(const FrameHeader& header, const uint8_t* payload, size
         return result;
     }
     PayloadReader reader(payload, size);
-    WireHello wire{};
+    HelloMessage wire{};
     if (!reader.takeStruct(wire) || !reader.atEnd()) {
         return protocolError("Hello struct has the wrong length");
     }
-    out = HelloMessage{wire.schemaFingerprint, wire.clientPartitionIndex, wire.clientProcessId};
+    out = wire;
     return ok();
 }
 
@@ -621,8 +633,8 @@ DecodeResult decodeFeatureRequest(const FrameHeader& header,
     if (result.status != DecodeStatus::Ok) {
         return result;
     }
-    if (header.flags != 0) {
-        return protocolError("a feature message carries flags");
+    if (header.entryCount > kMaxFeatureSubRequestsPerFrame) {
+        return protocolError("a feature request has too many sub-requests");
     }
     PayloadReader reader(payload, size);
     std::vector<WireFeatureSubRequest> entries;
@@ -653,20 +665,17 @@ DecodeResult decodeFeatureRequest(const FrameHeader& header,
 DecodeResult decodeFeatureSubResponseTable(const FrameHeader& header,
                                            const uint8_t* table,
                                            size_t size,
-                                           std::vector<FeatureSubResponseEntry>& out,
+                                           std::vector<FeatureSubResponse>& out,
                                            uint64_t& rowsBytes) {
     if (header.messageType != MessageType::FeatureResponse) {
         return protocolError("decoder called for a different message type");
     }
-    if (header.flags != 0) {
-        return protocolError("a feature message carries flags");
-    }
     PayloadReader reader(table, size);
-    std::vector<FeatureSubResponseEntry> entries;
+    std::vector<FeatureSubResponse> entries;
     if (!reader.takeStructs(header.entryCount, entries) || !reader.atEnd()) {
         return protocolError("sub-response table size does not match the entry count");
     }
-    for (const FeatureSubResponseEntry& entry : entries) {
+    for (const FeatureSubResponse& entry : entries) {
         if (!isValidFeatureStoreMask(entry.storeMask)) {
             return protocolError("feature response storeMask is not valid");
         }
@@ -689,7 +698,7 @@ DecodeResult decodeFeatureSubResponseTable(const FrameHeader& header,
 uint64_t schemaFingerprint(const std::vector<std::string>& edgeTypeKeys,
                            const std::string& edgeDirection,
                            int32_t numPartitions) {
-    Fnv1a hash;
+    Fnv1a64Hasher hash;
     for (const std::string& key : edgeTypeKeys) {
         hash.mixString(key);
     }
@@ -704,7 +713,7 @@ uint64_t featureSchemaFingerprint(const std::vector<FeatureTypeSchema>& types, i
             throw std::invalid_argument("feature types must be strictly sorted by key");
         }
     }
-    Fnv1a hash;
+    Fnv1a64Hasher hash;
     for (const FeatureTypeSchema& type : types) {
         hash.mixString(type.key);
         for (const FeatureStoreSchema* store : {&type.nodeLabels, &type.raw, &type.packed}) {
@@ -718,4 +727,4 @@ uint64_t featureSchemaFingerprint(const std::vector<FeatureTypeSchema>& types, i
     return hash.hash();
 }
 
-} // namespace gigl::transport
+} // namespace gigl::networking

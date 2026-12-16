@@ -12,7 +12,7 @@
 #include <optional>
 #include <vector>
 
-namespace gigl::transport {
+namespace gigl::networking {
 
 // Maps a global node id to the index of the partition that owns it. Either a dense table (one entry per node) or a
 // list of range upper bounds, like GLT's RangePartitionBook.
@@ -22,8 +22,8 @@ public:
     // Throws std::invalid_argument for any other tensor.
     static PartitionBookView fromTensor(torch::Tensor nodeToPartition);
 
-    // upperBounds[p] is the exclusive upper node id of partition p. Must be non-empty, strictly increasing and start
-    // above 0. Throws std::invalid_argument otherwise.
+    // upperBounds[p] is the exclusive upper node id of partition p. Must be non-empty, non-decreasing and start at 0 or
+    // above (equal adjacent bounds make an empty partition). Throws std::invalid_argument otherwise.
     static PartitionBookView fromRangeBounds(std::vector<int64_t> upperBounds);
 
     // Tensor book: table[id]. Range book: index of the first bound greater than id.
@@ -78,4 +78,4 @@ struct FetchRows {
 // withEdgeIds false gives edgeIds == std::nullopt. totalIds 0 gives empty int64 tensors.
 FetchRows stitchRows(int64_t totalIds, const std::vector<PartialRowsView>& partials, bool withEdgeIds);
 
-} // namespace gigl::transport
+} // namespace gigl::networking
