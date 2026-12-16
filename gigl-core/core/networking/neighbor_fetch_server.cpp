@@ -727,11 +727,6 @@ private:
     void handleFeatureRequest(const FrameHeader& header) {
         auto work = std::make_shared<FeatureWork>();
         work->requestId = header.requestId;
-        // Refuse a huge sub-request table before it is expanded into vectors.
-        if (header.entryCount > kMaxFeatureSubRequestsPerFrame) {
-            failFatal(ErrorCode::Protocol, "a feature request has too many sub-requests", header.requestId);
-            return;
-        }
         const DecodeResult result = decodeFeatureRequest(header, _payloadData, _payloadSize, work->subRequests);
         if (result.status != DecodeStatus::Ok) {
             failFatal(ErrorCode::Protocol, result.errorMessage, header.requestId);
