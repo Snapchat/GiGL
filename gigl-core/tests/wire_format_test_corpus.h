@@ -12,9 +12,9 @@
 #include <utility>
 #include <vector>
 
-#include "sampling/transport/wire_format.h"
+#include "networking/wire_format.h"
 
-namespace gigl::transport::test {
+namespace gigl::networking::test {
 
 enum class MalformedFrame {
     WrongMagic,
@@ -43,6 +43,7 @@ enum class MalformedFrame {
     ErrorWithEntryCount,          // a valid Error whose header says 1 entry
     ErrorNonZeroPadding,          // Error text of 3 bytes whose padding holds a non-zero byte
     ErrorTextLengthPastPayload,   // Error whose text length says 100 and whose payload carries 3 bytes
+    HelloWithFlags,               // a valid Hello with header flag bit 0 set
     FeatureHelloWithFlags,        // a valid FeatureHello with header flag bit 0 set
     FeatureResponseWithFlags,     // a valid FeatureResponse with header flag bit 0 set
     // Feature messages. These are listed by allMalformedFeatureFrames(), not allMalformedFrames().
@@ -282,6 +283,11 @@ inline std::vector<uint8_t> makeMalformedFrame(MalformedFrame which) {
         }
         case MalformedFrame::ErrorTextLengthPastPayload:
             return buildRawFrame(fieldsFor(MessageType::Error), errorPayload(/*textBytes=*/100, "abc"));
+        case MalformedFrame::HelloWithFlags: {
+            RawFrameFields fields = fieldsFor(MessageType::Hello);
+            fields.flags = 1;
+            return buildRawFrame(fields, std::vector<uint8_t>(16, 0));
+        }
         case MalformedFrame::FeatureHelloWithFlags: {
             RawFrameFields fields = fieldsFor(MessageType::FeatureHello);
             fields.flags = 1;
@@ -404,6 +410,7 @@ inline std::vector<MalformedFrame> allMalformedFeatureFrames() {
         MalformedFrame::FeatureResponseStatusWithRows,
         MalformedFrame::FeatureResponseNonZeroPadding,
         MalformedFrame::FeatureResponseInvalidStoreMask,
+        MalformedFrame::HelloWithFlags,
         MalformedFrame::FeatureHelloWithFlags,
         MalformedFrame::FeatureResponseWithFlags,
     };
@@ -414,7 +421,7 @@ inline std::vector<MalformedFrame> allMalformedFeatureFrames() {
 inline DecodeResult decodeFeatureResponse(const FrameHeader& header,
                                           const uint8_t* payload,
                                           size_t size,
-                                          std::vector<FeatureSubResponseEntry>& entries,
+                                          std::vector<FeatureSubResponse>& entries,
                                           const uint8_t*& rows) {
     const uint64_t tableBytes = kFeatureSubResponseEntryBytes * static_cast<uint64_t>(header.entryCount);
     if (size != header.payloadBytes || tableBytes > size) {
@@ -434,4 +441,4 @@ inline DecodeResult decodeFeatureResponse(const FrameHeader& header,
     return result;
 }
 
-} // namespace gigl::transport::test
+} // namespace gigl::networking::test
