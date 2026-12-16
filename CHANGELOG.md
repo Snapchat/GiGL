@@ -41,6 +41,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `0003-glt-int32-indptr.patch` so the GLT build reads it; samplers it does not cover reject int32 rows with an error.
   Anything that reads `Topology.indptr` must not assume int64. GiGL's samplers raise `ValueError` when negative sampling
   or subgraph extraction is requested on int32 row pointers by @mkolodner-sc
+- Add a "Conventions the Tools Do Not Enforce" section to `docs/cpp_style_guide.md` (switch bodies, binary-layout
+  comments, header constants, comment style, versioned formats, argument comments) and point `CLAUDE.md` at the guide by
+  @kmontemayor2-sc
 
 ### Fixed
 

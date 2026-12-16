@@ -227,6 +227,11 @@ logger = Logger()
 Define a minimal, consistent public API. Only expose stable, user-facing classes/functions through `__all__`. Keep
 helpers/internal logic in private modules.
 
+### C++
+
+C++ code in `gigl-core/` follows `docs/cpp_style_guide.md`. Read it before writing or reviewing C++, and run the format
+and lint commands it lists (`make format_cpp`, `make check_format_cpp`, `make check_lint_cpp`).
+
 ## Testing Conventions
 
 ### Base Class

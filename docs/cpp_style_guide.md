@@ -172,6 +172,74 @@ Enforced via `readability-identifier-naming`:
 
 ---
 
+## Conventions the Tools Do Not Enforce
+
+Where this document is silent, follow the [Google C++ Style Guide](https://google.github.io/styleguide/cppguide.html).
+Where the two disagree, this document and the tool configs win (e.g. naming is camelCase per the table above, and lines
+are 120 columns).
+
+### One `case` label per body in a `switch`
+
+Do not stack several `case` labels on one body. When several values share behavior, use a table of per-value properties
+or a small predicate instead. `bugprone-branch-clone` rejects repeated identical branches, so a table is the form that
+passes lint.
+
+Handle every enumerator explicitly. Use `default` only for values that come from outside the program (e.g. bytes off a
+socket).
+
+### Comment every field of a struct that defines a binary layout
+
+This covers wire formats, shared-memory records and packed files. Say what each field means and its unit. For
+padding or reserved fields, say that they must be zero and that they exist for alignment. Back the layout with
+`static_assert(sizeof(...))`.
+
+```cpp
+struct Header {
+    uint32_t payloadBytes;  // Length of the payload that follows, in bytes.
+    uint32_t reserved;      // Must be zero. Pads the header to 8 bytes for alignment.
+};
+static_assert(sizeof(Header) == 8);
+```
+
+### Constants
+
+Constants in headers are `inline constexpr`. A plain namespace-scope `constexpr` has internal linkage, so every
+translation unit gets its own copy, which breaks the One Definition Rule when an inline function binds it by reference.
+Constants used in one `.cpp` live in that file's unnamed namespace.
+
+A closed set of related values (error codes, message kinds) is an `enum class` with a fixed underlying type, not a list
+of integer constants. Bit flags that are combined may stay constants.
+
+```cpp
+inline constexpr int64_t kMaxBatchSize = 1024;  // header
+enum class MessageKind : uint8_t { Request, Response };
+```
+
+### Name an algorithm by what it is and say where it is used
+
+A class such as a hash or a codec gets a comment naming the published algorithm, why it was chosen over the
+standard-library alternative, and whether it is on a hot path.
+
+### Comments describe the code as it stands
+
+Do not write history in comments ("as before", "unchanged", "not supported yet"). That belongs in the commit message.
+
+### Versioned formats
+
+A versioned format starts at version 1. Change the version only when a format that is already on `main` changes.
+
+### Label positional literal arguments
+
+Name literals that are passed by position, and match the parameter name. `bugprone-argument-comment` checks that the
+name matches whenever the comment is present; it does not require the comment.
+
+```cpp
+sampler.sample(seeds, /*edgeWeights=*/std::nullopt);  // good
+sampler.sample(seeds, std::nullopt);                  // bad: what is nullopt?
+```
+
+---
+
 ## pybind11 Extension Modules
 
 Extension modules live under `gigl-core/core/`.
