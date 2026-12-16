@@ -236,7 +236,7 @@ public:
         if (_config.seed.has_value()) {
             gigl::setRandomSeed(*_config.seed);
         }
-        startIoThreads(); // last: nothing after this may throw
+        startIoThread(); // last: nothing after this may throw
     }
 
     ~Impl() {
@@ -262,7 +262,7 @@ public:
             return;
         }
         auto groups = std::make_shared<std::vector<RemoteGroup>>(std::move(remoteGroups));
-        handOff(fetch, {[this, fetch, groups] { onSubmitted(fetch, *groups); }});
+        handOff(fetch, [this, fetch, groups] { onSubmitted(fetch, *groups); });
     }
 
     void flushNow() {
