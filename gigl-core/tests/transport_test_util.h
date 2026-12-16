@@ -724,12 +724,12 @@ inline std::vector<LocalFeatureType> toLocalFeatureTypes(const std::vector<Serve
 inline std::vector<uint8_t> makeFeatureResponseFrame(uint64_t requestId,
                                                      const std::vector<ValidatedFeatureType>& types,
                                                      const std::vector<FeatureSubRequest>& subRequests) {
-    std::vector<FeatureSubResponseEntry> entries;
+    std::vector<FeatureSubResponse> entries;
     uint64_t rowsBytes = 0;
     for (const FeatureSubRequest& subRequest : subRequests) {
         const ValidatedFeatureType& type = types.at(subRequest.featureTypeId);
         const auto rowBytes = static_cast<uint64_t>(wireRowBytes(type, subRequest.storeMask));
-        entries.push_back(FeatureSubResponseEntry{
+        entries.push_back(FeatureSubResponse{
             subRequest.subRequestId, /*status=*/0, subRequest.storeMask, subRequest.ids.size(), rowBytes});
         rowsBytes += subRequest.ids.size() * rowBytes;
     }

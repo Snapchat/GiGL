@@ -1,4 +1,4 @@
-#include "sampling/transport/feature_fetch_client.h"
+#include "networking/feature_fetch_client.h"
 
 #include <unistd.h>
 
@@ -14,10 +14,10 @@
 #include <unordered_map>
 
 #include "features/feature_lookup.h"
-#include "sampling/transport/fetch_client_base.h"
-#include "sampling/transport/transport_util.h"
+#include "networking/fetch_client_base.h"
+#include "networking/transport_util.h"
 
-namespace gigl::transport {
+namespace gigl::networking {
 namespace {
 
 constexpr double kBytesPerMebibyte = 1048576.0;
@@ -29,14 +29,6 @@ constexpr uint64_t kResponseEntryBytes = kFeatureSubResponseEntryBytes;
 
 double millisecondsBetween(SteadyClock::time_point start, SteadyClock::time_point end) {
     return std::chrono::duration<double, std::milli>(end - start).count();
-}
-
-double millisecondsSince(SteadyClock::time_point start) {
-    return millisecondsBetween(start, SteadyClock::now());
-}
-
-uint64_t alignEight(uint64_t value) {
-    return (value + 7) & ~static_cast<uint64_t>(7);
 }
 
 // One item of a fetch: its outputs and what is needed to place rows into them.
@@ -193,7 +185,7 @@ public:
         : FetchClientBase(baseConfigOf(config)),
           _config(std::move(config)),
           _validatedTypes(validateFeatureTypes(servedTypesOf(_config.featureTypes))) {
-        startIoThreads(); // last: nothing after this may throw
+        startIoThread(); // last: nothing after this may throw
     }
 
     ~Impl() {
@@ -604,7 +596,7 @@ private:
 
     void onSubResponseTable(Connection& connection) {
         const FrameRecord& frame = *connection.data.currentFrame;
-        std::vector<FeatureSubResponseEntry> entries;
+        std::vector<FeatureSubResponse> entries;
         uint64_t rowsBytes = 0;
         const DecodeResult result = decodeFeatureSubResponseTable(connection.data.responseHeader,
                                                                   connection.data.subResponseTable.data(),
@@ -616,7 +608,7 @@ private:
             return;
         }
         for (size_t index = 0; index < entries.size(); ++index) {
-            const FeatureSubResponseEntry& entry = entries[index];
+            const FeatureSubResponse& entry = entries[index];
             const SubRequestRecord& record = frame.subRequests[index];
             if (entry.subRequestId != record.subRequestId || entry.status != 0 || entry.storeMask != record.storeMask ||
                 entry.rowCount != record.positions.size() ||
@@ -869,4 +861,4 @@ std::map<std::string, int64_t> FeatureFetchClient::takeCounters() {
     return _impl->takeCounters();
 }
 
-} // namespace gigl::transport
+} // namespace gigl::networking
