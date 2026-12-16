@@ -742,7 +742,7 @@ inline std::vector<uint8_t> makeFeatureResponseFrame(uint64_t requestId,
         const ValidatedFeatureType& type = types.at(subRequest.featureTypeId);
         int64_t wireOffset = 0;
         for (int32_t storeIndex = 0; storeIndex < kFeatureStoreCount; ++storeIndex) {
-            if ((subRequest.storeMask & (1U << storeIndex)) == 0) {
+            if ((subRequest.storeMask & featureStoreBit(static_cast<size_t>(storeIndex))) == 0) {
                 continue;
             }
             const RegisteredFeatureColumns& columns = *type.stores[static_cast<size_t>(storeIndex)];
