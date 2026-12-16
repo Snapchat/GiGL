@@ -23,16 +23,22 @@ from graphlearn_torch.sampler import NeighborOutput
 from graphlearn_torch.typing import EdgeType
 from parameterized import param, parameterized
 
+import gigl.distributed.native_fetch_ppr_sampler
 from gigl.distributed.base_sampler import BaseDistNeighborSampler
 from gigl.distributed.constants import (
     NATIVE_NEIGHBOR_LOOKUP_ENV,
     PPR_MERGE_EDGE_TYPE_RPCS_ENV,
+    PPR_NEIGHBOR_TRANSPORT_ENV,
     resolve_ppr_merge_edge_type_rpcs,
 )
 from gigl.distributed.dist_dataset import DistDataset
 from gigl.distributed.dist_ppr_sampler import DistPPRNeighborSampler
+from gigl.distributed.native_fetch_ppr_sampler import NativeFetchDistPPRNeighborSampler
 from gigl.distributed.utils import get_free_port
 from gigl.types.graph import GraphPartitionData, PartitionOutput
+from tests.test_assets.distributed.multi_partition_graph import (
+    native_neighbor_server_if_tcp,
+)
 from tests.test_assets.test_case import TestCase
 
 _NUM_NODES_PER_TYPE = 8
@@ -304,6 +310,114 @@ def _check_merged_hops_and_ppr_fetch(rank: int, master_port: int, native: bool) 
     _run_with_timeout(check)
 
 
+def _build_ppr_sampler_with_merge_flag(
+    sampler_class: type[DistPPRNeighborSampler],
+    dataset: DistDataset,
+    merge_flag: Optional[str],
+) -> DistPPRNeighborSampler:
+    """A started PPR sampler built with ``GIGL_PPR_MERGE_EDGE_TYPE_RPCS`` set to ``merge_flag``, or unset if ``None``."""
+    with mock.patch.dict(os.environ):
+        os.environ.pop(PPR_MERGE_EDGE_TYPE_RPCS_ENV, None)
+        if merge_flag is not None:
+            os.environ[PPR_MERGE_EDGE_TYPE_RPCS_ENV] = merge_flag
+        sampler = sampler_class(
+            data=dataset,
+            num_neighbors={edge_type: [_NUM_NEIGHBORS] for edge_type in _EDGE_TYPES},
+            with_edge=True,
+            concurrency=1,
+            device=torch.device("cpu"),
+            degree_tensors=_total_degree_tensors(),
+            num_neighbors_per_hop=_NUM_NEIGHBORS,
+            include_sampled_edges=True,
+        )
+    sampler.start_loop()
+    return sampler
+
+
+def _differences_between_fetches(
+    expected: dict[int, Any], actual: dict[int, Any]
+) -> list[str]:
+    """What differs between two ``_batch_fetch_neighbors`` results, key by key, comparing dtypes too."""
+    if set(actual) != set(expected):
+        return [f"edge type ids differ: {sorted(actual)} != {sorted(expected)}"]
+    differences: list[str] = []
+    for edge_type_id, expected_tensors in expected.items():
+        actual_tensors = actual[edge_type_id]
+        for name in ("node_ids", "flat_neighbor_ids", "counts", "edge_ids"):
+            expected_tensor = getattr(expected_tensors, name)
+            actual_tensor = getattr(actual_tensors, name)
+            if expected_tensor is None or actual_tensor is None:
+                if expected_tensor is not actual_tensor:
+                    differences.append(f"{edge_type_id}.{name}: None mismatch")
+                continue
+            if actual_tensor.dtype != expected_tensor.dtype:
+                differences.append(
+                    f"{edge_type_id}.{name}: dtype {actual_tensor.dtype} != {expected_tensor.dtype}"
+                )
+            elif not torch.equal(actual_tensor, expected_tensor):
+                differences.append(
+                    f"{edge_type_id}.{name}: {actual_tensor.tolist()} != {expected_tensor.tolist()}"
+                )
+    return differences
+
+
+def _check_tcp_transport_ignores_the_merge_flag(rank: int, master_port: int) -> None:
+    """Under both merge flag values, the TCP fetch equals the RPC reference, and only ``on`` logs that it is ignored."""
+
+    def check() -> None:
+        _init_rpc(rank, master_port)
+        dataset = _partition_dataset(rank)
+        samplers: list[DistPPRNeighborSampler] = []
+        problems: list[str] = []
+        with native_neighbor_server_if_tcp(dataset):
+            try:
+                try:
+                    reference = _build_ppr_sampler_with_merge_flag(
+                        DistPPRNeighborSampler, dataset, merge_flag=None
+                    )
+                    samplers.append(reference)
+                    tcp_samplers: dict[str, DistPPRNeighborSampler] = {}
+                    debug_call_counts: dict[str, int] = {}
+                    for merge_flag in ("on", "off"):
+                        with mock.patch.object(
+                            gigl.distributed.native_fetch_ppr_sampler.logger, "debug"
+                        ) as debug_mock:
+                            tcp_sampler = _build_ppr_sampler_with_merge_flag(
+                                NativeFetchDistPPRNeighborSampler, dataset, merge_flag
+                            )
+                        samplers.append(tcp_sampler)
+                        tcp_samplers[merge_flag] = tcp_sampler
+                        debug_call_counts[merge_flag] = debug_mock.call_count
+                    if debug_call_counts != {"on": 1, "off": 0}:
+                        problems.append(f"debug call counts: {debug_call_counts}")
+                    frontier = _frontiers(rank)["mixed_local_and_remote"]
+                    nodes_by_edge_type_id = {
+                        reference._etype_to_etype_id[edge_type]: ids
+                        for edge_type, ids in frontier.items()
+                    }
+                    expected = reference.run_task(
+                        reference._batch_fetch_neighbors(nodes_by_edge_type_id)
+                    )
+                    for merge_flag, tcp_sampler in tcp_samplers.items():
+                        actual = tcp_sampler.run_task(
+                            tcp_sampler._batch_fetch_neighbors(nodes_by_edge_type_id)
+                        )
+                        for difference in _differences_between_fetches(
+                            expected, actual
+                        ):
+                            problems.append(f"merge flag {merge_flag}: {difference}")
+                except Exception as error:
+                    problems.append(f"raised {error!r}")
+                barrier()
+            finally:
+                for sampler in samplers:
+                    sampler.shutdown_loop()
+                shutdown_rpc()
+        assert not problems, f"rank {rank}: {problems}"
+
+    _run_with_timeout(check)
+
+
 class MergeEnvironmentVariableTest(TestCase):
     def test_merging_is_on_unless_turned_off(self) -> None:
         for value, expected in (("", True), ("on", True), ("OFF", False)):
@@ -329,6 +443,14 @@ class MergedHopAndPprFetchTest(TestCase):
             args=(get_free_port(), native),
             nprocs=2,
         )
+
+    def test_tcp_transport_ignores_the_merge_flag(self) -> None:
+        with mock.patch.dict(os.environ, {PPR_NEIGHBOR_TRANSPORT_ENV: "tcp"}):
+            mp.spawn(
+                _check_tcp_transport_ignores_the_merge_flag,
+                args=(get_free_port(),),
+                nprocs=2,
+            )
 
 
 if __name__ == "__main__":
