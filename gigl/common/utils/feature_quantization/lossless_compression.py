@@ -302,7 +302,8 @@ def compress_loaded_features(
 
     Raises:
         ValueError: If ``GIGL_FEATURE_COMPRESSION`` holds an unknown value, a homogeneous input is a mapping, a
-            heterogeneous input is a single value, or a raw matrix is not a float32 CPU matrix with unit column stride.
+            heterogeneous input is a single value, or a raw matrix on any rank is not a float32 CPU matrix with unit
+            column stride (every rank raises this one after the ``all_gather``).
     """
     feature_compression = resolve_feature_compression()
     if feature_compression == FeatureCompression.OFF:
@@ -332,11 +333,28 @@ def compress_loaded_features(
     metadata_by_type = _to_by_type(metadata, default_key)
 
     local_stats: dict[_Key, ColumnStats] = {}
+    # A rank whose scan fails sends its error through the gather instead of raising before it, so the other ranks do
+    # not wait forever. Every rank then raises the same error after the gather.
+    local_error: Optional[str] = None
     for key, raw in features_by_type.items():
-        local_stats[key] = ColumnStats.from_features(raw)
+        try:
+            local_stats[key] = ColumnStats.from_features(raw)
+        except ValueError as error:
+            local_error = f"{key}: {error}"
+            break
     scan_done_time = time.time()
     # Every rank joins the gather, even one that holds no rows of a type, so the others never wait.
-    gathered = list(all_gather(local_stats).values())
+    gathered_by_rank = all_gather((local_stats, local_error))
+    rank_errors: list[str] = []
+    for rank, (_, rank_error) in gathered_by_rank.items():
+        if rank_error is not None:
+            rank_errors.append(f"rank {rank}: {rank_error}")
+    if rank_errors:
+        raise ValueError(
+            "Cannot scan the raw features for lossless compression: "
+            + "; ".join(rank_errors)
+        )
+    gathered = [rank_stats for rank_stats, _ in gathered_by_rank.values()]
     types_to_compress: list[_Key] = []
     for rank_stats in gathered:
         for key in rank_stats:
