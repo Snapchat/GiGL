@@ -1212,6 +1212,19 @@ class BaseDistLoader(DistLoader):
         if self._is_collocated_worker:
             self._collocated_producer.reset()
         elif self._is_mp_worker:
+            # TODO(kmonte): Calling iter() again before the previous epoch is fully received can deadlock.
+            # produce_all() does a blocking put of one "sample the whole epoch" command into a task queue of size
+            # num_workers * worker_concurrency, and the worker cannot read it while it blocks in ShmChannel.send on a
+            # full channel. A loop of `next(iter(loader))` hangs after about num_workers * worker_concurrency + 2
+            # calls, with no error. Holding one iterator (or gigl.utils.iterator.InfiniteIterator) is safe.
+            # Minimal fix:
+            #   1. Here: if an epoch is in progress (iter() was called and _num_recv < _num_expected), return self
+            #      without produce_all() and without resetting _num_recv. Warn once.
+            #   2. DistSamplingProducer.shutdown(): bound the STOP put (timeout, catch queue.Full), then terminate().
+            #   3. Decide the same question for the Graph Store branch below (start_new_epoch_sampling per server)
+            #      before changing either branch, so both modes keep one contract.
+            #   4. Test: num_workers=1, worker_concurrency=1, 6 seeds; `next(iter(loader))` 20 times, then
+            #      shutdown(), under a 120 s timeout.
             self._mp_producer.produce_all()
         else:
             rpc_futures: list[torch.futures.Future[None]] = []

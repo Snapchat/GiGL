@@ -38,6 +38,7 @@ from gigl.transforms.sequence_layout import (
     pack_sequences,
 )
 from gigl.transforms.static_khop import KhopLayoutTooLargeError, khop_layout
+from gigl.types.graph import PPR_RELATION
 from tests.test_assets.packed_attention_reference import reference_packed_attention
 from tests.test_assets.test_case import TestCase
 
@@ -409,7 +410,7 @@ def _assert_training_gradients_match(
         )
 
 
-_PPR = EdgeType(_USER, Relation("ppr"), _USER)
+_PPR = EdgeType(_USER, PPR_RELATION, _USER)
 _PPR_RELATION_FEATURE_DIM = 3
 
 
@@ -2336,7 +2337,7 @@ class PackedPprTest(TestCase):
         generator = torch.Generator().manual_seed(1)
         num_items = 30
         data[_ITEM].x = torch.randn(num_items, 8, generator=generator)
-        item_ppr = EdgeType(_USER, Relation("ppr"), _ITEM)
+        item_ppr = EdgeType(_USER, PPR_RELATION, _ITEM)
         sources = torch.randint(1, 12, (200,), generator=generator)
         targets = torch.randint(0, num_items, (200,), generator=generator)
         weights = (torch.rand(200, generator=generator) * 0.9 + 0.1).round(decimals=1)

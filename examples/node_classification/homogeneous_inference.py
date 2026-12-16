@@ -173,7 +173,9 @@ def _inference_process(
     # but a local retry would otherwise leave stale files.
     gcs_utils = GcsUtils()
     gcs_base_uri = GcsUri.join(args.prediction_gcs_path, output_filename)
-    num_files_at_gcs_path = gcs_utils.count_blobs_in_gcs_path(gcs_base_uri)
+    num_files_at_gcs_path = gcs_utils.count_blobs_in_gcs_path(
+        GcsUri(f"{gcs_base_uri.uri}/")
+    )
     if num_files_at_gcs_path > 0:
         logger.warning(
             f"{num_files_at_gcs_path} files already detected at base gcs path. "
