@@ -37,7 +37,10 @@ DecodeResult decodeWholeFrame(const std::vector<uint8_t>& frame, uint64_t maxFra
     }
     const std::vector<uint8_t> payload(frame.begin() + kFrameHeaderBytes, frame.end());
     switch (header.messageType) {
-        case MessageType::Hello:
+        case MessageType::Hello: {
+            HelloMessage out{};
+            return decodeHello(header, payload.data(), payload.size(), out);
+        }
         case MessageType::FeatureHello: {
             HelloMessage out{};
             return decodeHello(header, payload.data(), payload.size(), out);
@@ -59,7 +62,7 @@ DecodeResult decodeWholeFrame(const std::vector<uint8_t>& frame, uint64_t maxFra
             return decodeFeatureRequest(header, payload.data(), payload.size(), out);
         }
         case MessageType::FeatureResponse: {
-            std::vector<FeatureSubResponseEntry> out;
+            std::vector<FeatureSubResponse> out;
             const uint8_t* rows = nullptr;
             return test::decodeFeatureResponse(header, payload.data(), payload.size(), out, rows);
         }
@@ -74,7 +77,7 @@ DecodeResult decodeWholeFrame(const std::vector<uint8_t>& frame, uint64_t maxFra
 }
 
 std::vector<uint8_t> featureResponseFrame(uint64_t requestId,
-                                          const std::vector<FeatureSubResponseEntry>& entries,
+                                          const std::vector<FeatureSubResponse>& entries,
                                           const std::vector<uint8_t>& rows) {
     std::vector<uint8_t> frame(featureResponseFrameBytes(entries.size(), rows.size()), /*value=*/0xEE);
     writeFeatureResponseHead(frame.data(), frame.size(), requestId, entries); // must overwrite the padding with zeros
@@ -173,7 +176,7 @@ std::vector<RoundTripCase> makeRoundTripCases() {
                          }
                      }});
     // Rows of 3 and 5 bytes, so the frame needs padding; a failed and a zero-width sub-response.
-    const std::vector<FeatureSubResponseEntry> entries = {
+    const std::vector<FeatureSubResponse> entries = {
         {/*subRequestId=*/21, /*status=*/0, kFeatureStoreRaw, /*rowCount=*/2, /*rowBytes=*/3},
         {/*subRequestId=*/22, /*status=*/4, kFeatureStoreRaw, /*rowCount=*/0, /*rowBytes=*/0},
         {/*subRequestId=*/23, /*status=*/0, kFeatureStorePacked, /*rowCount=*/1, /*rowBytes=*/5},
@@ -186,7 +189,7 @@ std::vector<RoundTripCase> makeRoundTripCases() {
          MessageType::FeatureResponse,
          4,
          [entries, rows](const FrameHeader& header, const uint8_t* payload, size_t size) {
-             std::vector<FeatureSubResponseEntry> decoded;
+             std::vector<FeatureSubResponse> decoded;
              const uint8_t* decodedRows = nullptr;
              ASSERT_EQ(test::decodeFeatureResponse(header, payload, size, decoded, decodedRows).status,
                        DecodeStatus::Ok);
@@ -231,17 +234,18 @@ std::vector<RoundTripCase> makeRoundTripCases() {
                          EXPECT_EQ(decoded.maxFrameBytes, 1ULL << 31);
                      }});
     for (const std::string text : {"", "x", "lookup failed: 12345"}) {
-        cases.push_back({"Error:" + text,
-                         encodeError(ErrorMessage{/*requestId=*/31, kErrorCodeLookupFailed, text}),
-                         MessageType::Error,
-                         0,
-                         [text](const FrameHeader& header, const uint8_t* payload, size_t size) {
-                             ErrorMessage decoded{};
-                             ASSERT_EQ(decodeError(header, payload, size, decoded).status, DecodeStatus::Ok);
-                             EXPECT_EQ(decoded.requestId, 31u);
-                             EXPECT_EQ(decoded.errorCode, kErrorCodeLookupFailed);
-                             EXPECT_EQ(decoded.message, text);
-                         }});
+        cases.push_back(
+            {"Error:" + text,
+             encodeError(ErrorMessage{/*requestId=*/31, static_cast<uint32_t>(ErrorCode::LookupFailed), text}),
+             MessageType::Error,
+             0,
+             [text](const FrameHeader& header, const uint8_t* payload, size_t size) {
+                 ErrorMessage decoded{};
+                 ASSERT_EQ(decodeError(header, payload, size, decoded).status, DecodeStatus::Ok);
+                 EXPECT_EQ(decoded.requestId, 31u);
+                 EXPECT_EQ(decoded.errorCode, static_cast<uint32_t>(ErrorCode::LookupFailed));
+                 EXPECT_EQ(decoded.message, text);
+             }});
     }
     cases.push_back({"Goodbye", encodeGoodbye(/*requestId=*/5), MessageType::Goodbye, 0, nullptr});
     // The request id each case above was encoded with.
@@ -327,12 +331,12 @@ TEST(WireFormat, BigArraysAreEightByteAlignedAndFeatureRowsPointIntoTheFrame) {
     std::memcpy(actual.data(), frame.data() + countsOffset, frame.size() - countsOffset);
     EXPECT_EQ(actual, expected);
 
-    const std::vector<FeatureSubResponseEntry> entries = {
+    const std::vector<FeatureSubResponse> entries = {
         {/*subRequestId=*/1, /*status=*/0, kFeatureStoreRaw, /*rowCount=*/2, /*rowBytes=*/3}};
     const std::vector<uint8_t> rows = rowBytesOf(6);
     const std::vector<uint8_t> featureFrame = featureResponseFrame(/*requestId=*/1, entries, rows);
     const FrameHeader header = headerOf(featureFrame);
-    std::vector<FeatureSubResponseEntry> decoded;
+    std::vector<FeatureSubResponse> decoded;
     const uint8_t* decodedRows = nullptr;
     ASSERT_EQ(test::decodeFeatureResponse(
                   header, featureFrame.data() + kFrameHeaderBytes, header.payloadBytes, decoded, decodedRows)
@@ -360,6 +364,17 @@ TEST(WireFormat, AnEntryCountOfTwoToTheThirtyTwoMinusOneAllocatesNothingAndIsRej
                   .status,
               DecodeStatus::ProtocolError);
     EXPECT_EQ(featureDecoded.capacity(), 0u);
+}
+
+TEST(WireFormat, AFeatureRequestWithTooManySubRequestsIsRejectedBeforeAnythingIsAllocated) {
+    FrameHeader header{};
+    header.messageType = MessageType::FeatureRequest;
+    header.entryCount = static_cast<uint32_t>(kMaxFeatureSubRequestsPerFrame + 1);
+    header.payloadBytes = 0;
+    std::vector<FeatureSubRequest> decoded;
+    EXPECT_EQ(decodeFeatureRequest(header, /*payload=*/nullptr, /*size=*/0, decoded).status,
+              DecodeStatus::ProtocolError);
+    EXPECT_EQ(decoded.capacity(), 0u);
 }
 
 TEST(WireFormat, MalformedCorpusNeverCrashesOrOverReads) {
