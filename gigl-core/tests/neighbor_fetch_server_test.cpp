@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include "sampling/transport/neighbor_fetch_server.h"
+#include "networking/neighbor_fetch_server.h"
 
 #include <fcntl.h>
 #include <sys/resource.h>
@@ -23,25 +23,25 @@
 #include <vector>
 
 #include "features/feature_lookup.h"
+#include "networking/transport_util.h"
+#include "networking/wire_format.h"
 #include "sampling/neighbor_lookup.h"
-#include "sampling/transport/transport_util.h"
-#include "sampling/transport/wire_format.h"
 #include "transport_test_util.h"
 #include "wire_format_test_corpus.h"
 
-using namespace gigl::transport;
-using gigl::transport::test::decodeFeatureResponse;
-using gigl::transport::test::makeLargeTestFeaturePartition;
-using gigl::transport::test::makeMalformedFrame;
-using gigl::transport::test::makeTestFeaturePartition;
-using gigl::transport::test::makeTestPartition;
-using gigl::transport::test::makeWholeTestFeatureTypes;
-using gigl::transport::test::MalformedFrame;
-using gigl::transport::test::malformedNeighborRequests;
-using gigl::transport::test::TestCsr;
-using gigl::transport::test::testFeatureFingerprint;
-using gigl::transport::test::TestSocket;
-using gigl::transport::test::toServedEdgeTypes;
+using namespace gigl::networking;
+using gigl::networking::test::decodeFeatureResponse;
+using gigl::networking::test::makeLargeTestFeaturePartition;
+using gigl::networking::test::makeMalformedFrame;
+using gigl::networking::test::makeTestFeaturePartition;
+using gigl::networking::test::makeTestPartition;
+using gigl::networking::test::makeWholeTestFeatureTypes;
+using gigl::networking::test::MalformedFrame;
+using gigl::networking::test::malformedNeighborRequests;
+using gigl::networking::test::TestCsr;
+using gigl::networking::test::testFeatureFingerprint;
+using gigl::networking::test::TestSocket;
+using gigl::networking::test::toServedEdgeTypes;
 
 namespace {
 
@@ -140,13 +140,13 @@ void expectSameSubResponse(const NeighborSubResponse& actual, const NeighborSubR
     EXPECT_EQ(actual.edgeIds, expected.edgeIds);
 }
 
-void expectErrorThenClose(TestSocket& socket, uint32_t expectedErrorCode) {
+void expectErrorThenClose(TestSocket& socket, ErrorCode expectedErrorCode) {
     const auto frame = socket.readFrame(kReadTimeout);
     ASSERT_TRUE(frame.has_value());
     ASSERT_EQ(frame->first.messageType, MessageType::Error);
     ErrorMessage error{};
     ASSERT_EQ(decodeError(frame->first, frame->second.data(), frame->second.size(), error).status, DecodeStatus::Ok);
-    EXPECT_EQ(error.errorCode, expectedErrorCode);
+    EXPECT_EQ(error.errorCode, static_cast<uint32_t>(expectedErrorCode));
     EXPECT_TRUE(socket.isClosedByPeer(kReadTimeout));
 }
 
@@ -217,7 +217,7 @@ TEST(NeighborFetchServer, HelloWithAMismatchedFingerprintIsRejected) {
     TestSocket socket(/*host=*/"127.0.0.1", server.port());
     socket.sendBytes(encodeHello(
         /*requestId=*/0, HelloMessage{correctFingerprint() + 1, /*clientPartitionIndex=*/0, /*clientProcessId=*/0}));
-    expectErrorThenClose(socket, kErrorCodeSchemaMismatch);
+    expectErrorThenClose(socket, ErrorCode::SchemaMismatch);
 }
 
 TEST(NeighborFetchServer, MalformedFrameClosesOnlyThatConnection) {
@@ -231,7 +231,7 @@ TEST(NeighborFetchServer, MalformedFrameClosesOnlyThatConnection) {
         TestSocket socketA(/*host=*/"127.0.0.1", server.port());
         sayHello(socketA);
         socketA.sendBytes(makeMalformedFrame(which));
-        expectErrorThenClose(socketA, kErrorCodeProtocol);
+        expectErrorThenClose(socketA, ErrorCode::Protocol);
     }
 
     expectWorkingConnection(socketB);
@@ -445,7 +445,7 @@ void sayFeatureHello(TestSocket& socket, uint64_t maxFrameBytes = NeighborFetchS
 
 struct FeatureReply {
     FrameHeader header;
-    std::vector<FeatureSubResponseEntry> entries;
+    std::vector<FeatureSubResponse> entries;
     std::vector<uint8_t> rows;
 };
 
@@ -469,7 +469,7 @@ std::optional<FeatureReply> readFeatureReply(TestSocket& socket, std::chrono::mi
         return std::nullopt;
     }
     uint64_t rowsBytes = 0;
-    for (const FeatureSubResponseEntry& entry : reply.entries) {
+    for (const FeatureSubResponse& entry : reply.entries) {
         rowsBytes += entry.rowCount * entry.rowBytes;
     }
     reply.rows.assign(rows, rows + rowsBytes);
@@ -525,13 +525,13 @@ std::vector<FeatureSubRequest> threeFeatureSubRequests() {
 }
 
 // An error frame for `requestId` with `errorCode`, then a close if `thenClose`.
-void expectError(TestSocket& socket, uint32_t errorCode, uint64_t requestId, bool thenClose) {
+void expectError(TestSocket& socket, ErrorCode errorCode, uint64_t requestId, bool thenClose) {
     const auto frame = socket.readFrame(kReadTimeout);
     ASSERT_TRUE(frame.has_value());
     ASSERT_EQ(frame->first.messageType, MessageType::Error);
     ErrorMessage error{};
     ASSERT_EQ(decodeError(frame->first, frame->second.data(), frame->second.size(), error).status, DecodeStatus::Ok);
-    EXPECT_EQ(error.errorCode, errorCode);
+    EXPECT_EQ(error.errorCode, static_cast<uint32_t>(errorCode));
     EXPECT_EQ(error.requestId, requestId);
     if (thenClose) {
         EXPECT_TRUE(socket.isClosedByPeer(kReadTimeout));
@@ -617,18 +617,18 @@ TEST(NeighborFetchServer, FeatureRequestOnANeighborConnectionIsAProtocolError) {
     TestSocket socket(/*host=*/"127.0.0.1", server.port());
     sayHello(socket);
     socket.sendBytes(encodeFeatureRequest(/*requestId=*/5, threeFeatureSubRequests()));
-    expectErrorThenClose(socket, kErrorCodeProtocol);
+    expectErrorThenClose(socket, ErrorCode::Protocol);
 }
 
 TEST(NeighborFetchServer, FirstFrameThatIsNotAHelloIsAProtocolError) {
     NeighborFetchServer server(makeConfig());
     TestSocket socket(/*host=*/"127.0.0.1", server.port());
     socket.sendBytes(encodeFeatureRequest(/*requestId=*/1, threeFeatureSubRequests()));
-    expectErrorThenClose(socket, kErrorCodeProtocol);
+    expectErrorThenClose(socket, ErrorCode::Protocol);
 
     TestSocket goodbyeFirst(/*host=*/"127.0.0.1", server.port());
     goodbyeFirst.sendBytes(encodeGoodbye(/*requestId=*/1));
-    expectErrorThenClose(goodbyeFirst, kErrorCodeProtocol);
+    expectErrorThenClose(goodbyeFirst, ErrorCode::Protocol);
 }
 
 TEST(NeighborFetchServer, AFirstFrameThatAnnouncesTooLongAHelloIsRefusedBeforeItsPayloadArrives) {
@@ -660,7 +660,7 @@ TEST(NeighborFetchServer, AFeatureRequestThatDoesNotMatchTheServedTypesIsAProtoc
         TestSocket socket(/*host=*/"127.0.0.1", server.port());
         sayFeatureHello(socket);
         socket.sendBytes(encodeFeatureRequest(/*requestId=*/8, subRequests));
-        expectError(socket, kErrorCodeProtocol, /*requestId=*/8, /*thenClose=*/true);
+        expectError(socket, ErrorCode::Protocol, /*requestId=*/8, /*thenClose=*/true);
     }
 }
 
@@ -673,7 +673,7 @@ TEST(NeighborFetchServer, IdOutsideTheStoreFailsOnlyThatFrame) {
     for (const int64_t badId : {int64_t{12}, int64_t{-1}}) {
         socket.sendBytes(encodeFeatureRequest(
             /*requestId=*/40, {FeatureSubRequest{/*subRequestId=*/1, kNodeType, kRaw, {1, badId}}}));
-        expectError(socket, kErrorCodeLookupFailed, /*requestId=*/40, /*thenClose=*/false);
+        expectError(socket, ErrorCode::LookupFailed, /*requestId=*/40, /*thenClose=*/false);
     }
 
     const std::vector<FeatureSubRequest> subRequests = threeFeatureSubRequests();
@@ -820,7 +820,7 @@ TEST(NeighborFetchServer, AResponseOverTheFrameLimitIsAProtocolErrorAndOneExactl
     TestSocket oneRowOver(/*host=*/"127.0.0.1", server.port());
     sayFeatureHello(oneRowOver, /*maxFrameBytes=*/8192);
     oneRowOver.sendBytes(encodeFeatureRequest(/*requestId=*/2, subRequestsWithRows(/*rows=*/681)));
-    expectError(oneRowOver, kErrorCodeProtocol, /*requestId=*/2, /*thenClose=*/true);
+    expectError(oneRowOver, ErrorCode::Protocol, /*requestId=*/2, /*thenClose=*/true);
 }
 
 TEST(NeighborFetchServer, ConstructorRejectsBadFeatureConfigs) {
@@ -881,7 +881,7 @@ TEST(NeighborFetchServer, AServerWithNoFeatureTypesStillServesNeighbors) {
     EXPECT_EQ(ack->first.messageType, MessageType::HelloAck);
     featureSocket.sendBytes(encodeFeatureRequest(
         /*requestId=*/1, {FeatureSubRequest{/*subRequestId=*/1, /*featureTypeId=*/0, kRaw, {1}}}));
-    expectError(featureSocket, kErrorCodeProtocol, /*requestId=*/1, /*thenClose=*/true);
+    expectError(featureSocket, ErrorCode::Protocol, /*requestId=*/1, /*thenClose=*/true);
 }
 
 TEST(NeighborFetchServer, AHugeAnnouncedPayloadCostsOnlyOneReadChunkAndIsFreedWhenThePeerLeaves) {
@@ -1284,7 +1284,7 @@ TEST(NeighborFetchServer, AMaskOfOnlyAZeroWidthStoreIsAnsweredWithRowsOfNoBytes)
     // The ids of a zero-width store are still checked.
     socket.sendBytes(encodeFeatureRequest(
         /*requestId=*/2, {FeatureSubRequest{/*subRequestId=*/9, kZeroType, kRaw, {1, 12}}}));
-    expectError(socket, kErrorCodeLookupFailed, /*requestId=*/2, /*thenClose=*/false);
+    expectError(socket, ErrorCode::LookupFailed, /*requestId=*/2, /*thenClose=*/false);
 }
 
 TEST(NeighborFetchServer, ASubRequestWithNoIdsIsAnsweredWithNoRowsAloneAndNextToAFullOne) {
@@ -1644,7 +1644,7 @@ TEST(NeighborFetchServer, ARequestOverTheFrameLimitOnAnEstablishedConnectionClos
     const std::vector<uint8_t> tooLarge = repeatedIdRequest(/*requestId=*/9, /*idCount=*/2000);
     ASSERT_GT(tooLarge.size() - kFrameHeaderBytes, kLimitBytes);
     offender.sendBytes(tooLarge);
-    expectErrorThenClose(offender, kErrorCodeProtocol);
+    expectErrorThenClose(offender, ErrorCode::Protocol);
     expectWorkingConnection(healthy);
 }
 

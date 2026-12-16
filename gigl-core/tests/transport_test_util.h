@@ -36,13 +36,13 @@
 #include <utility>
 #include <vector>
 
+#include "networking/feature_types.h"
+#include "networking/neighbor_fetch_server.h"
+#include "networking/partition_routing.h"
+#include "networking/wire_format.h"
 #include "sampling/neighbor_lookup.h"
-#include "sampling/transport/feature_types.h"
-#include "sampling/transport/neighbor_fetch_server.h"
-#include "sampling/transport/partition_routing.h"
-#include "sampling/transport/wire_format.h"
 
-namespace gigl::transport::test {
+namespace gigl::networking::test {
 
 // A blocking client socket. Every read has a timeout; a timeout throws, which fails the test.
 class TestSocket {
@@ -395,4 +395,4 @@ inline uint64_t testFeatureFingerprint(const std::vector<ServedFeatureType>& typ
     return featureSchemaFingerprint(schemasOf(validateFeatureTypes(types)), numPartitions);
 }
 
-} // namespace gigl::transport::test
+} // namespace gigl::networking::test
