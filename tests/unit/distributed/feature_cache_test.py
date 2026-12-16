@@ -11,10 +11,7 @@ from parameterized import parameterized
 
 from gigl.common.data.load_torch_tensors import SerializedGraphMetadata
 from gigl.common.data.loader_types import SerializedTFRecordInfo
-from gigl.distributed.dataset_factory import (
-    _check_num_cached_node_feature_rows,
-    build_dataset,
-)
+from gigl.distributed.dataset_factory import _check_num_cached_node_feature_rows
 from gigl.distributed.dist_dataset import DistDataset
 from gigl.distributed.utils.feature_cache import (
     build_cached_node_features,
@@ -75,20 +72,6 @@ class CheckNumCachedNodeFeatureRowsTest(TestCase):
     ) -> None:
         with self.assertRaises(ValueError):
             _check_num_cached_node_feature_rows(_metadata(heterogeneous), num_rows)
-
-
-class BuildDatasetNeedsAGroupTest(TestCase):
-    def test_the_cache_without_a_process_group_raises_before_the_build(self) -> None:
-        self.assertFalse(dist.is_initialized())
-        with mock.patch("gigl.distributed.dataset_factory.mp.spawn") as spawn:
-            with self.assertRaises(ValueError):
-                build_dataset(
-                    serialized_graph_metadata=_metadata(heterogeneous=False),
-                    sample_edge_direction="in",
-                    num_cached_node_feature_rows=5,
-                )
-        spawn.assert_not_called()
-        self.assertFalse(dist.is_initialized())
 
 
 class OneRankTest(TestCase):

@@ -30,9 +30,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   sampling, and PPR with merging off) send the same request with one edge type, so every remote one-hop lookup uses one
   code path by @mkolodner-sc
 - Add `num_cached_node_feature_rows` to `build_dataset` and `build_storage_dataset` (an int for homogeneous data, or a
-  dict of node type to count), which makes every machine keep a copy of the feature rows of the most-sampled nodes, so
-  samplers read them from local shared memory instead of requesting them from the machine that owns them. Batches are
-  identical with and without it; the rows are on `DistDataset.cached_node_features` by @kmontemayor2-sc
+  dict of node type to count), which makes every machine keep a copy of the feature rows of the most-sampled nodes that
+  other machines own, so samplers read them from local shared memory instead of requesting them from the machine that
+  owns them. Batches are identical with and without it; the rows are on `DistDataset.cached_node_features` by
+  @kmontemayor2-sc
 
 ### Changed
 

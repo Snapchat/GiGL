@@ -386,11 +386,27 @@ class FusedDistFeature(DistFeature):
         Args:
             cached_rows: The rows, shaped like the dataset's node features: one ``CachedFeatureRows`` for homogeneous
                 data, or one per node type.
+
+        Raises:
+            ValueError: If a type has no local store, or its cached rows are not as wide as the rows it serves.
         """
         if isinstance(cached_rows, CachedFeatureRows):
-            self._cached_rows = {None: cached_rows}
+            rows_by_type: dict[Optional[NodeType], CachedFeatureRows] = {
+                None: cached_rows
+            }
         else:
-            self._cached_rows = dict(cached_rows)
+            rows_by_type = dict(cached_rows)
+        stores = self._stores_by_type()
+        for entity_type, rows in rows_by_type.items():
+            if entity_type not in stores:
+                raise ValueError(f"Cached rows of {entity_type} have no local store.")
+            _, row_bytes = stores[entity_type].served_columns()
+            if rows.rows.shape[1] != row_bytes:
+                raise ValueError(
+                    f"Cached rows of {entity_type} are {rows.rows.shape[1]} bytes wide, but the store serves "
+                    f"{row_bytes} bytes."
+                )
+        self._cached_rows = rows_by_type
 
     def _stores_by_type(
         self,

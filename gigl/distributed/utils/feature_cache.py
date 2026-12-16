@@ -1,9 +1,9 @@
-"""Node feature rows that every machine keeps a copy of, built once in the process that calls ``build_dataset``.
+"""Node feature rows that every machine keeps a copy of, built once per machine in the build process of ``build_dataset``.
 
 Each machine holds one partition, so most feature rows a batch needs live on other machines.
 The nodes that the most stored edges pull in as a sampled neighbor are the ones that other machines' batches ask for
 most often.
-Every machine keeps a copy of their rows in shared memory, and the sampler reads them locally
+Every machine keeps a copy of their rows that other machines own in shared memory, and the sampler reads them locally
 (``FusedDistFeature.attach_cached_rows``).
 
 A cached row is the exact served byte row of ``FusedFeatureStore.cpu_get`` for its node, so a batch is the same with and
@@ -79,6 +79,7 @@ def build_cached_node_features(
             raise ValueError("The dataset has no node features to cache.")
         assert not isinstance(features, dict) and not isinstance(packed, dict)
         assert not isinstance(labels, dict) and not isinstance(partition_book, dict)
+        start_time = time.monotonic()
         occurrences = compute_global_neighbor_occurrences(
             graph, dataset.edge_dir, get_total_ids(partition_book)
         )
@@ -88,6 +89,7 @@ def build_cached_node_features(
             partition_book,
             occurrences,
             num_rows,
+            start_time,
         )
     assert isinstance(partition_book, dict)
     features_by_type = features or {}
@@ -108,6 +110,7 @@ def build_cached_node_features(
         if node_type not in features_by_type and node_type not in packed_by_type:
             raise ValueError(f"num_rows names {node_type}, which has no node features.")
         type_book = partition_book[node_type]
+        start_time = time.monotonic()
         occurrences = compute_global_neighbor_occurrences(
             graph, dataset.edge_dir, {node_type: get_total_ids(type_book)}
         )
@@ -118,7 +121,12 @@ def build_cached_node_features(
             labels_by_type.get(node_type),
         )
         cached[node_type] = _build_one(
-            node_type, store, type_book, occurrences[node_type], num_rows[node_type]
+            node_type,
+            store,
+            type_book,
+            occurrences[node_type],
+            num_rows[node_type],
+            start_time,
         )
     return cached
 
@@ -129,28 +137,33 @@ def _build_one(
     partition_book: Union[torch.Tensor, PartitionBook],
     occurrences: torch.Tensor,
     count: int,
+    start_time: float,
 ) -> CachedFeatureRows:
     """Selects the cached ids of one node type, and broadcasts each rank's rows of them to every other rank.
 
     The rows are grouped by owner, so each broadcast fills one contiguous block, which stays fast if the rows spill to
     disk.
+
+    A rank does not keep its own block: the sampler asks the cache only for ids that other ranks own.
+
+    ``start_time`` is when the neighbor counting of this type began, for the log.
     """
-    start_time = time.monotonic()
+    count_seconds = time.monotonic() - start_time
     store.lazy_init_with_ipc_handle()
     num_nodes = occurrences.numel()
     if count == -1:
         count = num_nodes
     # The stable sort keeps equal counts in id order, so ties go to the lower id and every rank selects the same ids.
-    selected = (
-        torch.sort(occurrences, descending=True, stable=True)
-        .indices[:count]
-        .sort()
-        .values
+    sorted_counts, order = torch.sort(occurrences, descending=True, stable=True)
+    selected = order[:count].sort().values
+    kept_counts = sorted_counts[:count]
+    edge_share = int(kept_counts.sum(dtype=torch.int64)) / max(
+        1, int(sorted_counts.sum(dtype=torch.int64))
     )
-    edge_share = int(occurrences[selected].sum(dtype=torch.int64)) / max(
-        1, int(occurrences.sum(dtype=torch.int64))
-    )
-    del occurrences
+    highest_count = int(kept_counts[0])
+    median_count = int(kept_counts[(kept_counts.numel() - 1) // 2])
+    lowest_count = int(kept_counts[-1])
+    del occurrences, sorted_counts, order, kept_counts
     owners = partition_book[selected].to(torch.int64)
     # Stable, so the ids of each owner stay ascending and the keys are sorted.
     by_owner = torch.sort(owners, stable=True).indices
@@ -158,19 +171,35 @@ def _build_one(
     owners = owners[by_owner]
     del by_owner
     world_size = torch.distributed.get_world_size()
+    rank = torch.distributed.get_rank()
     owner_ends = torch.bincount(owners, minlength=world_size).cumsum(0).tolist()
-    keys = allocate_preshared((selected.numel(),), torch.int64, random_access=True)
-    torch.add(selected, owners, alpha=num_nodes, out=keys)
+    own_start = owner_ends[rank - 1] if rank > 0 else 0
+    own_end = owner_ends[rank]
+    num_own = own_end - own_start
+    keys = allocate_preshared(
+        (selected.numel() - num_own,), torch.int64, random_access=True
+    )
+    torch.add(
+        selected[:own_start],
+        owners[:own_start],
+        alpha=num_nodes,
+        out=keys[:own_start],
+    )
+    torch.add(
+        selected[own_end:], owners[own_end:], alpha=num_nodes, out=keys[own_start:]
+    )
     del owners
     _, row_bytes = store.served_columns()
     rows = allocate_preshared(
         (keys.numel(), row_bytes), torch.uint8, random_access=True
     )
-    rank = torch.distributed.get_rank()
     device = get_device_from_process_group()
     chunk_rows = max(1, _EXCHANGE_CHUNK_BYTES // max(1, row_bytes))
+    exchange_start_time = time.monotonic()
     owner_start = 0
     for owner, owner_end in enumerate(owner_ends):
+        # The blocks after this rank's own block move up by its size.
+        row_offset = 0 if owner < rank else -num_own
         for start in range(owner_start, owner_end, chunk_rows):
             end = min(start + chunk_rows, owner_end)
             if owner == rank:
@@ -180,13 +209,17 @@ def _build_one(
                     (end - start, row_bytes), dtype=torch.uint8, device=device
                 )
             torch.distributed.broadcast(chunk, src=owner)
-            rows[start:end] = chunk.cpu()
+            if owner != rank:
+                rows[start + row_offset : end + row_offset] = chunk.cpu()
         owner_start = owner_end
     # allocate_preshared returns a plain tensor below its spill threshold; share those, the others are already shared.
     share_memory(entity=keys)
     share_memory(entity=rows)
+    cache_bytes = keys.numel() * (8 + row_bytes)
     logger.info(
-        f"Cached node features of {name}: {keys.numel():,} rows of {row_bytes} bytes, {edge_share:.1%} of the edges "
-        f"that pull in this type, built in {time.monotonic() - start_time:.1f} s"
+        f"Cached node features of {name}: {keys.numel():,} rows of {row_bytes} bytes ({cache_bytes / 2**20:,.1f} MiB), "
+        f"{edge_share:.1%} of the edges that pull in this type. Neighbor counts of the kept nodes: highest {highest_count:,}, "
+        f"median {median_count:,}, lowest {lowest_count:,}. Counted neighbors in {count_seconds:.1f} s, exchanged rows in "
+        f"{time.monotonic() - exchange_start_time:.1f} s."
     )
     return CachedFeatureRows(keys=keys, rows=rows, num_nodes=num_nodes)

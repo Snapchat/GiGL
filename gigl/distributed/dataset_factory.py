@@ -369,6 +369,7 @@ def _build_dataset_process(
     weight_edge_feat_name: Optional[Union[str, dict[EdgeType, str]]] = None,
     retain_edge_ids: bool = False,
     process_group_timeout: Optional[datetime.timedelta] = None,
+    num_cached_node_feature_rows: Optional[Union[int, dict[NodeType, int]]] = None,
 ) -> None:
     """
     This function is spawned by a single process per machine and is responsible for:
@@ -408,7 +409,9 @@ def _build_dataset_process(
         _ssl_positive_label_percentage (Optional[float]): Percentage of edges to select as self-supervised labels. Must be None if supervised edge labels are provided in advance.
             Slotted for refactor once this functionality is available in the transductive `splitter` directly
         process_group_timeout (Optional[datetime.timedelta]): Timeout for the gloo process group the distributed
-            splitter uses. ``None`` keeps torch's default.
+            splitter and the cached node features use. ``None`` keeps torch's default.
+        num_cached_node_feature_rows (Optional[Union[int, dict[NodeType, int]]]): Nodes whose feature rows every
+            machine keeps a copy of; see ``build_dataset``. ``None`` caches nothing.
     """
 
     # Sets up the worker group and rpc connection. We need to ensure we cleanup by calling shutdown_rpc() after we no longer need the rpc connection.
@@ -434,8 +437,11 @@ def _build_dataset_process(
 
     # TODO (mkolodner-sc): Address this code smell to better determine whether we have a distributed splitter without referencing
     # the protocol derivatives directly.
-    if isinstance(splitter, DistNodeAnchorLinkSplitter) or isinstance(
-        splitter, DistNodeSplitter
+    # The cached node features need the group too.
+    if (
+        isinstance(splitter, DistNodeAnchorLinkSplitter)
+        or isinstance(splitter, DistNodeSplitter)
+        or num_cached_node_feature_rows is not None
     ):
         should_teardown_process_group = True
         torch.distributed.init_process_group(
@@ -458,6 +464,11 @@ def _build_dataset_process(
         weight_edge_feat_name=weight_edge_feat_name,
         retain_edge_ids=retain_edge_ids,
     )
+
+    if num_cached_node_feature_rows is not None:
+        output_dataset.cached_node_features = build_cached_node_features(
+            output_dataset, num_cached_node_feature_rows
+        )
 
     output_dict["dataset"] = output_dataset
 
@@ -592,12 +603,19 @@ def build_dataset(
             which other machines' batches ask for most often; samplers built with node features then read
             these rows from local memory instead of asking their owners. Batches are unchanged.
 
-            Costs, per machine, ``count x (8 + bytes per served row)`` of shared memory (spilled to
-            disk if memory is short), and while the nodes are chosen, about 24 bytes per node of the
-            type.
+            Cache the nodes that batches traverse most often. Cached rows lower the load on the machines
+            that serve features, which raises the throughput of the cluster. We recommend the cache for a
+            node type with few nodes, which batches visit often, so that -1 fits; or for a node type with a
+            small set of very hot nodes, with a count that covers them. The build log gives, per type, the
+            neighbor counts of the kept nodes and the share of edges that they cover.
 
-            Needs a ``torch.distributed`` process group that the caller initialized; a failure on one
-            rank stops the others at that group's timeout. ``None`` (the default) caches nothing.
+            Costs, per machine, up to ``count x (8 + bytes per served row)`` of shared memory (spilled to
+            disk if memory is short); a machine does not keep its own rows. While the nodes are chosen, it
+            costs about 24 bytes per node of the type. With -1 the cache holds the rows of every other
+            machine, so use it only for node types that fit in memory on each machine.
+
+            A failure on one machine stops the others at ``process_group_timeout``. ``None`` (the default)
+            caches nothing.
 
     Node and edge feature columns are losslessly compressed unless the ``GIGL_FEATURE_COMPRESSION`` environment variable is
     ``off`` (case-insensitive). ``on`` compresses: every column that is integral on all ranks (for example
@@ -616,7 +634,7 @@ def build_dataset(
         ValueError: If ``excluded_edge_types`` is set on a homogeneous graph, names an edge type that is
             not in the graph or a supervision or label edge type, or would exclude every edge type; or if
             ``num_cached_node_feature_rows`` names a node type without node features, has a count below 1,
-            does not match the shape of the dataset, or is set without a process group.
+            or does not match the shape of the dataset.
     """
     serialized_graph_metadata, weight_edge_feat_name = _exclude_edge_types(
         serialized_graph_metadata=serialized_graph_metadata,
@@ -644,10 +662,6 @@ def build_dataset(
         )
 
     if num_cached_node_feature_rows is not None:
-        if not torch.distributed.is_initialized():
-            raise ValueError(
-                "num_cached_node_feature_rows needs a torch.distributed process group that the caller initialized."
-            )
         _check_num_cached_node_feature_rows(
             serialized_graph_metadata, num_cached_node_feature_rows
         )
@@ -736,16 +750,11 @@ def build_dataset(
             weight_edge_feat_name,
             retain_edge_ids,
             process_group_timeout,
+            num_cached_node_feature_rows,
         ),
     )
 
     output_dataset: DistDataset = output_dict["dataset"]
-
-    # Built here, in the process that owns the group, because the build subprocesses have ended.
-    if num_cached_node_feature_rows is not None:
-        output_dataset.cached_node_features = build_cached_node_features(
-            output_dataset, num_cached_node_feature_rows
-        )
 
     logger.info(
         f"Dataset Building finished on rank {node_rank} of {node_world_size}, which took {time.time() - dataset_building_start_time:.2f} seconds"

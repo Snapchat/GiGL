@@ -865,6 +865,20 @@ class FusedDistFeatureCachedRowsTest(TestCase):
         self.assertEqual(set(torch.cat(item_requested).tolist()), {5, 7, 10, 11})
         self.assertEqual(len(torch.cat(category_requested)), 8)
 
+    def test_cached_rows_that_do_not_match_the_store_are_rejected(self) -> None:
+        store = self._store(3, 5, 2)
+        feature = self._feature(store)
+        cached_rows = self._cached_rows(store, self._CACHED_IDS)
+        narrow = CachedFeatureRows(
+            keys=cached_rows.keys,
+            rows=cached_rows.rows[:, :-1].contiguous(),
+            num_nodes=cached_rows.num_nodes,
+        )
+        with self.assertRaises(ValueError):
+            feature.attach_cached_rows(narrow)
+        with self.assertRaises(ValueError):
+            feature.attach_cached_rows({"missing": cached_rows})
+
     def test_without_cached_rows_nothing_changes(self) -> None:
         store = self._store(3, 5, 2)
         feature = self._feature(store)

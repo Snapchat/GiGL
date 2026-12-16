@@ -1,7 +1,6 @@
-"""The real ``build_dataset`` with ``num_cached_node_feature_rows``: every rank keeps the owners' served rows."""
+"""The real ``build_dataset`` with ``num_cached_node_feature_rows``: each rank keeps the other rank's served rows."""
 
-import datetime
-import hashlib
+import os
 from typing import Any
 
 import torch
@@ -29,14 +28,15 @@ _NUM_CACHED = 40
 def _build_dataset_worker(
     rank: int, port: int, task_config_uri: str, results: dict
 ) -> None:
-    """Runs the real build_dataset on two ranks with the cache on, and checks this rank's rows against its store."""
-    dist.init_process_group(
-        "gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
-        rank=rank,
-        world_size=2,
-        timeout=datetime.timedelta(seconds=300),
-    )
+    """Runs the real build_dataset on two ranks with the cache on and no caller group.
+
+    Returns this rank's cached rows, and the served rows of every node it owns, for the other rank to check against.
+    """
+    # build_dataset creates its own group from these, as on a cluster.
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = "2"
     gbml_config_pb_wrapper = GbmlConfigPbWrapper.get_gbml_config_pb_wrapper_from_uri(
         gbml_config_uri=UriFactory.create_uri(task_config_uri)
     )
@@ -63,28 +63,26 @@ def _build_dataset_worker(
     )
     store.lazy_init_with_ipc_handle()
     ids = cached.keys % cached.num_nodes
-    owners = cached.keys // cached.num_nodes
-    owned = owners == rank
+    all_ids = torch.arange(cached.num_nodes)
+    owned_ids = all_ids[dataset.node_feat_pb[all_ids].to(torch.int64) == rank]
     outcome: dict[str, Any] = {
+        "owners": (cached.keys // cached.num_nodes).clone(),
         "owners_match_the_partition_book": torch.equal(
-            owners, dataset.node_feat_pb[ids].to(torch.int64)
+            cached.keys // cached.num_nodes, dataset.node_feat_pb[ids].to(torch.int64)
         ),
-        "own_rows_match_the_store": torch.equal(
-            cached.rows[owned], store.cpu_get(ids[owned])
-        ),
-        "owned": int(owned.sum()),
-        "count": cached.keys.numel(),
-        "keys": cached.keys.clone(),
-        "rows_digest": hashlib.sha256(cached.rows.numpy().tobytes()).hexdigest(),
+        "keys_sorted": bool((cached.keys[1:] > cached.keys[:-1]).all()),
+        "ids": ids.clone(),
+        "rows": cached.rows.clone(),
+        "owned_ids": owned_ids,
+        "owned_rows": store.cpu_get(owned_ids),
         "shared": cached.keys.is_shared() and cached.rows.is_shared(),
         "group_alive": dist.is_initialized(),
     }
     results[rank] = outcome
-    dist.destroy_process_group()
 
 
 class BuildDatasetWithFeatureCacheTest(TestCase):
-    def test_every_rank_keeps_the_owners_served_rows(self) -> None:
+    def test_each_rank_keeps_the_other_ranks_served_rows(self) -> None:
         task_config_uri = get_mocked_dataset_artifact_metadata()[
             CORA_USER_DEFINED_NODE_ANCHOR_MOCKED_DATASET_INFO.name
         ].frozen_gbml_config_uri
@@ -96,18 +94,23 @@ class BuildDatasetWithFeatureCacheTest(TestCase):
                 nprocs=2,
             )
             outcomes = dict(results)
-        for outcome in outcomes.values():
+        for rank, outcome in outcomes.items():
+            other = outcomes[1 - rank]
             self.assertTrue(outcome["owners_match_the_partition_book"])
-            self.assertTrue(outcome["own_rows_match_the_store"])
+            self.assertTrue(outcome["keys_sorted"])
             self.assertTrue(outcome["shared"])
-            # The caller created the group, so build_dataset leaves it alive.
-            self.assertTrue(outcome["group_alive"])
-            self.assertEqual(outcome["count"], _NUM_CACHED)
-        self.assertEqual(outcomes[0]["owned"] + outcomes[1]["owned"], _NUM_CACHED)
-        self.assertGreater(min(outcomes[0]["owned"], outcomes[1]["owned"]), 0)
-        # Every rank holds the same ids and the same bytes, so every row equals its owner's served row.
-        self.assertTrue(torch.equal(outcomes[0]["keys"], outcomes[1]["keys"]))
-        self.assertEqual(outcomes[0]["rows_digest"], outcomes[1]["rows_digest"])
+            # build_dataset created the group itself, so it destroyed it.
+            self.assertFalse(outcome["group_alive"])
+            # A rank keeps only rows that the other rank owns.
+            self.assertTrue(bool((outcome["owners"] == 1 - rank).all()))
+            self.assertGreater(outcome["ids"].numel(), 0)
+            position = torch.searchsorted(other["owned_ids"], outcome["ids"])
+            self.assertTrue(torch.equal(other["owned_ids"][position], outcome["ids"]))
+            self.assertTrue(torch.equal(outcome["rows"], other["owned_rows"][position]))
+        # The two ranks keep disjoint parts of one selection.
+        self.assertEqual(
+            outcomes[0]["ids"].numel() + outcomes[1]["ids"].numel(), _NUM_CACHED
+        )
 
 
 if __name__ == "__main__":
