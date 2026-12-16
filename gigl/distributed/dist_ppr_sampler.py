@@ -5,9 +5,6 @@ from dataclasses import dataclass
 from typing import Optional, Union, cast
 
 import torch
-
-# TODO: Once gigl_core has a stable Python interface, re-export PPRForwardPush
-# under a gigl.core namespace rather than importing directly from the C++ extension.
 from gigl_core import (
     NeighborFetchTensors,
     PPRExtractTensors,
@@ -36,7 +33,14 @@ from gigl.distributed.utils.dist_typed_sampler import (
     compute_typed_channel_target_counts,
     parse_typed_channel_ratio_groups,
 )
-from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE, is_label_edge_type
+
+# TODO: Once gigl_core has a stable Python interface, re-export PPRForwardPush
+# under a gigl.core namespace rather than importing directly from the C++ extension.
+from gigl.types.graph import (
+    DEFAULT_HOMOGENEOUS_NODE_TYPE,
+    PPR_RELATION,
+    is_label_edge_type,
+)
 
 logger = Logger()
 
@@ -1056,17 +1060,23 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         edge_type_id_to_cols: dict[int, list[torch.Tensor]] = defaultdict(list)
         edge_type_id_to_edge_ids: dict[int, list[torch.Tensor]] = defaultdict(list)
         cached_owner_masks_by_walk: list[dict[NodeType, torch.Tensor]] = []
+        # One C++ call extracts every state, so the selected-node lookup is built once.
+        all_states: list[PPRForwardPush] = []
+        for walk_states in ppr_cache_states_by_walk:
+            all_states.extend(walk_states)
+        all_extracted_edges = extract_original_edges_from_ppr_caches(
+            all_states,
+            selected_node_ids_by_node_type_id,
+            self.with_edge,
+        )
+        extracted_edges_by_state = iter(all_extracted_edges)
         for walk_states in ppr_cache_states_by_walk:
             cached_owner_masks = {
                 node_type: torch.zeros(node_ids.size(0), dtype=torch.long)
                 for node_type, node_ids in node_dict.items()
             }
-            for channel_index, state in enumerate(walk_states):
-                extracted_edges = extract_original_edges_from_ppr_caches(
-                    [state],
-                    selected_node_ids_by_node_type_id,
-                    self.with_edge,
-                )
+            for channel_index in range(len(walk_states)):
+                extracted_edges = next(extracted_edges_by_state)
                 for edge_type_id, extracted in extracted_edges.items():
                     owner_node_type = self._edge_type_id_to_owner_node_type[
                         edge_type_id
@@ -1287,7 +1297,7 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                 )
 
                 for node_type, flat_ids in node_type_to_flat_ids.items():
-                    ppr_edge_type: EdgeType = (seed_type, "ppr", node_type)
+                    ppr_edge_type: EdgeType = (seed_type, PPR_RELATION, node_type)
                     valid_counts = node_type_to_valid_counts[node_type]
                     ppr_edge_type_to_flat_weights[ppr_edge_type] = (
                         node_type_to_flat_weights[node_type]

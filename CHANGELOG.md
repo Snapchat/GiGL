@@ -36,6 +36,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   instead of glibc malloc, so GLT sampler worker processes return freed memory to the OS rather than growing for the
   whole job. Set `LD_PRELOAD=` (empty) in the container environment to go back to glibc malloc. The Dataflow image is
   unchanged by @kmontemayor2-sc
+- Store the compact CSR row pointers (`indptr`) as int32 when the partition's edge count for an edge type fits, in both
+  the rank-local and the full-range row layout, halving the one array sized by the node-id range. Add
+  `0003-glt-int32-indptr.patch` so the GLT build reads it; samplers it does not cover reject int32 rows with an error.
+  Anything that reads `Topology.indptr` must not assume int64. GiGL's samplers raise `ValueError` when negative sampling
+  or subgraph extraction is requested on int32 row pointers by @mkolodner-sc
 
 ### Fixed
 
@@ -50,6 +55,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Computing degree tensors no longer builds full-size int64 copies of the degrees on the host, and the degree all-reduce
   holds one int64 slice on the process-group device at a time, which lowers peak memory per rank on large graphs.
   Results are unchanged by @mkolodner-sc
+- PPR graph transformer sequences break exact PPR-weight ties by destination node type instead of the batch's edge type
+  insertion order. Within a node type, ties keep the PPR kernel's order (global node id), which was already
+  batch-independent. Forward push splits residual equally, so a seed's hop-1 neighbors of different node types often
+  tie; a seed sampled in an ABLP batch (with its co-seeded positive) and in a node-only batch (as a random negative, or
+  at inference) could get its tied tokens in different slots, which positional encoding then exposes. Sequences without
+  cross-type ties are unchanged. Retrain PPR graph transformer models trained before this change, since their tied
+  tokens move to different slots. (by @mkolodner-sc)
 
 ## [0.4.0] - Nov 19, 2026
 

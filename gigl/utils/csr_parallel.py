@@ -22,18 +22,19 @@ from numba import njit, prange
 
 @no_type_check
 @njit(cache=True, parallel=True)
-def _degrees_kernel(row: np.ndarray, num_rows: int, num_ranges: int) -> np.ndarray:
-    # Equal-width row ranges: there is no indptr yet to balance by.
-    counts = np.zeros(num_rows, dtype=np.int64)
+def _degrees_kernel(row: np.ndarray, out: np.ndarray, num_ranges: int) -> None:
+    # Equal-width row ranges: there is no indptr yet to balance by. Each range zeroes and counts
+    # only its own slice of `out`, so `out` needs no prior initialization.
+    num_rows = out.shape[0]
     per_range = (num_rows + num_ranges - 1) // num_ranges
     for range_index in prange(num_ranges):
         low = range_index * per_range
         high = min(low + per_range, num_rows)
+        out[low:high] = 0
         for edge in range(row.shape[0]):
             row_id = row[edge]
             if low <= row_id < high:
-                counts[row_id] += 1
-    return counts
+                out[row_id] += 1
 
 
 @no_type_check
@@ -100,19 +101,24 @@ def _sort_rows_kernel(
 
 
 def _edge_balanced_row_bounds(indptr: np.ndarray, num_ranges: int) -> np.ndarray:
-    # int64 keys: float keys would make searchsorted copy all of indptr to compare.
-    keys = np.arange(num_ranges + 1, dtype=np.int64) * int(indptr[-1]) // num_ranges
+    # Keys in indptr's dtype: a different dtype (int64 keys against an int32 indptr, or float keys)
+    # makes searchsorted copy all of indptr to compare. Every key is at most indptr[-1], so it fits.
+    keys = (
+        np.arange(num_ranges + 1, dtype=np.int64) * int(indptr[-1]) // num_ranges
+    ).astype(indptr.dtype)
     bounds = np.searchsorted(indptr, keys)
     bounds[0] = 0
     bounds[-1] = indptr.shape[0] - 1
     return np.unique(bounds)
 
 
-def parallel_degrees(row: torch.Tensor, num_rows: int) -> torch.Tensor:
-    """``torch.bincount(row, minlength=num_rows)`` across all cores, as int64."""
-    return torch.from_numpy(
-        _degrees_kernel(row.numpy(), num_rows, numba.get_num_threads())
-    )
+def parallel_degrees(row: torch.Tensor, out: torch.Tensor) -> None:
+    """``torch.bincount(row, minlength=out.numel())`` across all cores, written into ``out``.
+
+    ``out`` may be int32: each count is at most ``row.numel()``, which fits whenever
+    :func:`gigl.utils.csr.select_indptr_dtype` picked int32.
+    """
+    _degrees_kernel(row.numpy(), out.numpy(), numba.get_num_threads())
 
 
 def parallel_scatter(

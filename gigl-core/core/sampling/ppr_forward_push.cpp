@@ -41,16 +41,6 @@ static uint64_t packKey(int32_t nodeId, int32_t edgeTypeId) {
     return (static_cast<uint64_t>(static_cast<uint32_t>(nodeId)) << 32) | static_cast<uint32_t>(edgeTypeId);
 }
 
-static int32_t unpackNodeId(uint64_t key) {
-    return static_cast<int32_t>(static_cast<uint32_t>(key >> 32));
-}
-
-static int32_t unpackEdgeTypeId(uint64_t key) {
-    // Match packKey(): discard the high source-node bits, then interpret the
-    // low 32 bits using the original signed int32_t edge-type representation.
-    return static_cast<int32_t>(static_cast<uint32_t>(key));
-}
-
 // Reads one node's total out-degree from a resolved degree view. Returns 0 when the node type has
 // no degree data, which happens in two cases:
 //   - a destination-only node type, which has no outgoing edge types;
@@ -524,9 +514,21 @@ void PPRForwardPush::pushResiduals(const NeighborFetchMap& fetchedByEtypeId) {
     }
 }
 
-static std::vector<std::unordered_map<int32_t, int64_t>> buildSelectedLocalIdsByNodeType(
+namespace {
+
+// One node type's selected nodes, as used by original-edge extraction.
+struct SelectedNodes {
+    // Global node ID to local HeteroData index. Duplicate IDs keep the first index.
+    ska::flat_hash_map<int32_t, int64_t> localIndexByNodeId;
+    // (global node ID, local index) for each distinct ID, in local-index order.
+    std::vector<std::pair<int32_t, int64_t>> distinctNodes;
+    // Number of local indices, i.e. the size of the selected-node tensor.
+    int64_t numLocalIndices{0};
+};
+
+std::vector<SelectedNodes> buildSelectedNodesByNodeType(
     const std::unordered_map<int32_t, torch::Tensor>& selectedNodeIdsByNodeTypeId, int32_t numNodeTypes) {
-    std::vector<std::unordered_map<int32_t, int64_t>> selectedLocalIdsByNodeType(static_cast<size_t>(numNodeTypes));
+    std::vector<SelectedNodes> selectedNodesByNodeType(static_cast<size_t>(numNodeTypes));
     for (const auto& [nodeTypeId, selectedNodeIds] : selectedNodeIdsByNodeTypeId) {
         TORCH_CHECK(
             nodeTypeId >= 0, "selected node type id ", nodeTypeId, " is negative, which indicates a sampler bug.");
@@ -537,163 +539,177 @@ static std::vector<std::unordered_map<int32_t, int64_t>> buildSelectedLocalIdsBy
                     numNodeTypes,
                     ").");
         TORCH_CHECK(selectedNodeIds.dim() == 1, "selected node ids must be 1D.");
-        auto& selectedLocalIds = selectedLocalIdsByNodeType[static_cast<size_t>(nodeTypeId)];
-        selectedLocalIds.reserve(static_cast<size_t>(selectedNodeIds.size(0)));
+        auto& selectedNodes = selectedNodesByNodeType[static_cast<size_t>(nodeTypeId)];
+        selectedNodes.numLocalIndices = selectedNodeIds.size(0);
+        selectedNodes.localIndexByNodeId.reserve(static_cast<size_t>(selectedNodeIds.size(0)));
+        selectedNodes.distinctNodes.reserve(static_cast<size_t>(selectedNodeIds.size(0)));
         auto selectedNodeIdsAccessor = selectedNodeIds.accessor<int64_t, 1>();
         for (int64_t localNodeIndex = 0; localNodeIndex < selectedNodeIds.size(0); ++localNodeIndex) {
-            selectedLocalIds.emplace(static_cast<int32_t>(selectedNodeIdsAccessor[localNodeIndex]), localNodeIndex);
+            auto nodeId = static_cast<int32_t>(selectedNodeIdsAccessor[localNodeIndex]);
+            if (selectedNodes.localIndexByNodeId.emplace(nodeId, localNodeIndex).second) {
+                selectedNodes.distinctNodes.emplace_back(nodeId, localNodeIndex);
+            }
         }
     }
-    return selectedLocalIdsByNodeType;
+    return selectedNodesByNodeType;
 }
 
-OriginalEdgeExtractResult extractOriginalEdgesFromPPRCaches(
+// Wraps a vector's heap buffer as an int64 tensor without copying. The tensor owns the vector.
+// TODO: Make this generic over the element type, move it above its first user, and use it for
+// the other returned tensors in this file, which copy through torch::tensor(vector) today.
+torch::Tensor tensorFromVector(std::vector<int64_t>&& values) {
+    auto* const owner = new std::vector<int64_t>(std::move(values));
+    return torch::from_blob(
+        owner->data(),
+        {static_cast<int64_t>(owner->size())},
+        [owner](void*) { delete owner; },
+        torch::TensorOptions().dtype(torch::kLong));
+}
+
+struct EdgeTypeBuffers {
+    std::vector<int64_t> rows;
+    std::vector<int64_t> cols;
+    std::vector<int64_t> edgeIds;
+};
+
+} // namespace
+
+std::vector<OriginalEdgeExtractResult> extractOriginalEdgesFromPPRCaches(
     const std::vector<const PPRForwardPush*>& states,
     const std::unordered_map<int32_t, torch::Tensor>& selectedNodeIdsByNodeTypeId,
     bool includeEdgeIds) {
     TORCH_CHECK(!states.empty(), "extractOriginalEdgesFromPPRCaches requires at least one PPR state.");
 
-    // All states are expected to come from the same sampler invocation. Typed
-    // PPR creates one state per traversal channel, so verify that those channels
-    // agree on the compact node/edge-type IDs before merging their caches.
-    const auto* const firstState = states.front();
-    TORCH_CHECK(firstState != nullptr, "extractOriginalEdgesFromPPRCaches received a null first PPR state.");
-    int32_t numNodeTypes = firstState->_numNodeTypes;
-    const auto& edgeTypeToDestinationNodeTypeId = firstState->_edgeTypeToDstNtypeId;
-
-    for (size_t stateIndex = 0; stateIndex < states.size(); ++stateIndex) {
-        const auto* const state = states[stateIndex];
-        TORCH_CHECK(
-            state != nullptr, "extractOriginalEdgesFromPPRCaches received a null PPR state at index ", stateIndex, ".");
-        TORCH_CHECK(state->_numNodeTypes == numNodeTypes,
+    // All states are expected to come from the same sampler invocation, so verify that they
+    // agree on the compact node/edge-type IDs. This runs once per call over the batch's few
+    // states, so it is not on the hot path.
+    TORCH_CHECK(states.front() != nullptr, "extractOriginalEdgesFromPPRCaches received a null PPR state.");
+    const PPRForwardPush& firstState = *states.front();
+    for (const auto* const state : states) {
+        TORCH_CHECK(state != nullptr, "extractOriginalEdgesFromPPRCaches received a null PPR state.");
+        TORCH_CHECK(state->_numNodeTypes == firstState._numNodeTypes,
                     "All PPR states must share the same node type schema for original-edge extraction. Expected ",
-                    numNodeTypes,
-                    " node types from state 0, received ",
+                    firstState._numNodeTypes,
+                    " node types from the first state, received ",
                     state->_numNodeTypes,
-                    " from state ",
-                    stateIndex,
                     ".");
-        TORCH_CHECK(state->_edgeTypeToDstNtypeId == edgeTypeToDestinationNodeTypeId,
-                    "All PPR states must share the same edge destination-type schema for original-edge extraction. "
-                    "State ",
-                    stateIndex,
-                    " differs from state 0.");
+        TORCH_CHECK(state->_edgeTypeToDstNtypeId == firstState._edgeTypeToDstNtypeId,
+                    "All PPR states must share the same edge destination-type schema for original-edge "
+                    "extraction.");
     }
+    const int32_t numNodeTypes = firstState._numNodeTypes;
+    const auto& edgeTypeToDestinationNodeTypeId = firstState._edgeTypeToDstNtypeId;
+    const auto numEdgeTypes = static_cast<int32_t>(edgeTypeToDestinationNodeTypeId.size());
 
     // Convert each selected global node ID to its local HeteroData index. The
     // output rows/cols are local indices, while the cache stores global IDs.
-    auto selectedLocalIdsByNodeType = buildSelectedLocalIdsByNodeType(selectedNodeIdsByNodeTypeId, numNodeTypes);
+    // This is built once and shared by every state.
+    const auto selectedNodesByNodeType = buildSelectedNodesByNodeType(selectedNodeIdsByNodeTypeId, numNodeTypes);
 
-    std::unordered_map<int32_t, std::vector<int64_t>> rowsByEdgeType;
-    std::unordered_map<int32_t, std::vector<int64_t>> colsByEdgeType;
-    std::unordered_map<int32_t, std::vector<int64_t>> edgeIdsByEdgeType;
-    std::unordered_set<OriginalEdgeDedupeKey, OriginalEdgeDedupeKeyHash> emittedEdges;
+    // Per destination node type, the id of the last cached row that emitted each destination
+    // local index. A destination was already emitted for the current row exactly when its stamp
+    // equals the current row's id. Row ids start at 1, so 0 means "never emitted", and they keep
+    // increasing across states, so a stamp from an earlier state never matches.
+    std::vector<std::vector<uint64_t>> lastEmittedRowIdByNodeType(static_cast<size_t>(numNodeTypes));
+    for (size_t nodeTypeId = 0; nodeTypeId < lastEmittedRowIdByNodeType.size(); ++nodeTypeId) {
+        lastEmittedRowIdByNodeType[nodeTypeId].assign(
+            static_cast<size_t>(selectedNodesByNodeType[nodeTypeId].numLocalIndices), 0);
+    }
+    uint64_t currentRowId = 0;
 
+    std::vector<OriginalEdgeExtractResult> results;
+    results.reserve(states.size());
     for (const auto* const state : states) {
-        for (const auto& [cacheKey, cachedNeighbors] : state->_neighborCache) {
-            // The cache is keyed by (source node, edge type). Reconstruct the
-            // source and destination node types so we can filter against the
-            // selected node set for each endpoint type.
-            int32_t sourceNodeId = unpackNodeId(cacheKey);
-            int32_t edgeTypeId = unpackEdgeTypeId(cacheKey);
-            const auto& stateEdgeTypeToSourceNodeTypeId = state->_edgeTypeToSrcNtypeId;
-            if (edgeTypeId < 0) {
-                TORCH_CHECK(
-                    false, "Cached edge type id ", edgeTypeId, " is out of range for original-edge extraction.");
-            }
-            if (edgeTypeId >= static_cast<int32_t>(stateEdgeTypeToSourceNodeTypeId.size())) {
-                TORCH_CHECK(
-                    false, "Cached edge type id ", edgeTypeId, " is out of range for original-edge extraction.");
-            }
-
-            int32_t sourceNodeTypeId = stateEdgeTypeToSourceNodeTypeId[static_cast<size_t>(edgeTypeId)];
-            int32_t destinationNodeTypeId = edgeTypeToDestinationNodeTypeId[static_cast<size_t>(edgeTypeId)];
-            TORCH_CHECK(sourceNodeTypeId >= 0,
-                        "Cached edge type id ",
-                        edgeTypeId,
-                        " has no source node type for original-edge extraction.");
-            const auto& selectedSourceLocalIds = selectedLocalIdsByNodeType[static_cast<size_t>(sourceNodeTypeId)];
-            const auto& selectedDestinationLocalIds =
-                selectedLocalIdsByNodeType[static_cast<size_t>(destinationNodeTypeId)];
-
-            auto sourceLocalIter = selectedSourceLocalIds.find(sourceNodeId);
-            if (sourceLocalIter == selectedSourceLocalIds.end() || selectedDestinationLocalIds.empty()) {
-                // Preserve only edges whose endpoints are both in the final
-                // PPR-selected node set. A cached row for an unselected source
-                // can still exist because it was expanded before top-k pruning.
+        // Iterating the selected source nodes and probing the cache for each (node, edge type) is
+        // much cheaper than scanning the whole cache: PPR can cache many more rows than survive
+        // top-k selection. Within an edge type, output is ordered by source local index, then by
+        // neighbor order in the cached row.
+        std::unordered_map<int32_t, EdgeTypeBuffers> buffersByEdgeType;
+        for (int32_t edgeTypeId = 0; edgeTypeId < numEdgeTypes; ++edgeTypeId) {
+            // Typed channels each traverse their own edge types, and a state records -1 for an
+            // edge type it does not traverse, so it has no cached rows for it.
+            const int32_t sourceNodeTypeId = state->_edgeTypeToSrcNtypeId[static_cast<size_t>(edgeTypeId)];
+            if (sourceNodeTypeId < 0) {
                 continue;
             }
-
-            const std::vector<int64_t>* cachedEdgeIds = nullptr;
-            if (includeEdgeIds) {
-                // Edge IDs are optional cache payload. If the Python caller
-                // asks us to preserve them, every cached neighbor in this row
-                // must have the corresponding edge ID.
-                TORCH_CHECK(cachedNeighbors.edgeIds.has_value(),
-                            "Original edge ids are required but were not cached for edge type id ",
-                            edgeTypeId,
-                            ".");
-                cachedEdgeIds = &cachedNeighbors.edgeIds.value(); // NOLINT(bugprone-unchecked-optional-access)
-                TORCH_CHECK(cachedEdgeIds->size() == cachedNeighbors.neighborIds.size(),
-                            "Cached edge ids do not align with cached neighbors for edge type id ",
-                            edgeTypeId,
-                            ".");
+            const int32_t destinationNodeTypeId = edgeTypeToDestinationNodeTypeId[static_cast<size_t>(edgeTypeId)];
+            const auto& selectedSources = selectedNodesByNodeType[static_cast<size_t>(sourceNodeTypeId)];
+            const auto& selectedDestinations = selectedNodesByNodeType[static_cast<size_t>(destinationNodeTypeId)];
+            if (selectedSources.distinctNodes.empty() || selectedDestinations.localIndexByNodeId.empty()) {
+                // Preserve only edges whose endpoints are both in the final PPR-selected node set.
+                continue;
             }
+            auto& destinationStamps = lastEmittedRowIdByNodeType[static_cast<size_t>(destinationNodeTypeId)];
 
-            auto& rows = rowsByEdgeType[edgeTypeId];
-            auto& cols = colsByEdgeType[edgeTypeId];
-            for (size_t neighborIndex = 0; neighborIndex < cachedNeighbors.neighborIds.size(); ++neighborIndex) {
-                int32_t destinationNodeId = cachedNeighbors.neighborIds[neighborIndex];
-                auto destinationLocalIter = selectedDestinationLocalIds.find(destinationNodeId);
-                if (destinationLocalIter == selectedDestinationLocalIds.end()) {
-                    // This is the edge-level endpoint filter: the source row was
-                    // fetched, but this particular neighbor may not be part of
-                    // the selected PPR output nodes.
+            // Edge types that emit nothing keep an empty entry, which materialization skips.
+            EdgeTypeBuffers& buffers = buffersByEdgeType[edgeTypeId];
+            for (const auto& [sourceNodeId, sourceLocalIndex] : selectedSources.distinctNodes) {
+                auto cachedRowIter = state->_neighborCache.find(packKey(sourceNodeId, edgeTypeId));
+                if (cachedRowIter == state->_neighborCache.end()) {
                     continue;
                 }
-
-                // Multiple typed PPR states can fetch overlapping adjacency, so
-                // dedupe after endpoint filtering and before appending output.
-                // This keeps distinct fetched neighbors from the same row while
-                // avoiding duplicate emitted edges across states.
-                OriginalEdgeDedupeKey dedupeKey{
-                    edgeTypeId,
-                    sourceNodeId,
-                    destinationNodeId,
-                };
-                if (!emittedEdges.insert(dedupeKey).second) {
-                    continue;
+                const CachedNeighborList& cachedNeighbors = cachedRowIter->second;
+                // Borrowed from the cache row, which outlives this loop body; see pushResiduals for
+                // why this is an optional reference_wrapper.
+                std::optional<std::reference_wrapper<const std::vector<int64_t>>> cachedEdgeIds;
+                if (includeEdgeIds) {
+                    // Edge IDs are optional cache payload, so a caller that asks for them must have
+                    // fetched them. pushResiduals caches each row's edge IDs from the same offsets as
+                    // its neighbors, so the two vectors always have the same size.
+                    TORCH_CHECK(cachedNeighbors.edgeIds.has_value(),
+                                "Original edge ids are required but were not cached for edge type id ",
+                                edgeTypeId,
+                                ".");
+                    cachedEdgeIds =
+                        std::cref(cachedNeighbors.edgeIds.value()); // NOLINT(bugprone-unchecked-optional-access)
                 }
-
-                rows.push_back(sourceLocalIter->second);
-                cols.push_back(destinationLocalIter->second);
-                if (cachedEdgeIds != nullptr) {
-                    edgeIdsByEdgeType[edgeTypeId].push_back(cachedEdgeIds->at(neighborIndex));
+                ++currentRowId;
+                for (size_t neighborIndex = 0; neighborIndex < cachedNeighbors.neighborIds.size(); ++neighborIndex) {
+                    auto destinationIter =
+                        selectedDestinations.localIndexByNodeId.find(cachedNeighbors.neighborIds[neighborIndex]);
+                    if (destinationIter == selectedDestinations.localIndexByNodeId.end()) {
+                        // Edge-level endpoint filter: the source row was cached, but this
+                        // neighbor may not be part of the selected PPR output nodes.
+                        continue;
+                    }
+                    // Dedupe multi-edges on (edge type, source, destination): the first copy in the
+                    // row wins, including its edge ID.
+                    const int64_t destinationLocalIndex = destinationIter->second;
+                    uint64_t& lastEmittedRowId = destinationStamps[static_cast<size_t>(destinationLocalIndex)];
+                    if (lastEmittedRowId == currentRowId) {
+                        continue;
+                    }
+                    lastEmittedRowId = currentRowId;
+                    buffers.rows.push_back(sourceLocalIndex);
+                    buffers.cols.push_back(destinationLocalIndex);
+                    if (cachedEdgeIds) {
+                        buffers.edgeIds.push_back(cachedEdgeIds->get()[neighborIndex]);
+                    }
                 }
             }
         }
-    }
 
-    OriginalEdgeExtractResult result;
-    for (const auto& [edgeTypeId, rows] : rowsByEdgeType) {
-        if (rows.empty()) {
-            continue;
-        }
         // Materialize one tensor bundle per original edge type. These tensors are
         // handed back to Python and then attached through GLT's normal
         // HeteroSamplerOutput row/col/edge channels.
-        const auto& cols = colsByEdgeType.at(edgeTypeId);
-        std::optional<torch::Tensor> edgeIds = std::nullopt;
-        if (includeEdgeIds) {
-            edgeIds = torch::tensor(edgeIdsByEdgeType.at(edgeTypeId), torch::kLong);
+        OriginalEdgeExtractResult result;
+        for (auto& [edgeTypeId, buffers] : buffersByEdgeType) {
+            if (buffers.rows.empty()) {
+                continue;
+            }
+            std::optional<torch::Tensor> edgeIds = std::nullopt;
+            if (includeEdgeIds) {
+                edgeIds = tensorFromVector(std::move(buffers.edgeIds));
+            }
+            result[edgeTypeId] = OriginalEdgeExtractTensors{
+                tensorFromVector(std::move(buffers.rows)),
+                tensorFromVector(std::move(buffers.cols)),
+                std::move(edgeIds),
+            };
         }
-        result[edgeTypeId] = OriginalEdgeExtractTensors{
-            torch::tensor(rows, torch::kLong),
-            torch::tensor(cols, torch::kLong),
-            edgeIds,
-        };
+        results.push_back(std::move(result));
     }
-    return result;
+    return results;
 }
 
 // Helper function for selecting one seed/node-type's finalized PPR rows.
