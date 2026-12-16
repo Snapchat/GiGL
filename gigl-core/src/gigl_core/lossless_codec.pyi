@@ -4,7 +4,7 @@ from typing import Optional, Sequence
 import torch
 
 class Encoding(enum.Enum):
-    """How a group of the packed row stores its columns. Each member name is a ``FeatureCodec`` encoding name."""
+    """How an encoding group of the packed row stores its columns. Each member name is a ``FeatureCodec`` encoding name."""
 
     float32 = 0
     int32 = 1
@@ -27,16 +27,19 @@ def encode(
     features: torch.Tensor,
     out: torch.Tensor,
     out_byte_offset: int,
-    groups: Sequence[tuple[Encoding, int, Sequence[tuple[int, int, int]]]],
+    encoding_groups: Sequence[tuple[Encoding, int, Sequence[tuple[int, int, int]]]],
     remaining_out: Optional[torch.Tensor] = None,
-    remaining_runs: Sequence[tuple[int, int, int]] = (),
+    remaining_column_runs: Sequence[tuple[int, int, int]] = (),
 ) -> None:
     """Writes the packed columns of float32 ``features`` into uint8 ``out`` at ``out_byte_offset``, in one pass.
 
-    ``groups`` is ``FeatureCodec.native_groups``: one ``(encoding, byte offset, runs)`` per group, where a run is
-    ``(first feature column, first position in the group, length)``.
+    ``encoding_groups`` is ``FeatureCodec.native_encoding_groups``: one ``(encoding, byte offset, column runs)`` per
+    encoding group, where a column run is ``(first feature column, first position in the encoding group, length)``.
 
-    When ``remaining_out`` is given, also copies the float32 columns named by ``remaining_runs`` (``column_runs``) into it.
+    The column runs of an encoding group must cover its positions from 0 with no gap or overlap. This is not checked.
+
+    When ``remaining_out`` is given, also copies the float32 columns named by ``remaining_column_runs``
+    (``column_runs``) into it.
 
     Values are not range-checked.
     """

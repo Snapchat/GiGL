@@ -7,7 +7,7 @@ fixed width. Rows are stored in the packed sidecar that feature quantization alr
 host-to-device copy move opaque byte rows unchanged, and ``decode`` rebuilds the float32 columns on
 the consumer's device.
 
-Each column has one encoding, which says how the codec stores that column. ``encode`` raises on a value its column's encoding cannot represent:
+Each column has one encoding, which says how the codec stores that column:
 
 * ``float32``: exact real values. Also the encoding of a column that preprocessing already quantized.
 * ``bfloat16``: real values, lossy. ``from_stats`` never picks it.
@@ -27,47 +27,34 @@ multiple of four bytes so that row strides stay aligned for any row subset.
 
 Which columns are stored as narrow integers is inferred from the data: ``ColumnStats`` scans the columns and
 ``FeatureCodec.from_stats`` picks the narrowest encoding that holds every value of an integral column. A column that is not
-integral, does not fit any integer encoding, or holds a ``-0.0`` stays float32 (``encode`` itself writes ``-0.0`` as ``0``
-in an integer encoding). A codec from ``from_stats`` is therefore lossless and bit-exact for the data it was built from.
+integral, does not fit any integer encoding, or holds a ``-0.0`` stays float32 (an integer encoding would write ``-0.0``
+as ``0``). A codec from ``from_stats`` is therefore lossless and bit-exact for the data it was built from.
 
 ``ColumnStats.from_features`` scans a float32 CPU matrix in one native pass (``gigl_core.lossless_codec.column_stats``,
-parallel over row blocks with ``torch.get_num_threads()`` threads). The compression path writes the packed rows with the
-native ``encode`` kernel; ``FeatureCodec.encode`` and ``decode`` are the torch implementation, and ``decode`` also runs
-on a GPU.
+parallel over row blocks with ``torch.get_num_threads()`` threads). The packed rows are written by the native ``encode``
+kernel (``gigl_core.lossless_codec.encode``), which ``FeatureCodec.native_encoding_groups`` gives the layout. The kernel
+does not range-check values, so it must only pack data that the codec's statistics cover. ``FeatureCodec.decode`` is
+torch code and also runs on a GPU.
 
 Example:
-    Declare the codec of a node type with five columns: an ``int16`` id, an ``int8`` id, a
-    ``uint8_bias1`` id, an ``int32`` id and a 0/1 ``bit`` column.
+    Pick the codec of a node type from its data: an ``int16`` id, an ``int8`` id, a ``uint8_bias1`` id, an ``int32``
+    id and a 0/1 ``bit`` column.
 
     >>> import torch
-    >>> from gigl.common.utils.feature_quantization.lossless import FeatureCodec
-    >>> codec = FeatureCodec(("int16", "int8", "uint8_bias1", "int32", "bit"))
+    >>> from gigl.common.utils.feature_quantization.lossless import ColumnStats, FeatureCodec
     >>> features = torch.tensor(
     ...     [[300.0, -3.0, -1.0, 100000.0, 1.0], [-2.0, 127.0, 254.0, -7.0, 0.0]]
     ... )
+    >>> codec = FeatureCodec.from_stats(ColumnStats.from_features(features))
+    >>> codec.column_encodings
+    ('int16', 'int8', 'uint8_bias1', 'int32', 'bit')
 
-    In the declared column order the columns need 2, 1, 1, 4 bytes and 1 bit. ``encode`` lays the
-    groups out widest first: ``int32`` 4 bytes, ``int16`` 2, ``int8`` 1, ``uint8_bias1`` 1, then one
-    byte for the ``bit`` group. That is 9 bytes, padded to 12, and each row is stored as ``uint8``.
+    In the column order the columns need 2, 1, 1, 4 bytes and 1 bit. The layout puts the encoding groups widest
+    first: ``int32`` 4 bytes, ``int16`` 2, ``int8`` 1, ``uint8_bias1`` 1, then one byte for the ``bit`` group. That is
+    9 bytes, padded to 12, and each row is stored as ``uint8``.
 
-    >>> rows = codec.encode(features)
-    >>> rows.dtype, tuple(rows.shape)
-    (torch.uint8, (2, 12))
-
-    ``decode`` returns float32 columns equal to the input.
-
-    >>> decoded = codec.decode(rows)
-    >>> decoded.dtype
-    torch.float32
-    >>> bool(torch.equal(decoded, features))
-    True
-
-    A value outside a column's range is rejected instead of silently wrapping.
-
-    >>> codec.encode(torch.tensor([[0.0, 128.0, 0.0, 0.0, 0.0]]))
-    Traceback (most recent call last):
-        ...
-    ValueError: Column 1 holds a value that is not an integer in [-128, 127] (encoding int8); the packed layout cannot represent it
+    >>> codec.row_bytes
+    12
 """
 
 from dataclasses import dataclass
@@ -99,7 +86,6 @@ _ENCODINGS: Final[dict[str, _ColumnEncoding]] = {
     # Eight columns per byte; ``dtype`` is the type of one packed byte.
     "bit": _ColumnEncoding(torch.uint8, 0, (0, 1)),
 }
-_DENSE_ENCODINGS: Final[tuple[str, ...]] = ("float32", "bfloat16")
 # Widest first (dict order), so each group's byte offset is a multiple of its element size.
 _ENCODING_ORDER: Final[tuple[str, ...]] = tuple(_ENCODINGS)
 # Narrowest first, so the first encoding that holds a range is the cheapest.
@@ -111,15 +97,6 @@ _INTEGER_ENCODINGS_NARROWEST_FIRST: Final[tuple[str, ...]] = (
     "int16",
     "int32",
 )
-# A chunk and its temporaries should fit in CPU cache. A 65536-row chunk of a 512-column float32
-# matrix is 128 MiB, which made every scan step stream through main memory; a sweep showed
-# about 2x faster scans at 1 thread with chunks of this size.
-_CHUNK_BYTES: Final[int] = 8 << 20
-
-
-def chunk_rows(num_columns: int, element_size: int) -> int:
-    """Rows per chunk so that one chunk of the input is about ``_CHUNK_BYTES``."""
-    return max(1, _CHUNK_BYTES // max(1, num_columns * element_size))
 
 
 def narrowest_integer_encoding(low: float, high: float) -> Optional[str]:
@@ -239,13 +216,13 @@ class ColumnStats:
 
 
 @dataclass(frozen=True)
-class _Group:
+class _EncodingGroup:
     encoding: str
     dtype: torch.dtype
     bias: int
     byte_offset: int
     columns: tuple[int, ...]
-    runs: tuple[_ColumnRun, ...]
+    column_runs: tuple[_ColumnRun, ...]
 
     @property
     def num_bytes(self) -> int:
@@ -305,8 +282,8 @@ class FeatureCodec:
         return len(self.column_encodings)
 
     @cached_property
-    def _groups(self) -> tuple[_Group, ...]:
-        groups: list[_Group] = []
+    def _encoding_groups(self) -> tuple[_EncodingGroup, ...]:
+        groups: list[_EncodingGroup] = []
         offset = 0
         for encoding in _ENCODING_ORDER:
             columns = tuple(
@@ -317,7 +294,7 @@ class FeatureCodec:
             if not columns:
                 continue
             encoding_spec = _ENCODINGS[encoding]
-            group = _Group(
+            group = _EncodingGroup(
                 encoding,
                 encoding_spec.dtype,
                 encoding_spec.bias,
@@ -329,7 +306,7 @@ class FeatureCodec:
             offset += group.num_bytes
         return tuple(groups)
 
-    def native_groups(
+    def native_encoding_groups(
         self, columns: Sequence[int]
     ) -> list[tuple[_native.Encoding, int, tuple[_ColumnRun, ...]]]:
         """The layout as the native encode kernel takes it.
@@ -338,13 +315,14 @@ class FeatureCodec:
             columns: The feature matrix column that every codec column is read from.
 
         Returns:
-            One ``(encoding, byte offset, runs)`` per group, where ``runs`` are the runs of the group's matrix columns.
+            One ``(encoding, byte offset, column runs)`` per encoding group, where the column runs are those of the
+            encoding group's matrix columns.
 
         Raises:
-            ValueError: If a group's encoding has no ``gigl_core.lossless_codec.Encoding`` member (``bfloat16``).
+            ValueError: If an encoding group's encoding has no ``gigl_core.lossless_codec.Encoding`` member (``bfloat16``).
         """
         native: list[tuple[_native.Encoding, int, tuple[_ColumnRun, ...]]] = []
-        for group in self._groups:
+        for group in self._encoding_groups:
             if group.encoding not in _native.Encoding.__members__:
                 raise ValueError(
                     f"The native encode kernel does not support the {group.encoding} encoding"
@@ -362,105 +340,19 @@ class FeatureCodec:
     @cached_property
     def row_bytes(self) -> int:
         """Bytes per packed row, padded up to a multiple of four."""
-        used = sum(group.num_bytes for group in self._groups)
+        used = sum(group.num_bytes for group in self._encoding_groups)
         return (used + 3) // 4 * 4
-
-    def encode(
-        self,
-        features: Float[torch.Tensor, "n _num_columns"],
-        *,
-        validate: bool = True,
-    ) -> UInt8[torch.Tensor, "n {self.row_bytes}"]:
-        """Packs float32 ``[N, D]`` features into ``uint8`` ``[N, row_bytes]`` rows.
-
-        Args:
-            features: The ``[N, D]`` matrix to pack.
-            validate: Whether to check that every id column holds integers its encoding can store.
-                Pass ``False`` only when the statistics this codec was built from cover ``features``, because
-                they already prove that every value fits.
-
-        Raises:
-            ValueError: If the width is not ``D``, if a ``float32`` or ``bfloat16`` column is declared
-                and ``features`` is not float32 (the cast would silently lose precision), or if ``validate``
-                is set and an id column holds a non-integral or out-of-range value (including NaN).
-        """
-        if features.dim() != 2 or features.shape[1] != self.num_columns:
-            raise ValueError(
-                f"Expected features of shape [N, {self.num_columns}], got {tuple(features.shape)}"
-            )
-        if features.dtype != torch.float32 and any(
-            group.encoding in _DENSE_ENCODINGS for group in self._groups
-        ):
-            raise ValueError(
-                f"Dense encodings require float32 features, got {features.dtype}; "
-                "casting would silently lose precision"
-            )
-        out = torch.zeros(
-            features.shape[0], self.row_bytes, dtype=torch.uint8, device=features.device
-        )
-        rows_per_chunk = chunk_rows(features.shape[1], features.element_size())
-        for start in range(0, features.shape[0], rows_per_chunk):
-            chunk = features[start : start + rows_per_chunk]
-            for group in self._groups:
-                index = torch.tensor(
-                    group.columns, dtype=torch.long, device=chunk.device
-                )
-                values = chunk.index_select(1, index)
-                if group.encoding in _DENSE_ENCODINGS:
-                    values = values.to(torch.float32)
-                else:
-                    if validate:
-                        # Check before any narrowing cast so float64 ids are not rounded into range.
-                        self._check_ids(values, group)
-                    if group.bias:
-                        values = values + group.bias
-                if group.encoding == "bit":
-                    stored = self._pack_bits(values)
-                else:
-                    stored = values.to(group.dtype).contiguous().view(torch.uint8)
-                out[
-                    start : start + chunk.shape[0],
-                    group.byte_offset : group.byte_offset + group.num_bytes,
-                ] = stored
-        return out
-
-    @staticmethod
-    def _pack_bits(
-        values: Float[torch.Tensor, "n columns"],
-    ) -> UInt8[torch.Tensor, "n packed_bytes"]:
-        """Packs 0/1 columns eight per byte, column ``j`` in bit ``j % 8`` of byte ``j // 8``."""
-        num_rows, num_columns = values.shape
-        num_bytes = (num_columns + 7) // 8
-        padded = torch.zeros(
-            num_rows, num_bytes * 8, dtype=torch.uint8, device=values.device
-        )
-        padded[:, :num_columns] = values.to(torch.uint8)
-        shifts = torch.arange(8, dtype=torch.uint8, device=values.device)
-        return (padded.view(num_rows, num_bytes, 8) << shifts).sum(
-            dim=-1, dtype=torch.uint8
-        )
 
     @staticmethod
     def _unpack_bits(
         packed: UInt8[torch.Tensor, "n packed_bytes"], num_columns: int
     ) -> Float32[torch.Tensor, "n {num_columns}"]:
-        """Inverse of ``_pack_bits``."""
+        """Unpacks 0/1 columns stored eight per byte, column ``j`` in bit ``j % 8`` of byte ``j // 8``."""
         shifts = torch.arange(8, dtype=torch.uint8, device=packed.device)
         bits = (packed.unsqueeze(-1) >> shifts) & 1
         return bits.reshape(packed.shape[0], packed.shape[1] * 8)[:, :num_columns].to(
             torch.float32
         )
-
-    @staticmethod
-    def _check_ids(values: torch.Tensor, group: _Group) -> None:
-        low, high = _ENCODINGS[group.encoding].value_range
-        ok = (values >= low) & (values <= high) & (values == values.floor())
-        if not bool(ok.all()):
-            bad_column = group.columns[int((~ok).any(dim=0).nonzero()[0])]
-            raise ValueError(
-                f"Column {bad_column} holds a value that is not an integer in [{low}, {high}] "
-                f"(encoding {group.encoding}); the packed layout cannot represent it"
-            )
 
     def decode(
         self, rows: Shaped[torch.Tensor, "n _row_bytes"]
@@ -481,7 +373,7 @@ class FeatureCodec:
         out = torch.empty(
             rows.shape[0], self.num_columns, dtype=torch.float32, device=rows.device
         )
-        for group in self._groups:
+        for group in self._encoding_groups:
             part = rows[:, group.byte_offset : group.byte_offset + group.num_bytes]
             if group.encoding == "bit":
                 part = self._unpack_bits(part, len(group.columns))
@@ -489,7 +381,7 @@ class FeatureCodec:
                 part = part.view(group.dtype).to(torch.float32)
             if group.bias:
                 part = part - group.bias
-            for first_column, first_position, length in group.runs:
+            for first_column, first_position, length in group.column_runs:
                 out[:, first_column : first_column + length] = part[
                     :, first_position : first_position + length
                 ]

@@ -10,7 +10,7 @@
 //   ColumnStats.from_features (lossless.py) -> column_stats -> losslessColumnStats
 //       per-column minimum, maximum, integrality and -0.0 flag, merged over ranks in Python
 //   FeatureCodec.from_stats (lossless.py)
-//       picks each column's encoding and lays the encodings out as groups
+//       picks each column's encoding and lays the encodings out as encoding groups
 //   _compress_lossless_columns (lossless_compression.py) -> encode -> losslessEncode
 //       writes the packed columns and copies the columns that stay float32, in one read of the matrix
 //
@@ -18,15 +18,17 @@
 // -----
 //
 // - Feature column: a column of the input float32 matrix `features` [N, D].
-// - Group: the columns of one encoding, stored side by side in each packed row from the group's byte offset. The
-//   column at position p of a group is element p of the group's array of the encoded type (bit p % 8 of byte p / 8 for
-//   `Bit`). FeatureCodec puts groups in a fixed order and aligns each to its element size.
-// - Run: consecutive feature columns stored at consecutive positions of one group. A group whose feature columns are
-//   4, 5, 6 and 9 has two runs: (column 4, position 0, length 3) and (column 9, position 3, length 1). A long run is a
-//   plain strided loop that vectorizes; a group of many short runs is instead copied column by column through a list
-//   of its feature columns (Group::columns), which costs less than a loop per run.
+// - Encoding group (EncodingGroup, LosslessEncodingGroup): the columns of one encoding, stored side by side in each
+//   packed row from the encoding group's byte offset. The column at position p of an encoding group is element p of
+//   the group's array of the encoded type (bit p % 8 of byte p / 8 for `Bit`). FeatureCodec puts encoding groups in a
+//   fixed order and aligns each to its element size.
+// - Column run (ColumnRun, LosslessColumnRun): consecutive feature columns stored at consecutive positions of one
+//   encoding group. An encoding group whose feature columns are 4, 5, 6 and 9 has two column runs:
+//   (column 4, position 0, length 3) and (column 9, position 3, length 1). A long column run is a plain strided loop
+//   that vectorizes; an encoding group of many short column runs is instead copied column by column through a list of
+//   its feature columns (EncodingGroup::columns), which costs less than a loop per column run.
 // - Remaining columns: the feature columns that stay float32 outside the packed row. The encode copies them into
-//   `remaining_out` as one more float32 group, so the same run logic applies.
+//   `remaining_out` as one more float32 encoding group, so the same column run logic applies.
 // - Row block: a range of rows that one thread handles. Rows are independent, so blocks need no locking; the scan
 //   keeps per-block statistics and merges them at the end.
 //
@@ -57,12 +59,12 @@ enum class LosslessEncoding : int64_t {
     Bit = 6,
 };
 
-// A run: `length` consecutive feature columns, from `firstColumn`, that are stored at consecutive positions of a group,
-// from `firstPosition`. As a tuple: (firstColumn, firstPosition, length).
-using LosslessRun = std::tuple<int64_t, int64_t, int64_t>;
+// A column run: `length` consecutive feature columns, from `firstColumn`, that are stored at consecutive positions of
+// an encoding group, from `firstPosition`. As a tuple: (firstColumn, firstPosition, length).
+using LosslessColumnRun = std::tuple<int64_t, int64_t, int64_t>;
 
-// One encoding group of a packed row: its encoding, its byte offset in the packed row, and its runs.
-using LosslessGroup = std::tuple<LosslessEncoding, int64_t, std::vector<LosslessRun>>;
+// One encoding group of a packed row: its encoding, its byte offset in the packed row, and its column runs.
+using LosslessEncodingGroup = std::tuple<LosslessEncoding, int64_t, std::vector<LosslessColumnRun>>;
 
 // Per-column statistics of a float32 [N, D] matrix (unit column stride): minimum and maximum as float64
 // (NaN when the column holds a NaN), whether every value is a whole number (False for NaN, True for
@@ -70,17 +72,19 @@ using LosslessGroup = std::tuple<LosslessEncoding, int64_t, std::vector<Lossless
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> losslessColumnStats(
     const torch::Tensor& features);
 
-// Writes each group's columns of float32 features [N, D] into the uint8 rows out [N, W] at outByteOffset plus
-// the group's byte offset, and, when remainingOut is given, copies the float32 columns named by remainingRuns
-// into remainingOut [N, R] (a run's positions are columns of remainingOut).
-// The groups must cover the bytes from outByteOffset with no gap or overlap; the bytes after the last group are set
-// to zero. So every byte of out[:, outByteOffset:] is written, and out can come from torch::empty.
+// Writes each encoding group's columns of float32 features [N, D] into the uint8 rows out [N, W] at outByteOffset plus
+// the encoding group's byte offset, and, when remainingOut is given, copies the float32 columns named by
+// remainingColumnRuns into remainingOut [N, R] (a column run's positions are columns of remainingOut).
+// The encoding groups must cover the bytes from outByteOffset with no gap or overlap; the bytes after the last
+// encoding group are set to zero. The column runs of an encoding group must cover its positions from 0 with no gap or
+// overlap; FeatureCodec.native_encoding_groups and column_runs always build them that way, and the kernel does not
+// check it. So every byte of out[:, outByteOffset:] is written, and out can come from torch::empty.
 // Values must already be known to fit their encoding (no range check: an out-of-range value is undefined).
 void losslessEncode(const torch::Tensor& features,
                     const torch::Tensor& out,
                     int64_t outByteOffset,
-                    const std::vector<LosslessGroup>& groups,
+                    const std::vector<LosslessEncodingGroup>& encodingGroups,
                     const std::optional<torch::Tensor>& remainingOut,
-                    const std::vector<LosslessRun>& remainingRuns);
+                    const std::vector<LosslessColumnRun>& remainingColumnRuns);
 
 } // namespace gigl

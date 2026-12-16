@@ -200,19 +200,19 @@ def _compress_lossless_columns(
     if features is not None:
         # One pass over the rows writes both the packed columns and the remaining raw columns. The stats the codec
         # was built from already prove every value fits, so there is no encode-time check.
-        remaining_runs: Sequence[tuple[int, int, int]] = ()
+        remaining_column_runs: Sequence[tuple[int, int, int]] = ()
         if remaining_positions:
             remaining = torch.empty(
                 num_rows, len(remaining_positions), dtype=torch.float32
             )
-            remaining_runs = column_runs(remaining_positions)
+            remaining_column_runs = column_runs(remaining_positions)
         native_lossless_codec.encode(
             features,
             packed,
             new_metadata.lossless_byte_offset,
-            region.native_groups(moved_positions),
+            region.native_encoding_groups(moved_positions),
             remaining,
-            remaining_runs,
+            remaining_column_runs,
         )
     logger.info(
         f"{name}: bytes per row {bytes_before} -> {bytes_after} "

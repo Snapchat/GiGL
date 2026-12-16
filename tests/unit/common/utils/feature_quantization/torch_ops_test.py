@@ -5,6 +5,7 @@ from gigl.common.utils.feature_quantization.lossless import FeatureCodec
 from gigl.common.utils.feature_quantization.numpy_ops import quantize_ndarray
 from gigl.common.utils.feature_quantization.torch_ops import dequantize_torch_tensor
 from gigl.types.graph import FeatureQuantizationMetadata
+from tests.test_assets.lossless_encode import encode_with_native_kernel
 from tests.test_assets.test_case import TestCase
 
 
@@ -271,7 +272,7 @@ class TorchFeatureQuantizationOpsTest(TestCase):
                 torch.nn.functional.pad(
                     quantized, (0, metadata.lossless_byte_offset - quantized.shape[1])
                 ),
-                codec.encode(ids),
+                encode_with_native_kernel(codec, ids),
             ],
             dim=1,
         )
@@ -297,7 +298,7 @@ class TorchFeatureQuantizationOpsTest(TestCase):
             lossless_feature_indices=(0, 1, 2),
             lossless_column_encodings=codec.column_encodings,
         )
-        packed = codec.encode(ids)
+        packed = encode_with_native_kernel(codec, ids)
 
         torch.testing.assert_close(
             dequantize_torch_tensor(packed, metadata=metadata), ids, atol=0, rtol=0

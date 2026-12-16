@@ -28,7 +28,7 @@ class LosslessNativeInputTest(TestCase):
 
     def test_native_layout_refuses_a_bfloat16_column(self) -> None:
         with self.assertRaises(ValueError):
-            FeatureCodec(("int8", "bfloat16")).native_groups([0, 1])
+            FeatureCodec(("int8", "bfloat16")).native_encoding_groups([0, 1])
 
 
 if __name__ == "__main__":

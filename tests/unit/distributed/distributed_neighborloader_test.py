@@ -52,6 +52,7 @@ from tests.test_assets.distributed.utils import (
     assert_tensor_equality,
     create_test_process_group,
 )
+from tests.test_assets.lossless_encode import encode_with_native_kernel
 from tests.test_assets.test_case import TestCase
 
 _POSITIVE_EDGE_TYPE = message_passing_to_positive_label(DEFAULT_HOMOGENEOUS_EDGE_TYPE)
@@ -924,7 +925,7 @@ class DistributedNeighborLoaderTest(TestCase):
                     quantized_region,
                     (0, metadata.lossless_byte_offset - quantized_region.shape[1]),
                 ),
-                lossless_codec.encode(lossless_columns),
+                encode_with_native_kernel(lossless_codec, lossless_columns),
             ],
             dim=1,
         )

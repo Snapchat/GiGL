@@ -185,7 +185,9 @@ class CompressLosslessColumnsTest(TestCase):
         with self.assertRaises(ValueError):
             _compress(
                 features[:, 1:],
-                FeatureCodec(("int8",)).encode(features[:, :1]),
+                torch.zeros(
+                    _NUM_ROWS, FeatureCodec(("int8",)).row_bytes, dtype=torch.uint8
+                ),
                 existing,
             )
         quantized_metadata = FeatureQuantizationMetadata(

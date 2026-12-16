@@ -25,8 +25,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("features"),
           py::arg("out"),
           py::arg("out_byte_offset"),
-          py::arg("groups"),
+          py::arg("encoding_groups"),
           py::arg("remaining_out") = py::none(),
-          py::arg("remaining_runs") = std::vector<gigl::LosslessRun>{},
+          py::arg("remaining_column_runs") = std::vector<gigl::LosslessColumnRun>{},
           py::call_guard<py::gil_scoped_release>());
 }
