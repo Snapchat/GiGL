@@ -18,12 +18,12 @@
 #include <utility>
 #include <vector>
 
-#include "sampling/transport/feature_fetch_client.h"
-#include "sampling/transport/feature_types.h"
-#include "sampling/transport/neighbor_fetch_client.h"
-#include "sampling/transport/neighbor_fetch_server.h"
-#include "sampling/transport/partition_routing.h"
-#include "sampling/transport/wire_format.h"
+#include "networking/feature_fetch_client.h"
+#include "networking/feature_types.h"
+#include "networking/neighbor_fetch_client.h"
+#include "networking/neighbor_fetch_server.h"
+#include "networking/partition_routing.h"
+#include "networking/wire_format.h"
 
 namespace py = pybind11;
 
@@ -48,7 +48,7 @@ uint16_t toPort(int64_t port) {
     return static_cast<uint16_t>(port);
 }
 
-py::object toPythonRows(const gigl::transport::FetchRows& rows) {
+py::object toPythonRows(const gigl::networking::FetchRows& rows) {
     py::object edgeIds = py::none();
     if (rows.edgeIds.has_value()) {
         edgeIds = py::cast(*rows.edgeIds);
@@ -56,14 +56,14 @@ py::object toPythonRows(const gigl::transport::FetchRows& rows) {
     return py::make_tuple(rows.neighbors, rows.counts, edgeIds);
 }
 
-py::object toPythonFeatureRows(const gigl::transport::FeatureRowsOutput& rows) {
+py::object toPythonFeatureRows(const gigl::networking::FeatureRowsOutput& rows) {
     return py::make_tuple(rows.nodeLabels, rows.raw, rows.packed);
 }
 
 } // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    using namespace gigl::transport;
+    using namespace gigl::networking;
 
     m.doc() = "A TCP neighbor fetch server and client: remote one-hop neighbor lookups without the interpreter lock.";
 
