@@ -8,7 +8,7 @@ integer partition books.
 ``group_by_partition`` replaces the per-partition mask loops of two GLT functions, which GiGL copies and edits:
 
 - ``graphlearn_torch.distributed.dist_neighbor_sampler.DistNeighborSampler._sample_one_hop``, copied as
-  ``gigl.distributed.base_sampler.BaseDistNeighborSampler._sample_one_hop``.
+  ``gigl.distributed.base_sampler.BaseDistNeighborSampler._sample_one_hop_multi_etype``.
 - ``graphlearn_torch.distributed.dist_feature.DistFeature._remote_selecting_get``, copied as
   ``gigl.distributed.utils.fused_feature.FusedDistFeature._remote_selecting_get``.
 

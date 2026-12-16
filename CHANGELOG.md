@@ -14,6 +14,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   features, but their adjacency rows are never fetched, so a hub node type can be a one-hop token without becoming a
   bridge between the nodes around it. Seed node types, including ABLP supervision node types, cannot be terminal by
   @mkolodner-sc
+- Add `excluded_edge_types` to `build_dataset`, which leaves heterogeneous edge types out of the dataset: their
+  TFRecords are never read, so they cost no memory, no sampler walks them, and node degrees (including those PPR uses
+  for its requeue threshold) do not count them. Their node types are still loaded. Supervision and label edge types
+  cannot be excluded by @mkolodner-sc
+- `build_dataset` and `build_dataset_from_task_config_uri` take an optional `process_group_timeout`
+  (`datetime.timedelta`) for the gloo process groups dataset building creates. `None` keeps torch's default. RPC
+  timeouts are unaffected by @mkolodner-sc
+- PPR fetch rounds send one RPC per remote partition, carrying every edge type's frontier, instead of one RPC per edge
+  type and partition; about 1.6x faster end to end on graphs with many edge types. `GIGL_PPR_MERGE_EDGE_TYPE_RPCS=off`
+  restores one RPC per edge type. The sampling distribution is unchanged, and neighbors, counts and edge ids are
+  identical when `num_neighbors_per_hop` covers every frontier node's degree; below that, the random draws differ. With
+  the native neighbor lookup on, a request is a TorchScript RPC that runs the C++ lookup once per edge type; with
+  `GIGL_NATIVE_NEIGHBOR_LOOKUP=off` it is a Python callee that delegates to GLT's. Single-edge-type hops (k-hop
+  sampling, and PPR with merging off) send the same request with one edge type, so every remote one-hop lookup uses one
+  code path by @mkolodner-sc
 
 ### Changed
 
@@ -21,6 +36,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   instead of glibc malloc, so GLT sampler worker processes return freed memory to the OS rather than growing for the
   whole job. Set `LD_PRELOAD=` (empty) in the container environment to go back to glibc malloc. The Dataflow image is
   unchanged by @kmontemayor2-sc
+- Store the compact CSR row pointers (`indptr`) as int32 when the partition's edge count for an edge type fits, in both
+  the rank-local and the full-range row layout, halving the one array sized by the node-id range. Add
+  `0003-glt-int32-indptr.patch` so the GLT build reads it; samplers it does not cover reject int32 rows with an error.
+  Anything that reads `Topology.indptr` must not assume int64. GiGL's samplers raise `ValueError` when negative sampling
+  or subgraph extraction is requested on int32 row pointers by @mkolodner-sc
 
 ### Fixed
 
@@ -32,6 +52,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Seeds of the same node type (an anchor and a same-type positive, or the anchors of one batch) share one walk and its
   neighbor cache, so their relation edges and PPR scores can still depend on each other under a binding
   `max_fetch_iterations` by @mkolodner-sc
+- Computing degree tensors no longer builds full-size int64 copies of the degrees on the host, and the degree all-reduce
+  holds one int64 slice on the process-group device at a time, which lowers peak memory per rank on large graphs.
+  Results are unchanged by @mkolodner-sc
+- PPR graph transformer sequences break exact PPR-weight ties by destination node type instead of the batch's edge type
+  insertion order. Within a node type, ties keep the PPR kernel's order (global node id), which was already
+  batch-independent. Forward push splits residual equally, so a seed's hop-1 neighbors of different node types often
+  tie; a seed sampled in an ABLP batch (with its co-seeded positive) and in a node-only batch (as a random negative, or
+  at inference) could get its tied tokens in different slots, which positional encoding then exposes. Sequences without
+  cross-type ties are unchanged. Retrain PPR graph transformer models trained before this change, since their tied
+  tokens move to different slots. (by @mkolodner-sc)
 
 ## [0.4.0] - Nov 19, 2026
 

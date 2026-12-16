@@ -2,7 +2,7 @@ import gc
 from collections import abc
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
-from typing import Literal, Optional, TypeVar, Union, overload
+from typing import Final, Literal, Optional, TypeVar, Union, overload
 
 import torch
 from graphlearn_torch.partition import PartitionBook
@@ -23,6 +23,10 @@ DEFAULT_HOMOGENEOUS_EDGE_TYPE = EdgeType(
     relation=Relation("to"),
     dst_node_type=DEFAULT_HOMOGENEOUS_NODE_TYPE,
 )
+
+# The relation of the edges a PPR sampler emits, ``(seed_type, PPR_RELATION, neighbor_type)``: one edge per seed and
+# PPR-selected neighbor, carrying the PPR weight. The graph transformer reads its PPR sequences from these edges.
+PPR_RELATION: Final[Relation] = Relation("ppr")
 
 _POSITIVE_LABEL_TAG = "_gigl_positive"
 _NEGATIVE_LABEL_TAG = "_gigl_negative"
@@ -693,3 +697,33 @@ def reverse_edge_type(edge_type: _EdgeType) -> _EdgeType:
             edge_type[1],
             edge_type[0],
         )  # ty: ignore[invalid-return-type]
+
+
+def entity_type_key(entity_type: Union[str, tuple[str, str, str]]) -> str:
+    """An unambiguous string key of a node or edge type: each name prefixed by its length.
+
+    A length prefix keeps two different types from sharing a key, whatever characters their names contain.
+
+    Every key contains ``:``, so a key without one cannot equal any type's key.
+
+    Example:
+        >>> entity_type_key("user")
+        '4:user'
+        >>> entity_type_key(("user", "to", "story"))
+        '4:user2:to5:story'
+        >>> entity_type_key(("a-b", "c", "d")) == entity_type_key(("a", "b-c", "d"))
+        False
+
+    Args:
+        entity_type (Union[str, tuple[str, str, str]]): A node type, or an edge type as a GiGL ``EdgeType`` or a
+            plain tuple.
+
+    Returns:
+        str: The key.
+    """
+    names: list[str] = []
+    if isinstance(entity_type, str):
+        names.append(entity_type)
+    else:
+        names.extend(entity_type)
+    return "".join(f"{len(name)}:{name}" for name in names)
