@@ -34,6 +34,8 @@ struct ServedFeatureType {
 
 struct ValidatedFeatureType {
     std::string key;
+    // Indexed by store index: 0 node labels, 1 raw, 2 packed. The bit of a store in a wire storeMask is
+    // featureStoreBit(index) (wire_format.h).
     std::array<std::optional<gigl::RegisteredFeatureColumns>, kFeatureStoreCount> stores;
     std::array<int64_t, kFeatureStoreCount> columns;             // values.size(1), 0 when absent
     std::array<c10::ScalarType, kFeatureStoreCount> scalarTypes; // values dtype, kByte when absent

@@ -22,8 +22,8 @@ public:
     // Throws std::invalid_argument for any other tensor.
     static PartitionBookView fromTensor(torch::Tensor nodeToPartition);
 
-    // upperBounds[p] is the exclusive upper node id of partition p. Must be non-empty, strictly increasing and start
-    // above 0. Throws std::invalid_argument otherwise.
+    // upperBounds[p] is the exclusive upper node id of partition p. Must be non-empty, non-decreasing and start at 0 or
+    // above (equal adjacent bounds make an empty partition). Throws std::invalid_argument otherwise.
     static PartitionBookView fromRangeBounds(std::vector<int64_t> upperBounds);
 
     // Tensor book: table[id]. Range book: index of the first bound greater than id.

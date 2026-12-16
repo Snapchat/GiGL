@@ -91,7 +91,7 @@ int64_t wireRowBytes(const ValidatedFeatureType& type, uint32_t storeMask) {
     }
     int64_t total = 0;
     for (int32_t storeIndex = 0; storeIndex < kFeatureStoreCount; ++storeIndex) {
-        if ((storeMask & (1U << storeIndex)) == 0) {
+        if ((storeMask & featureStoreBit(static_cast<size_t>(storeIndex))) == 0) {
             continue;
         }
         const std::optional<gigl::RegisteredFeatureColumns>& store = type.stores[storeIndex];
