@@ -580,16 +580,16 @@ class GbmlConfigPbWrapper:
 
         Reads the ``data_preprocessor_hashed_node_enumeration`` feature flag.
 
-        The flag defaults to True. If False, node ids are enumerated in the sorted order of the original ids.
+        The flag defaults to False, so node ids are enumerated in the sorted order of the original ids.
 
         Returns:
-            bool: True if the flag is absent or true, False if the flag is false. Case is ignored.
+            bool: True if the flag is true, False if the flag is absent or false. Case is ignored.
 
         Raises:
             ValueError: If the flag is not a boolean spelling that ``str_to_bool`` accepts.
         """
         return str_to_bool(
             dict(self.gbml_config_pb.feature_flags).get(
-                DATA_PREPROCESSOR_HASHED_NODE_ENUMERATION_FLAG, "True"
+                DATA_PREPROCESSOR_HASHED_NODE_ENUMERATION_FLAG, "False"
             )
         )

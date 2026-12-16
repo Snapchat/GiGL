@@ -13,8 +13,8 @@ def _wrapper_with_feature_flags(feature_flags: dict[str, str]) -> GbmlConfigPbWr
 
 
 class ShouldUseHashedNodeEnumerationTest(TestCase):
-    def test_defaults_to_on_when_flag_absent(self) -> None:
-        self.assertTrue(
+    def test_defaults_to_off_when_flag_absent(self) -> None:
+        self.assertFalse(
             _wrapper_with_feature_flags({}).should_use_hashed_node_enumeration
         )
 

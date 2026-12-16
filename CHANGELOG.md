@@ -22,13 +22,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `GIGL_NATIVE_NEIGHBOR_LOOKUP=off` it is a Python callee that delegates to GLT's. Single-edge-type hops (k-hop
   sampling, and PPR with merging off) send the same request with one edge type, so every remote one-hop lookup uses one
   code path by @mkolodner-sc
+- Add the `data_preprocessor_hashed_node_enumeration` feature flag. When it is `true`, the data preprocessor enumerates
+  node ids in the order of a hash of the original id, so each partition holds a pseudo-random sample of the nodes. It
+  defaults to `false`, which keeps the sorted order of the original ids. Enumerated ids differ between the two orders:
+  retrain models with one learned embedding per node (for example `LightGCN`) when you turn the flag on by
+  @kmontemayor2-sc
 
 ### Changed
-
-- The data preprocessor enumerates node ids in the order of a hash of the original id, so each partition holds a
-  pseudo-random sample of the nodes. Enumerated ids differ from earlier runs: retrain models with one learned embedding
-  per node (for example `LightGCN`), or set the `data_preprocessor_hashed_node_enumeration` feature flag to `false` to
-  keep the sorted order by @kmontemayor2-sc
 
 - The CPU and CUDA images use jemalloc (`LD_PRELOAD` of the distro `libjemalloc2`, `MALLOC_CONF=background_thread:true`)
   instead of glibc malloc, so GLT sampler worker processes return freed memory to the OS rather than growing for the

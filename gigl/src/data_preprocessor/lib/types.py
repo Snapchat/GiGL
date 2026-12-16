@@ -33,7 +33,7 @@ DEFAULT_TF_STRING_DTYPE = tf.string
 DATA_PREPROCESSOR_OUTPUT_FORMAT_FLAG: Final[str] = "data_preprocessor_output_format"
 
 # Task config feature flag that selects the order in which the data preprocessor enumerates node ids.
-# "true" (the default) orders nodes by a hash of the original id; "false" orders them by the original id.
+# "true" orders nodes by a hash of the original id; "false" (the default) orders them by the original id.
 DATA_PREPROCESSOR_HASHED_NODE_ENUMERATION_FLAG: Final[str] = (
     "data_preprocessor_hashed_node_enumeration"
 )

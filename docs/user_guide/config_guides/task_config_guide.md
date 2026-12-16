@@ -85,10 +85,10 @@ For current in-memory subgraph sampling pipelines, the Data Preprocessor output 
 Inferencer, which sample neighborhoods online when the in-memory sampling flag (`featureFlags.should_run_glt_backend`)
 is enabled.
 
-The Data Preprocessor enumerates node ids in the order of a hash of the original id, so each partition holds a
-pseudo-random sample of the nodes. Set `featureFlags.data_preprocessor_hashed_node_enumeration: "false"` to enumerate in
-the sorted order of the original ids. Enumerated ids differ between the two modes, so retrain models with one learned
-embedding per node (for example `LightGCN`) when you change the mode.
+By default, the Data Preprocessor enumerates node ids in the sorted order of the original ids. Set
+`featureFlags.data_preprocessor_hashed_node_enumeration: "true"` to enumerate in the order of a hash of the original id,
+so each partition holds a pseudo-random sample of the nodes. Enumerated ids differ between the two modes, so retrain
+models with one learned embedding per node (for example `LightGCN`) when you change the mode.
 
 If you are maintaining the older tabularized pipeline, the next stages are the legacy
 [Subgraph Sampler](../overview/deprecated_tabularized/subgraph_sampler.md) and

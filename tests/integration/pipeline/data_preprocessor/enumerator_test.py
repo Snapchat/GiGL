@@ -472,7 +472,7 @@ class EnumeratorTest(TestCase):
         applied_task_identifier: str,
         node_data_references: list[BigqueryNodeDataReference],
         edge_data_references: list[BigqueryEdgeDataReference],
-        hashed_node_enumeration: bool = True,
+        hashed_node_enumeration: bool = False,
     ) -> dict[int, str]:
         """Helper method to run enumeration test and validate results.
         Args:
@@ -561,11 +561,12 @@ class EnumeratorTest(TestCase):
         return int_to_orig_node_id_map
 
     def test_full_enumeration(self):
-        """Test that full table enumeration, hashed by default, works correctly for both node and edge data."""
+        """Test that hashed full table enumeration works correctly for both node and edge data."""
         int_to_orig_node_id_map = self._run_enumeration_test_and_validate(
             applied_task_identifier=f"{self.__applied_task_identifier}_full_table_enumeration",
             node_data_references=self.node_data_references,
             edge_data_references=self.edge_data_references,
+            hashed_node_enumeration=True,
         )
         self.assertEqual(
             [int_to_orig_node_id_map[i] for i in range(len(_PERSON_NODES))],
@@ -574,7 +575,7 @@ class EnumeratorTest(TestCase):
         self.assertNotEqual(_PERSON_NODES_IN_HASHED_ORDER, sorted(_PERSON_NODES))
 
     def test_full_enumeration_sorted(self):
-        """Test that disabling hashed enumeration enumerates nodes in the sorted order of their original ids."""
+        """Test that the default, unhashed enumeration enumerates nodes in the sorted order of their original ids."""
         int_to_orig_node_id_map = self._run_enumeration_test_and_validate(
             applied_task_identifier=f"{self.__applied_task_identifier}_sorted_enumeration",
             node_data_references=self.node_data_references,
