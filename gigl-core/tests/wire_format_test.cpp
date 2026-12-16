@@ -9,10 +9,10 @@
 #include <string>
 #include <vector>
 
-#include "sampling/transport/wire_format.h"
+#include "networking/wire_format.h"
 #include "wire_format_test_corpus.h"
 
-namespace gigl::transport {
+namespace gigl::networking {
 namespace {
 
 constexpr uint64_t kMaxFrameBytes = 1ULL << 20;
@@ -463,4 +463,4 @@ TEST(WireFormat, FeatureSchemaFingerprintDependsOnEveryField) {
 }
 
 } // namespace
-} // namespace gigl::transport
+} // namespace gigl::networking

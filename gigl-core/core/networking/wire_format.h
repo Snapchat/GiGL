@@ -25,7 +25,7 @@
 #include <string>
 #include <vector>
 
-namespace gigl::transport {
+namespace gigl::networking {
 
 inline constexpr uint32_t kFrameMagic = 0x31534747; // "GGS1"
 inline constexpr uint16_t kProtocolVersion = 2;
@@ -222,4 +222,4 @@ uint64_t schemaFingerprint(const std::vector<std::string>& edgeTypeKeys,
 // Throws std::invalid_argument unless the types are strictly sorted by key.
 uint64_t featureSchemaFingerprint(const std::vector<FeatureTypeSchema>& types, int32_t numPartitions);
 
-} // namespace gigl::transport
+} // namespace gigl::networking

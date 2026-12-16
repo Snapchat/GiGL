@@ -12,9 +12,9 @@
 #include <utility>
 #include <vector>
 
-#include "sampling/transport/wire_format.h"
+#include "networking/wire_format.h"
 
-namespace gigl::transport::test {
+namespace gigl::networking::test {
 
 enum class MalformedFrame {
     WrongMagic,
@@ -434,4 +434,4 @@ inline DecodeResult decodeFeatureResponse(const FrameHeader& header,
     return result;
 }
 
-} // namespace gigl::transport::test
+} // namespace gigl::networking::test

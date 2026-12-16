@@ -1,4 +1,4 @@
-#include "sampling/transport/wire_format.h"
+#include "networking/wire_format.h"
 
 #include <cstdint>
 #include <cstring>
@@ -7,7 +7,7 @@
 #include <type_traits>
 #include <utility>
 
-namespace gigl::transport {
+namespace gigl::networking {
 namespace {
 
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the wire format is little-endian and copies fields as is");
@@ -718,4 +718,4 @@ uint64_t featureSchemaFingerprint(const std::vector<FeatureTypeSchema>& types, i
     return hash.hash();
 }
 
-} // namespace gigl::transport
+} // namespace gigl::networking
