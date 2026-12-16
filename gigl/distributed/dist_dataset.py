@@ -4,7 +4,7 @@ import gc
 import time
 from collections.abc import Mapping, MutableMapping
 from multiprocessing.reduction import ForkingPickler
-from typing import Literal, Optional, TypeVar, Union, overload
+from typing import TYPE_CHECKING, Literal, Optional, TypeVar, Union, overload
 
 import graphlearn_torch as glt
 import torch
@@ -35,6 +35,9 @@ from gigl.utils.data_splitters import (
     NodeSplitter,
 )
 from gigl.utils.share_memory import share_memory
+
+if TYPE_CHECKING:
+    from gigl_core import neighbor_fetch
 
 logger = Logger()
 
@@ -132,6 +135,7 @@ class DistDataset(glt.distributed.DistDataset):
         edge_weights: Optional[
             Union[torch.Tensor, dict[EdgeType, torch.Tensor]]
         ] = None,
+        native_neighbor_server_address: Optional[tuple[str, int]] = None,
     ) -> None:
         """
         Initializes the fields of the DistDataset class. This function is called upon each serialization of the DistDataset instance.
@@ -164,6 +168,8 @@ class DistDataset(glt.distributed.DistDataset):
                 labels to materialize per anchor node for ABLP label fetching.
             edge_weights: Per-edge sampling weights for this rank's partition.
                 Automatically set during ``build()``; do not pass this manually. (default: ``None``)
+            native_neighbor_server_address (Optional[tuple[str, int]]): Host and port of this machine's native neighbor
+                fetch server, or ``None`` when none runs. Carried by the IPC handle so spawned processes can reach it.
         """
         self._rank: int = rank
         self._world_size: int = world_size
@@ -211,6 +217,24 @@ class DistDataset(glt.distributed.DistDataset):
         self._edge_weights: Optional[
             Union[torch.Tensor, dict[EdgeType, torch.Tensor]]
         ] = edge_weights
+        self._native_neighbor_server_address: Optional[tuple[str, int]] = (
+            native_neighbor_server_address
+        )
+        # The running server, if this process started one. Never part of the IPC handle.
+        self._native_neighbor_server: Optional["neighbor_fetch.NeighborFetchServer"] = (
+            None
+        )
+
+    @property
+    def native_neighbor_server_address(self) -> Optional[tuple[str, int]]:
+        """Host and port of this machine's native neighbor fetch server, or ``None`` when none runs."""
+        return self._native_neighbor_server_address
+
+    @native_neighbor_server_address.setter
+    def native_neighbor_server_address(
+        self, new_address: Optional[tuple[str, int]]
+    ) -> None:
+        self._native_neighbor_server_address = new_address
 
     # TODO (mkolodner-sc): Modify so that we don't need to rely on GLT's base variable naming (i.e. partition_idx, num_partitions) in favor of more clear
     # naming (i.e. rank, world_size).
@@ -1312,6 +1336,7 @@ class DistDataset(glt.distributed.DistDataset):
         Optional[Union[torch.Tensor, dict[NodeType, torch.Tensor]]],
         Optional[int],
         Optional[Union[torch.Tensor, dict[EdgeType, torch.Tensor]]],
+        Optional[tuple[str, int]],
     ]:
         """
         Serializes the member variables of the DistDatasetClass
@@ -1340,6 +1365,7 @@ class DistDataset(glt.distributed.DistDataset):
             Optional[Union[torch.Tensor, dict[NodeType, torch.Tensor]]]: Degree tensors
             Optional[int]: Optional per-anchor label cap for ABLP label fetching
             Optional[Union[torch.Tensor, dict[EdgeType, torch.Tensor]]]: Per-edge sampling weights for this rank's partition
+            Optional[tuple[str, int]]: Host and port of this machine's native neighbor fetch server
         """
         # TODO (mkolodner-sc): Investigate moving share_memory calls to the build() function
 
@@ -1375,6 +1401,7 @@ class DistDataset(glt.distributed.DistDataset):
             self._degree_tensor,  # Additional field unique to DistDataset class
             self._max_labels_per_anchor_node,  # Additional field unique to DistDataset class
             self._edge_weights,  # Additional field unique to DistDataset class
+            self._native_neighbor_server_address,  # Additional field unique to DistDataset class
         )
         return ipc_handle
 
@@ -1712,6 +1739,7 @@ def _rebuild_distributed_dataset(
         Optional[Union[torch.Tensor, dict[NodeType, torch.Tensor]]],  # Degree tensors
         Optional[int],  # Optional per-anchor label cap for ABLP label fetching
         Optional[Union[torch.Tensor, dict[EdgeType, torch.Tensor]]],  # edge_weights
+        Optional[tuple[str, int]],  # native neighbor server address
     ],
 ):
     dataset = DistDataset.from_ipc_handle(ipc_handle)
