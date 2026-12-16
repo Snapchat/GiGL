@@ -12,8 +12,9 @@ import atexit
 import ipaddress
 import os
 import socket
+import threading
 import weakref
-from typing import Optional
+from typing import TYPE_CHECKING, Final, Optional
 
 from gigl.common.logger import Logger
 from gigl.distributed.constants import (
@@ -25,8 +26,22 @@ from gigl.distributed.constants import (
     native_server_write_stall_timeout_seconds,
 )
 from gigl.distributed.dist_dataset import DistDataset
+from gigl.distributed.utils.sampling_stats import sampling_stats_every_n_batches
+
+if TYPE_CHECKING:
+    from gigl_core import neighbor_fetch
 
 logger = Logger()
+
+_COUNTER_LOG_INTERVAL_SECONDS: Final[float] = 60.0
+
+
+def _log_counters_until_stopped(
+    server: "neighbor_fetch.NeighborFetchServer", stop_event: threading.Event
+) -> None:
+    """Logs the server's counters every minute until ``stop_event`` is set."""
+    while not stop_event.wait(_COUNTER_LOG_INTERVAL_SECONDS):
+        logger.info(f"NATIVE_NEIGHBOR_SERVER_STATS {server.take_counters()}")
 
 
 def _stop_in_starting_process(
@@ -62,6 +77,8 @@ def start_native_neighbor_server(
     Keeps the server on the dataset object, not in its IPC handle.
 
     Registers one atexit stop that does nothing in any process other than the starter.
+
+    When sampling stats are on, also logs the server's counters every 60 seconds.
 
     Imports the native extension only when called, so jobs that never start a server never load it.
 
@@ -131,6 +148,15 @@ def start_native_neighbor_server(
     dataset._native_neighbor_server = server
     dataset.native_neighbor_server_address = address
     atexit.register(_stop_in_starting_process, weakref.ref(dataset), os.getpid())
+    if sampling_stats_every_n_batches() > 0:
+        stop_event = threading.Event()
+        dataset._native_neighbor_server_stop_event = stop_event
+        threading.Thread(
+            target=_log_counters_until_stopped,
+            args=(server, stop_event),
+            name="native-neighbor-server-stats",
+            daemon=True,
+        ).start()
     logger.info(
         f"Started the native server (neighbors and features) at {host}:{address[1]}"
     )
@@ -151,6 +177,10 @@ def stop_native_neighbor_server(dataset: DistDataset) -> None:
     server = dataset._native_neighbor_server
     if server is None:
         return
+    stop_event = dataset._native_neighbor_server_stop_event
+    if stop_event is not None:
+        stop_event.set()
     server.stop()
     dataset._native_neighbor_server = None
+    dataset._native_neighbor_server_stop_event = None
     dataset.native_neighbor_server_address = None

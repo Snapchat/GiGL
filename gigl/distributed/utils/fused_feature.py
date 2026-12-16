@@ -11,6 +11,7 @@ of bytes (the node label columns, the float columns reinterpreted as bytes, then
 All stores are CPU stores: GiGL builds every ``Feature`` with ``with_gpu=False``.
 """
 
+import time
 from typing import Final, Iterator, Optional, Union
 
 import torch
@@ -29,6 +30,7 @@ from graphlearn_torch.typing import EdgeType, NodeType
 from graphlearn_torch.utils import ensure_device, get_available_device
 from jaxtyping import Float, Int64, Integer, UInt8
 
+from gigl.distributed.utils.feature_fetch_timings import FeatureFetchTimings
 from gigl.distributed.utils.native_feature_lookup import (
     lookup_remote,
     register_type_rows,
@@ -411,6 +413,7 @@ class FusedDistFeature(DistFeature):
         self,
         ids: Int64[torch.Tensor, "num_ids"],
         input_type: Optional[Union[NodeType, EdgeType]] = None,
+        timings: Optional[FeatureFetchTimings] = None,
     ) -> torch.futures.Future[
         list[
             tuple[
@@ -429,6 +432,8 @@ class FusedDistFeature(DistFeature):
         Args:
             ids: Ids to look up.
             input_type: Node or edge type of the ids for heterogeneous data.
+            timings: If given, receives the issue time, the remote rows and requests, the reply bytes and the time the
+                replies arrived. With ``None`` no clock is read.
 
         Returns:
             A future of one ``(rows, positions)`` pair per remote partition that owns some of ``ids``, in partition
@@ -437,6 +442,9 @@ class FusedDistFeature(DistFeature):
         assert self.rpc_callee_id is not None, (
             "Remote feature lookup is disabled in 'local_only' mode."
         )
+        issue_start = 0.0
+        if timings is not None:
+            issue_start = time.perf_counter()
         _, pb = self._get_local_store(input_type)
         ids = ids.to(pb.device)
         partition_ids: Integer[torch.Tensor, "num_ids"] = pb[ids].cpu()
@@ -461,6 +469,11 @@ class FusedDistFeature(DistFeature):
                 args = (remote_ids.cpu(), input_type)
                 futs.append(rpc_request_async(to_worker, self.rpc_callee_id, args=args))
             indexes.append(remote_index)
+            if timings is not None:
+                timings.add("feat_remote_rows", remote_ids.shape[0])
+                timings.add("feat_requests", 1)
+        if timings is not None:
+            timings.add("feat_issue_ms", (time.perf_counter() - issue_start) * 1e3)
         collect_fut = torch.futures.collect_all(futs)
         res_fut: torch.futures.Future[
             list[
@@ -477,6 +490,13 @@ class FusedDistFeature(DistFeature):
                 result = [
                     (fut.wait(), indexes[i]) for i, fut in enumerate(collect_fut.wait())
                 ]
+                if timings is not None and result:
+                    timings.mark_remote_done(time.perf_counter())
+                    for reply_rows, _reply_positions in result:
+                        timings.add(
+                            "feat_reply_mb",
+                            reply_rows.numel() * reply_rows.element_size() / 2**20,
+                        )
             except Exception as e:
                 # torch types set_exception as taking the result type, not an exception.
                 res_fut.set_exception(e)  # ty: ignore[invalid-argument-type]
@@ -490,6 +510,7 @@ class FusedDistFeature(DistFeature):
         self,
         ids: Int64[torch.Tensor, "num_ids"],
         input_type: Optional[Union[NodeType, EdgeType]] = None,
+        timings: Optional[FeatureFetchTimings] = None,
     ) -> torch.futures.Future[
         tuple[
             Float[torch.Tensor, "num_ids raw_dim"],
@@ -502,14 +523,22 @@ class FusedDistFeature(DistFeature):
         Args:
             ids: Ids to look up.
             input_type: Node or edge type of the ids for heterogeneous data.
+            timings: If given, receives the components of this lookup (see ``FeatureFetchTimings``).
+                With ``None`` no clock is read.
 
         Returns:
             A future of the ``[len(ids), raw_dim]`` raw matrix, the ``[len(ids), packed_dim]`` sidecar rows and the
             ``[len(ids), label_dim]`` node label rows. The sidecar rows are ``None`` if the type has no sidecar and the
             node label rows are ``None`` if it has no labels.
         """
-        remote_future = self._remote_selecting_get(ids, input_type)
+        remote_future = self._remote_selecting_get(ids, input_type, timings)
+        local_start = 0.0
+        if timings is not None:
+            local_start = time.perf_counter()
         local_rows, local_index = self._local_selecting_get(ids, input_type)
+        if timings is not None:
+            timings.add("feat_local_ms", (time.perf_counter() - local_start) * 1e3)
+            timings.add("feat_local_rows", local_index.numel())
         result_future: torch.futures.Future[
             tuple[
                 Float[torch.Tensor, "num_ids raw_dim"],
@@ -520,9 +549,15 @@ class FusedDistFeature(DistFeature):
 
         def on_done(*_: object) -> None:
             try:
-                result = self._stitch_fused(
-                    ids, local_rows, local_index, remote_future.wait()
-                )
+                remotes = remote_future.wait()
+                if timings is None or not remotes:
+                    result = self._stitch_fused(ids, local_rows, local_index, remotes)
+                else:
+                    stitch_start = time.perf_counter()
+                    result = self._stitch_fused(ids, local_rows, local_index, remotes)
+                    timings.add(
+                        "feat_copy_ms", (time.perf_counter() - stitch_start) * 1e3
+                    )
             except Exception as e:
                 # torch types set_exception as taking the result type, not an exception.
                 result_future.set_exception(e)  # ty: ignore[invalid-argument-type]
