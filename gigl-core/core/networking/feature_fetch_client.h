@@ -25,12 +25,12 @@
 #include <string>
 #include <vector>
 
-#include "sampling/transport/feature_types.h"
-#include "sampling/transport/neighbor_fetch_client.h"
-#include "sampling/transport/partition_routing.h"
-#include "sampling/transport/wire_format.h"
+#include "networking/feature_types.h"
+#include "networking/fetch_client_types.h"
+#include "networking/partition_routing.h"
+#include "networking/wire_format.h"
 
-namespace gigl::transport {
+namespace gigl::networking {
 
 struct LocalFeatureType {
     ServedFeatureType served;        // this partition's stores of the type, as the server holds them
@@ -128,4 +128,4 @@ private:
     std::unique_ptr<Impl> _impl;
 };
 
-} // namespace gigl::transport
+} // namespace gigl::networking

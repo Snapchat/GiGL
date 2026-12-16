@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include "sampling/transport/neighbor_fetch_client.h"
+#include "networking/neighbor_fetch_client.h"
 
 #include <netinet/in.h>
 #include <poll.h>
@@ -25,23 +25,23 @@
 #include <utility>
 #include <vector>
 
+#include "networking/neighbor_fetch_server.h"
+#include "networking/wire_format.h"
 #include "sampling/neighbor_lookup.h"
-#include "sampling/transport/neighbor_fetch_server.h"
-#include "sampling/transport/wire_format.h"
 #include "transport_test_util.h"
 
-using namespace gigl::transport;
-using gigl::transport::test::closedLocalPort;
-using gigl::transport::test::DelayedTestServer;
-using gigl::transport::test::makeTestBook;
-using gigl::transport::test::makeTestPartition;
-using gigl::transport::test::makeWholeTestGraph;
-using gigl::transport::test::SilentTestServer;
-using gigl::transport::test::TestCsr;
-using gigl::transport::test::toLocalEdgeTypes;
-using gigl::transport::test::toServedEdgeTypes;
-using gigl::transport::test::test_server_detail::TestConnection;
-using gigl::transport::test::test_server_detail::TestFrameServer;
+using namespace gigl::networking;
+using gigl::networking::test::closedLocalPort;
+using gigl::networking::test::DelayedTestServer;
+using gigl::networking::test::makeTestBook;
+using gigl::networking::test::makeTestPartition;
+using gigl::networking::test::makeWholeTestGraph;
+using gigl::networking::test::SilentTestServer;
+using gigl::networking::test::TestCsr;
+using gigl::networking::test::toLocalEdgeTypes;
+using gigl::networking::test::toServedEdgeTypes;
+using gigl::networking::test::test_server_detail::TestConnection;
+using gigl::networking::test::test_server_detail::TestFrameServer;
 
 namespace {
 
@@ -382,17 +382,17 @@ void doNothing(CounterTotals&) {}
 TEST(NeighborFetchClient, AFailedPeerFailsTheFetchesWaitingOnItAndStaysFailed) {
     {
         SCOPED_TRACE("protocol error");
-        TestFrameServer server([](const std::shared_ptr<TestConnection>& connection,
-                                  const FrameHeader& header,
-                                  std::vector<uint8_t>&) {
-            if (header.messageType == MessageType::Hello) {
-                connection->send(encodeHelloAck(
-                    header.requestId, HelloAckMessage{/*serverPartitionIndex=*/2, /*maxFrameBytes=*/1ULL << 20}));
-                return true;
-            }
-            connection->send(encodeError(ErrorMessage{header.requestId, kErrorCodeProtocol, "test protocol error"}));
-            return false;
-        });
+        TestFrameServer server(
+            [](const std::shared_ptr<TestConnection>& connection, const FrameHeader& header, std::vector<uint8_t>&) {
+                if (header.messageType == MessageType::Hello) {
+                    connection->send(encodeHelloAck(
+                        header.requestId, HelloAckMessage{/*serverPartitionIndex=*/2, /*maxFrameBytes=*/1ULL << 20}));
+                    return true;
+                }
+                connection->send(encodeError(
+                    ErrorMessage{header.requestId, static_cast<uint32_t>(ErrorCode::Protocol), "test protocol error"}));
+                return false;
+            });
         expectPeerFailsAndStaysFailed(server.port(), "test protocol error", doNothing);
     }
     {
@@ -594,8 +594,8 @@ TEST(NeighborFetchClient, LookupFailedErrorFailsOnlyTheFetchesOfItsOwnFrame) {
             return false; // the client's GOODBYE at shutdown
         }
         if (requestsSeen->fetch_add(1) == 0) {
-            connection->send(
-                encodeError(ErrorMessage{header.requestId, kErrorCodeLookupFailed, "test lookup failure"}));
+            connection->send(encodeError(
+                ErrorMessage{header.requestId, static_cast<uint32_t>(ErrorCode::LookupFailed), "test lookup failure"}));
             return true;
         }
         std::vector<NeighborSubRequest> subRequests;
@@ -674,7 +674,7 @@ TEST(NeighborFetchClient, RequestLargerThanTheServersFrameLimitFailsWithoutBreak
         {peerAt(server1->port(), /*partitionIndex=*/1), peerAt(server2->port(), /*partitionIndex=*/2)}));
     std::vector<int64_t> manyIds;
     for (int64_t id = 1; id < 600; id += 3) { // every id of partition 1
-        manyIds.push_back(id % gigl::transport::test::kTestNodeCount);
+        manyIds.push_back(id % gigl::networking::test::kTestNodeCount);
     }
     client.submit(/*token=*/1, idsForEdgeTypeA(manyIds), kRequestedNeighborsPerId);
     const std::vector<FetchCompletion> oversize = waitForCompletions(client, /*expectedCount=*/1);
@@ -935,8 +935,8 @@ TEST(NeighborFetchClient, EveryFetchEndsInExactlyOneCompletionOnEveryPath) {
                  if (header.messageType != MessageType::NeighborRequest) {
                      return false; // the client's GOODBYE at shutdown
                  }
-                 connection->send(
-                     encodeError(ErrorMessage{header.requestId, kErrorCodeLookupFailed, "test lookup failure"}));
+                 connection->send(encodeError(ErrorMessage{
+                     header.requestId, static_cast<uint32_t>(ErrorCode::LookupFailed), "test lookup failure"}));
                  return true;
              });
              NeighborFetchClientConfig config = makeClientConfig(
@@ -1181,7 +1181,7 @@ TEST(NeighborFetchClient, ShutdownEndsTheIoThread) {
 
 namespace {
 
-using gigl::transport::test::ReplyShapingProxy;
+using gigl::networking::test::ReplyShapingProxy;
 
 constexpr size_t kHelloAckFrameBytes = 48;            // the first bytes of every reply stream
 constexpr size_t kClientInputBufferBytes = 64 * 1024; // kInputBufferBytes in fetch_client_base.h
