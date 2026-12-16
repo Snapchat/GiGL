@@ -11,9 +11,9 @@
 #include <vector>
 
 #include "features/feature_lookup.h"
-#include "sampling/transport/wire_format.h"
+#include "networking/wire_format.h"
 
-namespace gigl::transport {
+namespace gigl::networking {
 
 // One store of a node or edge type: its 2-D values and how an id maps to a row of them (exactly one of idToRow and
 // idOffset, as makeFeatureColumns checks). The tensors are referenced, not copied.
@@ -32,11 +32,10 @@ struct ServedFeatureType {
     std::optional<FeatureStoreColumns> packed;
 };
 
-// Store indexes: 0 node labels, 1 raw, 2 packed. The bit of a store in a wire storeMask is 1 << index.
-inline constexpr int32_t kFeatureStoreCount = 3;
-
 struct ValidatedFeatureType {
     std::string key;
+    // Indexed by store index: 0 node labels, 1 raw, 2 packed. The bit of a store in a wire storeMask is
+    // featureStoreBit(index) (wire_format.h).
     std::array<std::optional<gigl::RegisteredFeatureColumns>, kFeatureStoreCount> stores;
     std::array<int64_t, kFeatureStoreCount> columns;             // values.size(1), 0 when absent
     std::array<c10::ScalarType, kFeatureStoreCount> scalarTypes; // values dtype, kByte when absent
@@ -52,4 +51,4 @@ int64_t wireRowBytes(const ValidatedFeatureType& type, uint32_t storeMask);
 
 std::vector<FeatureTypeSchema> schemasOf(const std::vector<ValidatedFeatureType>& types);
 
-} // namespace gigl::transport
+} // namespace gigl::networking

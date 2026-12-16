@@ -1,6 +1,5 @@
-#include "sampling/transport/neighbor_fetch_server.h"
+#include "networking/neighbor_fetch_server.h"
 
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -30,12 +29,12 @@
 #include <utility>
 
 #include "features/feature_lookup.h"
+#include "networking/feature_types.h"
+#include "networking/transport_util.h"
+#include "networking/wire_format.h"
 #include "sampling/neighbor_lookup.h"
-#include "sampling/transport/feature_types.h"
-#include "sampling/transport/transport_util.h"
-#include "sampling/transport/wire_format.h"
 
-namespace gigl::transport {
+namespace gigl::networking {
 namespace {
 
 using Strand = asio::strand<asio::io_context::executor_type>;
@@ -59,8 +58,8 @@ constexpr size_t kRetainedPayloadBytes = 1ULL << 20;
 // The per-connection input buffer. Frames whose header and payload fit in it are handled in place; a larger frame has
 // its payload read straight into its own buffer.
 constexpr size_t kInputBufferBytes = 64ULL << 10;
-// A storeMask is a set of three bits.
-constexpr size_t kFeatureMaskCount = 8;
+// The number of values a storeMask can take: it is a set of the three store bits.
+constexpr size_t kFeatureMaskCount = kFeatureStoreMaskAll + 1;
 // The most bytes one step of a frame write hands to the socket.
 constexpr size_t kWriteStepBytes = 1ULL << 20;
 
@@ -68,7 +67,6 @@ constexpr size_t kWriteStepBytes = 1ULL << 20;
 struct ServedCsr {
     gigl::RegisteredCsr withEdgeIds;
     gigl::RegisteredCsr withoutEdgeIds;
-    bool hasEdgeIds;
 };
 
 struct Counters {
@@ -258,7 +256,6 @@ std::vector<ServedCsr> buildServedCsrs(const std::vector<ServedEdgeType>& edgeTy
     std::vector<ServedCsr> served;
     served.reserve(edgeTypes.size());
     for (const ServedEdgeType& edgeType : edgeTypes) {
-        const bool hasEdgeIds = edgeType.edgeIds.has_value() && edgeType.edgeIds->numel() > 0;
         served.push_back({gigl::makeRegisteredCsr(edgeType.indptr,
                                                   edgeType.indices,
                                                   edgeType.edgeIds,
@@ -270,8 +267,7 @@ std::vector<ServedCsr> buildServedCsrs(const std::vector<ServedEdgeType>& edgeTy
                                                   edgeType.edgeIds,
                                                   /*edgeWeights=*/std::nullopt,
                                                   edgeType.compressedIdOffset,
-                                                  /*withEdge=*/false),
-                          hasEdgeIds});
+                                                  /*withEdge=*/false)});
     }
     return served;
 }
@@ -365,9 +361,9 @@ enum class ConnectionKind { Unknown, Neighbor, Feature };
 struct FeatureWork {
     uint64_t requestId = 0;
     std::vector<FeatureSubRequest> subRequests;
-    std::vector<FeatureSubResponseEntry> entries; // one per sub-request, in order; rowCount and rowBytes are final
-    uint64_t frameBytes = 0;                      // featureResponseFrameBytes of the entries; at most INT64_MAX
-    uint64_t waitingTicket = 0;                   // strand only: the budget ticket while waiting, else 0
+    std::vector<FeatureSubResponse> entries; // one per sub-request, in order; rowCount and rowBytes are final
+    uint64_t frameBytes = 0;                 // featureResponseFrameBytes of the entries; at most INT64_MAX
+    uint64_t waitingTicket = 0;              // strand only: the budget ticket while waiting, else 0
 };
 
 // One client connection. Every member except the constructor arguments and _abandoned is touched only from the
@@ -474,11 +470,11 @@ private:
             const DecodeResult result = decodeFrameHeader(
                 _inputBuffer.data() + _inputBegin, kFrameHeaderBytes, _core.config.maxFrameBytes, header);
             if (result.status != DecodeStatus::Ok) {
-                failFatal(kErrorCodeProtocol, result.errorMessage, /*requestId=*/0);
+                failFatal(ErrorCode::Protocol, result.errorMessage, /*requestId=*/0);
                 return;
             }
             if (_kind == ConnectionKind::Unknown && header.payloadBytes > kMaxFirstFramePayloadBytes) {
-                failFatal(kErrorCodeProtocol, "the first frame is too long to be a HELLO", header.requestId);
+                failFatal(ErrorCode::Protocol, "the first frame is too long to be a HELLO", header.requestId);
                 return;
             }
             const uint64_t bufferedPayloadBytes = buffered - kFrameHeaderBytes;
@@ -498,7 +494,7 @@ private:
             try {
                 _payload.assign(bufferedPayload, bufferedPayload + bufferedPayloadBytes);
             } catch (const std::bad_alloc&) {
-                failFatal(kErrorCodeProtocol, "cannot allocate the frame payload", /*requestId=*/0);
+                failFatal(ErrorCode::Protocol, "cannot allocate the frame payload", /*requestId=*/0);
                 return;
             }
             _inputBegin = 0;
@@ -518,7 +514,7 @@ private:
             _payload.resize(chunkStart + chunkBytes);
         } catch (const std::bad_alloc&) {
             _reading = false;
-            failFatal(kErrorCodeProtocol, "cannot allocate the frame payload", /*requestId=*/0);
+            failFatal(ErrorCode::Protocol, "cannot allocate the frame payload", /*requestId=*/0);
             return;
         }
         trackPayloadCapacity();
@@ -556,7 +552,7 @@ private:
         try {
             dispatchFrame(header);
         } catch (const std::bad_alloc&) {
-            failFatal(kErrorCodeProtocol, "out of memory while handling the request", header.requestId);
+            failFatal(ErrorCode::Protocol, "out of memory while handling the request", header.requestId);
         }
     }
 
@@ -571,14 +567,14 @@ private:
         switch (header.messageType) {
             case MessageType::NeighborRequest:
                 if (_kind != ConnectionKind::Neighbor) {
-                    failFatal(kErrorCodeProtocol, "a neighbor request on a feature connection", header.requestId);
+                    failFatal(ErrorCode::Protocol, "a neighbor request on a feature connection", header.requestId);
                     return;
                 }
                 handleNeighborRequest(header);
                 return;
             case MessageType::FeatureRequest:
                 if (_kind != ConnectionKind::Feature) {
-                    failFatal(kErrorCodeProtocol, "a feature request on a neighbor connection", header.requestId);
+                    failFatal(ErrorCode::Protocol, "a feature request on a neighbor connection", header.requestId);
                     return;
                 }
                 handleFeatureRequest(header);
@@ -589,7 +585,7 @@ private:
                 closeNow();
                 return;
             default:
-                failFatal(kErrorCodeProtocol, "unexpected message type", header.requestId);
+                failFatal(ErrorCode::Protocol, "unexpected message type", header.requestId);
                 return;
         }
     }
@@ -597,24 +593,29 @@ private:
     void handleFirstFrame(const FrameHeader& header) {
         const bool isFeatureHello = header.messageType == MessageType::FeatureHello;
         if (header.messageType != MessageType::Hello && !isFeatureHello) {
-            failFatal(kErrorCodeProtocol, "the first frame must be HELLO or FEATURE_HELLO", header.requestId);
+            failFatal(ErrorCode::Protocol, "the first frame must be HELLO or FEATURE_HELLO", header.requestId);
             return;
         }
         HelloMessage hello{};
         const DecodeResult result = decodeHello(header, _payloadData, _payloadSize, hello);
         if (result.status != DecodeStatus::Ok) {
-            failFatal(kErrorCodeProtocol, result.errorMessage, header.requestId);
+            failFatal(ErrorCode::Protocol, result.errorMessage, header.requestId);
             return;
         }
         if (isFeatureHello && hello.schemaFingerprint != _core.featureFingerprint) {
-            failFatal(kErrorCodeSchemaMismatch,
-                      "the client's feature types or partition count differ from the server's",
+            failFatal(ErrorCode::SchemaMismatch,
+                      "the client's feature types or partition count differ from the server's (client partition " +
+                          std::to_string(hello.clientPartitionIndex) + ", process " +
+                          std::to_string(hello.clientProcessId) + ")",
                       header.requestId);
             return;
         }
         if (!isFeatureHello && hello.schemaFingerprint != _core.fingerprint) {
-            failFatal(kErrorCodeSchemaMismatch,
-                      "the client's edge types, edge direction or partition count differ from the server's",
+            failFatal(ErrorCode::SchemaMismatch,
+                      "the client's edge types, edge direction or partition count differ from the server's (client "
+                      "partition " +
+                          std::to_string(hello.clientPartitionIndex) + ", process " +
+                          std::to_string(hello.clientProcessId) + ")",
                       header.requestId);
             return;
         }
@@ -628,13 +629,13 @@ private:
         auto subRequests = std::make_shared<std::vector<NeighborSubRequest>>();
         const DecodeResult result = decodeNeighborRequest(header, _payloadData, _payloadSize, *subRequests);
         if (result.status != DecodeStatus::Ok) {
-            failFatal(kErrorCodeProtocol, result.errorMessage, header.requestId);
+            failFatal(ErrorCode::Protocol, result.errorMessage, header.requestId);
             return;
         }
         int64_t idCount = 0;
         for (const NeighborSubRequest& subRequest : *subRequests) {
             if (subRequest.edgeTypeId >= _core.servedCsrs.size()) {
-                failFatal(kErrorCodeProtocol, "edge type id out of range", header.requestId);
+                failFatal(ErrorCode::Protocol, "edge type id out of range", header.requestId);
                 return;
             }
             idCount += static_cast<int64_t>(subRequest.ids.size());
@@ -650,7 +651,8 @@ private:
                    });
     }
 
-    // Runs on the lookup pool. Never throws: the pool would terminate the process.
+    // Runs on the lookup pool. A lookup failure becomes an error frame. An exception that escapes (the error frame
+    // itself cannot be allocated) reaches the pool, which terminates the process.
     void serveOnLookupThread(uint64_t requestId,
                              bool withEdgeIds,
                              const std::shared_ptr<std::vector<NeighborSubRequest>>& subRequests) {
@@ -671,11 +673,11 @@ private:
         });
     }
 
-    static std::vector<uint8_t> encodeLookupError(uint64_t requestId, const std::string& message) noexcept {
+    static std::vector<uint8_t> encodeLookupError(uint64_t requestId, const std::string& message) {
         try {
-            return encodeError({requestId, kErrorCodeLookupFailed, message});
+            return encodeError({requestId, static_cast<uint32_t>(ErrorCode::LookupFailed), message});
         } catch (...) {
-            return encodeError({requestId, kErrorCodeLookupFailed, std::string()});
+            return encodeError({requestId, static_cast<uint32_t>(ErrorCode::LookupFailed), std::string()});
         }
     }
 
@@ -684,7 +686,7 @@ private:
         subResponses.reserve(subRequests.size());
         for (NeighborSubRequest& subRequest : subRequests) {
             const ServedCsr& served = _core.servedCsrs[subRequest.edgeTypeId];
-            if (withEdgeIds && !served.hasEdgeIds) {
+            if (withEdgeIds && !served.withEdgeIds.edgeIds.has_value()) {
                 throw std::runtime_error("edge ids requested for an edge type served without edge ids");
             }
             const gigl::RegisteredCsr& csr = withEdgeIds ? served.withEdgeIds : served.withoutEdgeIds;
@@ -725,18 +727,13 @@ private:
     void handleFeatureRequest(const FrameHeader& header) {
         auto work = std::make_shared<FeatureWork>();
         work->requestId = header.requestId;
-        // Refuse a huge sub-request table before it is expanded into vectors.
-        if (header.entryCount > kMaxFeatureSubRequestsPerFrame) {
-            failFatal(kErrorCodeProtocol, "a feature request has too many sub-requests", header.requestId);
-            return;
-        }
         const DecodeResult result = decodeFeatureRequest(header, _payloadData, _payloadSize, work->subRequests);
         if (result.status != DecodeStatus::Ok) {
-            failFatal(kErrorCodeProtocol, result.errorMessage, header.requestId);
+            failFatal(ErrorCode::Protocol, result.errorMessage, header.requestId);
             return;
         }
         if (work->subRequests.empty()) {
-            failFatal(kErrorCodeProtocol, "a feature request has no sub-requests", header.requestId);
+            failFatal(ErrorCode::Protocol, "a feature request has no sub-requests", header.requestId);
             return;
         }
         std::vector<uint64_t> subRequestIds;
@@ -746,7 +743,7 @@ private:
         }
         std::sort(subRequestIds.begin(), subRequestIds.end());
         if (std::adjacent_find(subRequestIds.begin(), subRequestIds.end()) != subRequestIds.end()) {
-            failFatal(kErrorCodeProtocol, "a feature request repeats a sub-request id", header.requestId);
+            failFatal(ErrorCode::Protocol, "a feature request repeats a sub-request id", header.requestId);
             return;
         }
         uint64_t rowsBytes = 0;
@@ -754,43 +751,41 @@ private:
         work->entries.reserve(work->subRequests.size());
         for (const FeatureSubRequest& subRequest : work->subRequests) {
             if (subRequest.featureTypeId >= _core.featureTypes.size()) {
-                failFatal(kErrorCodeProtocol, "feature type id out of range", header.requestId);
+                failFatal(ErrorCode::Protocol, "feature type id out of range", header.requestId);
                 return;
             }
-            // The decoder has checked that the mask is a non-empty set of three bits; the table says which the type
-            // has.
-            const int64_t rowBytes = subRequest.storeMask < kFeatureMaskCount ?
-                                         _core.featureRowBytes[subRequest.featureTypeId][subRequest.storeMask] :
-                                         -1;
+            // The decoder guarantees a mask in 1..kFeatureStoreMaskAll; the table says which masks the type has, with
+            // -1 for a mask that names a store the type lacks.
+            const int64_t rowBytes = _core.featureRowBytes[subRequest.featureTypeId][subRequest.storeMask];
             if (rowBytes < 0) {
                 failFatal(
-                    kErrorCodeProtocol, "a feature request names a store the type does not have", header.requestId);
+                    ErrorCode::Protocol, "a feature request names a store the type does not have", header.requestId);
                 return;
             }
             const uint64_t subRowCount = subRequest.ids.size();
             uint64_t subRowsBytes = 0;
             if (__builtin_mul_overflow(subRowCount, static_cast<uint64_t>(rowBytes), &subRowsBytes) ||
                 __builtin_add_overflow(rowsBytes, subRowsBytes, &rowsBytes)) {
-                failFatal(kErrorCodeProtocol, "the feature response size overflows", header.requestId);
+                failFatal(ErrorCode::Protocol, "the feature response size overflows", header.requestId);
                 return;
             }
             rowCount += static_cast<int64_t>(subRowCount);
-            work->entries.push_back(FeatureSubResponseEntry{subRequest.subRequestId,
-                                                            /*status=*/0,
-                                                            subRequest.storeMask,
-                                                            subRowCount,
-                                                            static_cast<uint64_t>(rowBytes)});
+            work->entries.push_back(FeatureSubResponse{subRequest.subRequestId,
+                                                       /*status=*/0,
+                                                       subRequest.storeMask,
+                                                       subRowCount,
+                                                       static_cast<uint64_t>(rowBytes)});
         }
         try {
             work->frameBytes = featureResponseFrameBytes(work->entries.size(), rowsBytes);
         } catch (const std::overflow_error&) {
-            failFatal(kErrorCodeProtocol, "the feature response size overflows", header.requestId);
+            failFatal(ErrorCode::Protocol, "the feature response size overflows", header.requestId);
             return;
         }
         // The frame limit counts payload bytes, not the 32-byte header. INT64_MAX keeps every size below in int64.
         const bool fitsInt64 = work->frameBytes <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
         if (!fitsInt64 || work->frameBytes - kFrameHeaderBytes > _core.config.maxFrameBytes) {
-            failFatal(kErrorCodeProtocol, "the feature response would exceed the frame limit", header.requestId);
+            failFatal(ErrorCode::Protocol, "the feature response would exceed the frame limit", header.requestId);
             return;
         }
         _core.counters.featureFrames.fetch_add(1);
@@ -871,7 +866,7 @@ private:
         uint8_t* subRows = buffer->mutableData() + headBytes;
         for (size_t i = 0; i < work.subRequests.size(); ++i) {
             const FeatureSubRequest& subRequest = work.subRequests[i];
-            const FeatureSubResponseEntry& entry = work.entries[i];
+            const FeatureSubResponse& entry = work.entries[i];
             const ValidatedFeatureType& type = _core.featureTypes[subRequest.featureTypeId];
             const uint64_t subRowsBytes = entry.rowCount * entry.rowBytes; // checked in handleFeatureRequest
             if (subRowsBytes > bytesLeft) {
@@ -881,7 +876,7 @@ private:
             const auto rowStride = static_cast<int64_t>(entry.rowBytes);
             int64_t storeOffsetInRow = 0;
             for (int32_t storeIndex = 0; storeIndex < kFeatureStoreCount; ++storeIndex) {
-                if ((subRequest.storeMask & (1U << storeIndex)) == 0) {
+                if ((subRequest.storeMask & featureStoreBit(static_cast<size_t>(storeIndex))) == 0) {
                     continue;
                 }
                 const std::optional<gigl::RegisteredFeatureColumns>& optionalStore = type.stores[storeIndex];
@@ -1052,7 +1047,7 @@ private:
     }
 
     // Queues ERROR, then closes once it and everything before it is written.
-    void failFatal(uint32_t errorCode, const std::string& message, uint64_t requestId) {
+    void failFatal(ErrorCode errorCode, const std::string& message, uint64_t requestId) {
         if (_closing || _closed) {
             return;
         }
@@ -1062,7 +1057,7 @@ private:
         // This also runs from the out-of-memory handler: if even the small error frame cannot be built, close the
         // connection without it instead of letting the exception reach the IO thread, which aborts the process.
         try {
-            enqueueFrame(encodeError(ErrorMessage{requestId, errorCode, message}));
+            enqueueFrame(encodeError(ErrorMessage{requestId, static_cast<uint32_t>(errorCode), message}));
         } catch (const std::bad_alloc&) {
             closeNow();
         }
@@ -1214,10 +1209,7 @@ private:
         try {
             const asio::ip::tcp::endpoint endpoint(asio::ip::make_address(_core.config.bindHost), _core.config.port);
             _core.acceptor.open(endpoint.protocol());
-            const int flags = ::fcntl(_core.acceptor.native_handle(), F_GETFD);
-            if (flags >= 0) {
-                ::fcntl(_core.acceptor.native_handle(), F_SETFD, flags | FD_CLOEXEC);
-            }
+            setCloseOnExec(_core.acceptor.native_handle());
             _core.acceptor.set_option(asio::ip::tcp::acceptor::reuse_address(true));
             _core.acceptor.bind(endpoint);
             _core.acceptor.listen();
@@ -1377,4 +1369,4 @@ std::map<std::string, int64_t> NeighborFetchServer::takeCounters() {
     return _impl->takeCounters();
 }
 
-} // namespace gigl::transport
+} // namespace gigl::networking
