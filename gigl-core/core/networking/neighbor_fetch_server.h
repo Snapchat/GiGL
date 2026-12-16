@@ -31,10 +31,10 @@
 #include <string>
 #include <vector>
 
-#include "sampling/transport/feature_types.h"
-#include "sampling/transport/wire_format.h"
+#include "networking/feature_types.h"
+#include "networking/wire_format.h"
 
-namespace gigl::transport {
+namespace gigl::networking {
 
 // One edge type of the served partition. The tensors are referenced, not copied; the caller may drop its own
 // references after construction.
@@ -109,4 +109,4 @@ private:
     std::unique_ptr<Impl> _impl;
 };
 
-} // namespace gigl::transport
+} // namespace gigl::networking
