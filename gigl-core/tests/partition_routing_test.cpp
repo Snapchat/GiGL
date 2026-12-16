@@ -1,13 +1,13 @@
 #include <gtest/gtest.h>
 
-#include "sampling/transport/partition_routing.h"
+#include "networking/partition_routing.h"
 
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
 #include <vector>
 
-using namespace gigl::transport;
+using namespace gigl::networking;
 
 namespace {
 

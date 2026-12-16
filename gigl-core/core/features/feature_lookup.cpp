@@ -137,9 +137,9 @@ void gatherFeatureColumns(const RegisteredFeatureColumns& columns,
                           const int64_t* destinationRows,
                           uint8_t* destination,
                           int64_t destinationRowStrideBytes) {
-    // Single-threaded, as lookupNeighbors is: requests are served concurrently on the RPC thread pool, and one
-    // request is one partition's share of a batch, so a per-request thread fan-out would compete with the other
-    // RPC threads for the same cores.
+    // Single-threaded, as lookupNeighbors is: requests are served concurrently on a thread pool (the RPC pool or
+    // the TCP fetch server's feature pool), and one request is one partition's share of a batch, so a per-request
+    // thread fan-out would compete with the other pool threads for the same cores.
     const auto* valuePtr = static_cast<const uint8_t*>(columns.values.data_ptr());
     const int64_t valueRowCount = columns.values.size(0);
     const int64_t* idToRowPtr = nullptr;
