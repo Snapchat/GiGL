@@ -2,7 +2,7 @@
 
 ``NativeFetchDistPPRNeighborSampler`` replaces ``_batch_fetch_neighbors`` of ``DistPPRNeighborSampler``, which routes
 ids by partition, reads local rows, sends torch RPC requests and stitches the replies, with one awaitable call to a
-``gigl_core.neighbor_fetch.NeighborFetchClient``. The Python PPR driver, the push kernel and the inducer are unchanged.
+``gigl_core.neighbor_fetch.NeighborFetchClient``. It reuses the Python PPR driver, the push kernel and the inducer.
 
 How the client finds the servers:
 

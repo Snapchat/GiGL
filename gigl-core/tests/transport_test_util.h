@@ -36,15 +36,15 @@
 #include <utility>
 #include <vector>
 
+#include "networking/feature_fetch_client.h"
+#include "networking/feature_types.h"
+#include "networking/neighbor_fetch_client.h"
+#include "networking/neighbor_fetch_server.h"
+#include "networking/partition_routing.h"
+#include "networking/wire_format.h"
 #include "sampling/neighbor_lookup.h"
-#include "sampling/transport/feature_fetch_client.h"
-#include "sampling/transport/feature_types.h"
-#include "sampling/transport/neighbor_fetch_client.h"
-#include "sampling/transport/neighbor_fetch_server.h"
-#include "sampling/transport/partition_routing.h"
-#include "sampling/transport/wire_format.h"
 
-namespace gigl::transport::test {
+namespace gigl::networking::test {
 
 // A blocking client socket. Every read has a timeout; a timeout throws, which fails the test.
 class TestSocket {
@@ -724,12 +724,12 @@ inline std::vector<LocalFeatureType> toLocalFeatureTypes(const std::vector<Serve
 inline std::vector<uint8_t> makeFeatureResponseFrame(uint64_t requestId,
                                                      const std::vector<ValidatedFeatureType>& types,
                                                      const std::vector<FeatureSubRequest>& subRequests) {
-    std::vector<FeatureSubResponseEntry> entries;
+    std::vector<FeatureSubResponse> entries;
     uint64_t rowsBytes = 0;
     for (const FeatureSubRequest& subRequest : subRequests) {
         const ValidatedFeatureType& type = types.at(subRequest.featureTypeId);
         const auto rowBytes = static_cast<uint64_t>(wireRowBytes(type, subRequest.storeMask));
-        entries.push_back(FeatureSubResponseEntry{
+        entries.push_back(FeatureSubResponse{
             subRequest.subRequestId, /*status=*/0, subRequest.storeMask, subRequest.ids.size(), rowBytes});
         rowsBytes += subRequest.ids.size() * rowBytes;
     }
@@ -742,7 +742,7 @@ inline std::vector<uint8_t> makeFeatureResponseFrame(uint64_t requestId,
         const ValidatedFeatureType& type = types.at(subRequest.featureTypeId);
         int64_t wireOffset = 0;
         for (int32_t storeIndex = 0; storeIndex < kFeatureStoreCount; ++storeIndex) {
-            if ((subRequest.storeMask & (1U << storeIndex)) == 0) {
+            if ((subRequest.storeMask & featureStoreBit(static_cast<size_t>(storeIndex))) == 0) {
                 continue;
             }
             const RegisteredFeatureColumns& columns = *type.stores[static_cast<size_t>(storeIndex)];
@@ -1089,4 +1089,4 @@ private:
     std::thread _acceptThread;
 };
 
-} // namespace gigl::transport::test
+} // namespace gigl::networking::test

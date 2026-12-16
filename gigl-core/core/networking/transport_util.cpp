@@ -1,21 +1,22 @@
-#include "sampling/transport/transport_util.h"
+#include "networking/transport_util.h"
 
 #include <iomanip>
 #include <sstream>
 
-#include "sampling/transport/wire_format.h"
+#include "networking/wire_format.h"
 
-namespace gigl::transport {
+namespace gigl::networking {
 
 std::string errorCodeName(uint32_t errorCode) {
-    switch (errorCode) {
-        case kErrorCodeProtocol:
+    switch (static_cast<ErrorCode>(errorCode)) {
+        case ErrorCode::Protocol:
             return "protocol error";
-        case kErrorCodeSchemaMismatch:
+        case ErrorCode::SchemaMismatch:
             return "schema mismatch";
-        case kErrorCodeLookupFailed:
+        case ErrorCode::LookupFailed:
             return "lookup failed";
         default:
+            // The value comes off the wire, so it need not be an ErrorCode.
             return "error code " + std::to_string(errorCode);
     }
 }
@@ -37,4 +38,4 @@ std::string formatSeconds(double seconds) {
     return stream.str();
 }
 
-} // namespace gigl::transport
+} // namespace gigl::networking

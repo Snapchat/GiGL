@@ -1,4 +1,4 @@
-#include "sampling/transport/feature_fetch_client.h"
+#include "networking/feature_fetch_client.h"
 
 #include <unistd.h>
 
@@ -14,29 +14,17 @@
 #include <unordered_map>
 
 #include "features/feature_lookup.h"
-#include "sampling/transport/fetch_client_base.h"
-#include "sampling/transport/transport_util.h"
+#include "networking/fetch_client_base.h"
+#include "networking/transport_util.h"
 
-namespace gigl::transport {
+namespace gigl::networking {
 namespace {
 
 constexpr double kBytesPerMebibyte = 1048576.0;
-// FeatureRequest payload: 24 bytes per sub-request and 8 bytes per id.
-constexpr uint64_t kRequestEntryBytes = 24;
 constexpr uint64_t kBytesPerId = sizeof(int64_t);
-// FeatureResponse payload: 32 bytes per sub-response and the aligned rows.
-constexpr uint64_t kResponseEntryBytes = kFeatureSubResponseEntryBytes;
 
 double millisecondsBetween(SteadyClock::time_point start, SteadyClock::time_point end) {
     return std::chrono::duration<double, std::milli>(end - start).count();
-}
-
-double millisecondsSince(SteadyClock::time_point start) {
-    return millisecondsBetween(start, SteadyClock::now());
-}
-
-uint64_t alignEight(uint64_t value) {
-    return (value + 7) & ~static_cast<uint64_t>(7);
 }
 
 // One item of a fetch: its outputs and what is needed to place rows into them.
@@ -134,12 +122,12 @@ std::vector<ServedFeatureType> servedTypesOf(const std::vector<LocalFeatureType>
 // stay within maxFrameBytes (the formulas of the shared "frame limit" section). 0 when not even one fits.
 uint64_t idsThatFit(
     uint64_t subRequestCount, uint64_t idCount, uint64_t rowsBytes, uint64_t wireRowBytes, uint64_t maxFrameBytes) {
-    const uint64_t requestUsed = kRequestEntryBytes * (subRequestCount + 1) + kBytesPerId * idCount;
+    const uint64_t requestUsed = kFeatureSubRequestEntryBytes * (subRequestCount + 1) + kBytesPerId * idCount;
     if (requestUsed > maxFrameBytes) {
         return 0;
     }
     const uint64_t byRequest = (maxFrameBytes - requestUsed) / kBytesPerId;
-    const uint64_t responseFixed = kResponseEntryBytes * (subRequestCount + 1);
+    const uint64_t responseFixed = kFeatureSubResponseEntryBytes * (subRequestCount + 1);
     if (responseFixed > maxFrameBytes) {
         return 0;
     }
@@ -164,17 +152,22 @@ const gigl::RegisteredFeatureColumns& storeOf(const ValidatedFeatureType& type, 
     return *store;
 }
 
-FetchClientBaseConfig baseConfigOf(const FeatureFetchClientConfig& config) {
+// Checks the config and validates its feature types; the one place the types are validated.
+std::vector<ValidatedFeatureType> validatedTypesOf(const FeatureFetchClientConfig& config) {
     if (config.receiveChunkBytes < 1) {
         throw std::invalid_argument("FeatureFetchClient: receiveChunkBytes must be at least 1");
     }
+    return validateFeatureTypes(servedTypesOf(config.featureTypes));
+}
+
+FetchClientBaseConfig baseConfigOf(const FeatureFetchClientConfig& config,
+                                   const std::vector<ValidatedFeatureType>& validatedTypes) {
     FetchClientBaseConfig base;
     base.className = "FeatureFetchClient";
     base.fetchName = "feature fetch";
     base.counterPrefix = "tcp_feature_";
     base.helloType = MessageType::FeatureHello;
-    base.schemaFingerprint = featureSchemaFingerprint(
-        schemasOf(validateFeatureTypes(servedTypesOf(config.featureTypes))), config.numPartitions);
+    base.schemaFingerprint = featureSchemaFingerprint(schemasOf(validatedTypes), config.numPartitions);
     base.partitionIndex = config.partitionIndex;
     base.numPartitions = config.numPartitions;
     base.peers = config.peers;
@@ -189,12 +182,8 @@ FetchClientBaseConfig baseConfigOf(const FeatureFetchClientConfig& config) {
 
 class FeatureFetchClient::Impl final : public FetchClientBase<FeatureFetchCompletion, FetchState, ReplyReader> {
 public:
-    explicit Impl(FeatureFetchClientConfig config)
-        : FetchClientBase(baseConfigOf(config)),
-          _config(std::move(config)),
-          _validatedTypes(validateFeatureTypes(servedTypesOf(_config.featureTypes))) {
-        startIoThreads(); // last: nothing after this may throw
-    }
+    // The braces make the two arguments evaluate left to right: the types are validated before the config is moved.
+    explicit Impl(FeatureFetchClientConfig config) : Impl{validatedTypesOf(config), std::move(config)} {}
 
     ~Impl() {
         shutdownQuietly();
@@ -207,7 +196,7 @@ public:
         const auto start = SteadyClock::now();
         std::vector<std::shared_ptr<FrameRecord>> frames;
         try {
-            routeGatherAndPlan(*fetch, items, fetch, frames);
+            routeGatherAndPlan(fetch, items, frames);
         } catch (const std::exception& exception) {
             publish(
                 FeatureFetchCompletion{token, describeFailure(*fetch, /*partitions=*/{}, exception.what()), {}, {}});
@@ -229,6 +218,13 @@ public:
     }
 
 private:
+    Impl(std::vector<ValidatedFeatureType> validatedTypes, FeatureFetchClientConfig config)
+        : FetchClientBase(baseConfigOf(config, validatedTypes)),
+          _config(std::move(config)),
+          _validatedTypes(std::move(validatedTypes)) {
+        startIoThread(); // last: nothing after this may throw
+    }
+
     // ---------------------------------------------------------------------------------------------------------------
     // Caller-thread side of submit.
     // ---------------------------------------------------------------------------------------------------------------
@@ -278,10 +274,10 @@ private:
 
     // Allocates the outputs of every item, routes and gathers the own partition's rows, and plans the request frames of
     // the remote groups. Throws on any failure; the caller completes the fetch with an error.
-    void routeGatherAndPlan(FetchState& fetch,
+    void routeGatherAndPlan(const std::shared_ptr<FetchState>& fetchPointer,
                             const std::vector<FeatureFetchItem>& items,
-                            const std::shared_ptr<FetchState>& fetchPointer,
                             std::vector<std::shared_ptr<FrameRecord>>& frames) {
+        FetchState& fetch = *fetchPointer;
         std::set<std::string> typeKeys;
         for (const FeatureFetchItem& item : items) {
             typeKeys.insert(_validatedTypes[static_cast<size_t>(item.featureTypeIndex)].key);
@@ -301,7 +297,7 @@ private:
             state.idCount = idCount;
             state.wireRowBytes = wireRowBytes(type, item.storeMask);
             for (int32_t storeIndex = 0; storeIndex < kFeatureStoreCount; ++storeIndex) {
-                if ((item.storeMask & (1U << storeIndex)) == 0) {
+                if ((item.storeMask & featureStoreBit(static_cast<size_t>(storeIndex))) == 0) {
                     continue;
                 }
                 const auto slot = static_cast<size_t>(storeIndex);
@@ -340,7 +336,7 @@ private:
                 }
             }
         }
-        planFrames(fetch, fetchPointer, remoteGroups, frames);
+        planFrames(fetchPointer, remoteGroups, frames);
     }
 
     // The own partition's rows of one item, gathered straight into the item's outputs at their input positions.
@@ -350,7 +346,7 @@ private:
                                 const RoutedIds& group) {
         const auto start = SteadyClock::now();
         for (int32_t storeIndex = 0; storeIndex < kFeatureStoreCount; ++storeIndex) {
-            if ((item.storeMask & (1U << storeIndex)) == 0) {
+            if ((item.storeMask & featureStoreBit(static_cast<size_t>(storeIndex))) == 0) {
                 continue;
             }
             const gigl::RegisteredFeatureColumns& columns = storeOf(type, storeIndex);
@@ -368,15 +364,15 @@ private:
     // Splits the remote groups of each peer into request frames such that every request frame and every reply frame has
     // payloadBytes <= maxFrameBytes, and encodes them. Frame k of the fetch to a peer goes on connection
     // (token + k) % connectionsPerPeer.
-    void planFrames(FetchState& fetch,
-                    const std::shared_ptr<FetchState>& fetchPointer,
+    void planFrames(const std::shared_ptr<FetchState>& fetchPointer,
                     std::vector<RemoteGroup>& remoteGroups,
                     std::vector<std::shared_ptr<FrameRecord>>& frames) {
-        std::map<int32_t, int64_t> frameCountByPartition;
+        FetchState& fetch = *fetchPointer;
         for (int32_t partitionIndex = 0; partitionIndex < _config.numPartitions; ++partitionIndex) {
             if (partitionIndex == _config.partitionIndex) {
                 continue;
             }
+            int64_t frameCount = 0; // frames of this fetch planned for this peer so far
             std::vector<FeatureSubRequest> requests;
             std::vector<SubRequestRecord> records;
             uint64_t idCount = 0;
@@ -389,7 +385,7 @@ private:
                 frame->requestId = _nextId.fetch_add(1);
                 frame->fetch = fetchPointer;
                 frame->partitionIndex = partitionIndex;
-                const int64_t frameNumber = frameCountByPartition[partitionIndex]++;
+                const int64_t frameNumber = frameCount++;
                 frame->connectionIndex = static_cast<int32_t>((fetch.token + static_cast<uint64_t>(frameNumber)) %
                                                               static_cast<uint64_t>(_config.connectionsPerPeer));
                 frame->expectedPayloadBytes = featureResponseFrameBytes(requests.size(), rowsBytes) - kFrameHeaderBytes;
@@ -423,7 +419,7 @@ private:
                         if (requests.empty()) {
                             throw std::runtime_error(
                                 "a single row of " + std::to_string(item.wireRowBytes) + " bytes needs a frame of " +
-                                std::to_string(kResponseEntryBytes + alignEight(wireRow)) +
+                                std::to_string(kFeatureSubResponseEntryBytes + alignEight(wireRow)) +
                                 " payload bytes, over maxFrameBytes " + std::to_string(_config.maxFrameBytes) +
                                 "; raise GIGL_NATIVE_FETCH_MAX_FRAME_BYTES (it must be the same on every node)");
                         }
@@ -595,7 +591,7 @@ private:
             return;
         }
         frame->fetch->replyBytes += static_cast<double>(header.payloadBytes);
-        connection.data.subResponseTable.resize(kResponseEntryBytes * frame->subRequests.size());
+        connection.data.subResponseTable.resize(kFeatureSubResponseEntryBytes * frame->subRequests.size());
         readExactly(connection,
                     connection.data.subResponseTable.data(),
                     connection.data.subResponseTable.size(),
@@ -604,7 +600,7 @@ private:
 
     void onSubResponseTable(Connection& connection) {
         const FrameRecord& frame = *connection.data.currentFrame;
-        std::vector<FeatureSubResponseEntry> entries;
+        std::vector<FeatureSubResponse> entries;
         uint64_t rowsBytes = 0;
         const DecodeResult result = decodeFeatureSubResponseTable(connection.data.responseHeader,
                                                                   connection.data.subResponseTable.data(),
@@ -616,7 +612,7 @@ private:
             return;
         }
         for (size_t index = 0; index < entries.size(); ++index) {
-            const FeatureSubResponseEntry& entry = entries[index];
+            const FeatureSubResponse& entry = entries[index];
             const SubRequestRecord& record = frame.subRequests[index];
             if (entry.subRequestId != record.subRequestId || entry.status != 0 || entry.storeMask != record.storeMask ||
                 entry.rowCount != record.positions.size() ||
@@ -701,12 +697,13 @@ private:
         std::array<Piece, kFeatureStoreCount> pieces{};
         size_t pieceCount = 0;
         uint64_t wireOffset = 0;
-        for (size_t storeIndex = 0; storeIndex < kFeatureStoreCount; ++storeIndex) {
-            if ((record.storeMask & (1U << storeIndex)) == 0) {
+        for (int32_t storeIndex = 0; storeIndex < kFeatureStoreCount; ++storeIndex) {
+            const auto slot = static_cast<size_t>(storeIndex);
+            if ((record.storeMask & featureStoreBit(slot)) == 0) {
                 continue;
             }
-            const auto stride = static_cast<uint64_t>(item.rowStrideBytes[storeIndex]);
-            pieces[pieceCount++] = Piece{item.outputData[storeIndex], stride, wireOffset};
+            const auto stride = static_cast<uint64_t>(item.rowStrideBytes[slot]);
+            pieces[pieceCount++] = Piece{item.outputData[slot], stride, wireOffset};
             wireOffset += stride;
         }
         if (wireOffset != static_cast<uint64_t>(record.wireRowBytes)) {
@@ -869,4 +866,4 @@ std::map<std::string, int64_t> FeatureFetchClient::takeCounters() {
     return _impl->takeCounters();
 }
 
-} // namespace gigl::transport
+} // namespace gigl::networking

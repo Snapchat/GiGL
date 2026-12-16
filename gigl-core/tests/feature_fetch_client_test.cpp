@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include "sampling/transport/feature_fetch_client.h"
+#include "networking/feature_fetch_client.h"
 
 #include <poll.h>
 #include <sys/wait.h>
@@ -23,26 +23,26 @@
 #include <vector>
 
 #include "features/feature_lookup.h"
-#include "sampling/transport/neighbor_fetch_client.h"
-#include "sampling/transport/neighbor_fetch_server.h"
-#include "sampling/transport/wire_format.h"
+#include "networking/neighbor_fetch_client.h"
+#include "networking/neighbor_fetch_server.h"
+#include "networking/wire_format.h"
 #include "transport_test_util.h"
 
-using namespace gigl::transport;
-using gigl::transport::test::closedLocalPort;
-using gigl::transport::test::DelayedFeatureTestServer;
-using gigl::transport::test::makeFeatureResponseFrame;
-using gigl::transport::test::makeLargeTestFeaturePartition;
-using gigl::transport::test::makeTestBook;
-using gigl::transport::test::makeTestFeaturePartition;
-using gigl::transport::test::makeTestPartition;
-using gigl::transport::test::makeWholeTestFeatureTypes;
-using gigl::transport::test::ScriptedFeatureTestServer;
-using gigl::transport::test::SilentTestServer;
-using gigl::transport::test::testFeatureFingerprint;
-using gigl::transport::test::toLocalEdgeTypes;
-using gigl::transport::test::toLocalFeatureTypes;
-using gigl::transport::test::toServedEdgeTypes;
+using namespace gigl::networking;
+using gigl::networking::test::closedLocalPort;
+using gigl::networking::test::DelayedFeatureTestServer;
+using gigl::networking::test::makeFeatureResponseFrame;
+using gigl::networking::test::makeLargeTestFeaturePartition;
+using gigl::networking::test::makeTestBook;
+using gigl::networking::test::makeTestFeaturePartition;
+using gigl::networking::test::makeTestPartition;
+using gigl::networking::test::makeWholeTestFeatureTypes;
+using gigl::networking::test::ScriptedFeatureTestServer;
+using gigl::networking::test::SilentTestServer;
+using gigl::networking::test::testFeatureFingerprint;
+using gigl::networking::test::toLocalEdgeTypes;
+using gigl::networking::test::toLocalFeatureTypes;
+using gigl::networking::test::toServedEdgeTypes;
 
 namespace {
 
@@ -243,9 +243,9 @@ uint64_t helloAckFrameBytes(int32_t partitionIndex) {
 }
 
 // A FeatureResponse frame with exactly these entries; every row byte is `fill`.
-std::vector<uint8_t> buildReply(uint64_t requestId, const std::vector<FeatureSubResponseEntry>& entries, uint8_t fill) {
+std::vector<uint8_t> buildReply(uint64_t requestId, const std::vector<FeatureSubResponse>& entries, uint8_t fill) {
     uint64_t rowsBytes = 0;
-    for (const FeatureSubResponseEntry& entry : entries) {
+    for (const FeatureSubResponse& entry : entries) {
         rowsBytes += entry.rowCount * entry.rowBytes;
     }
     const uint64_t frameBytes = featureResponseFrameBytes(entries.size(), rowsBytes);
@@ -260,11 +260,11 @@ std::vector<uint8_t> buildReply(uint64_t requestId, const std::vector<FeatureSub
 }
 
 // What a correct server answers: one entry per sub-request, `rowBytesOf` bytes per row.
-std::vector<FeatureSubResponseEntry> honestEntries(const std::vector<FeatureSubRequest>& subRequests,
-                                                   const std::vector<ValidatedFeatureType>& types) {
-    std::vector<FeatureSubResponseEntry> entries;
+std::vector<FeatureSubResponse> honestEntries(const std::vector<FeatureSubRequest>& subRequests,
+                                              const std::vector<ValidatedFeatureType>& types) {
+    std::vector<FeatureSubResponse> entries;
     for (const FeatureSubRequest& subRequest : subRequests) {
-        entries.push_back(FeatureSubResponseEntry{
+        entries.push_back(FeatureSubResponse{
             subRequest.subRequestId,
             /*status=*/0,
             subRequest.storeMask,
@@ -289,9 +289,9 @@ ScriptedFeatureTestServer::Reply honestReply(int32_t partitionIndex) {
 // A reply of zero-filled rows of `rowBytes` bytes for every id, whatever the types are.
 ScriptedFeatureTestServer::Reply zeroRowsReply(uint64_t rowBytes) {
     return [rowBytes](const FrameHeader& header, const std::vector<FeatureSubRequest>& subRequests) {
-        std::vector<FeatureSubResponseEntry> entries;
+        std::vector<FeatureSubResponse> entries;
         for (const FeatureSubRequest& subRequest : subRequests) {
-            entries.push_back(FeatureSubResponseEntry{
+            entries.push_back(FeatureSubResponse{
                 subRequest.subRequestId, /*status=*/0, subRequest.storeMask, subRequest.ids.size(), rowBytes});
         }
         return buildReply(header.requestId, entries, /*fill=*/0);
@@ -709,9 +709,9 @@ TEST(FeatureFetchClient, ADrainedLateReplyLeavesTheStreamAlignedForTheNextFetch)
 TEST(FeatureFetchClient, ReplyThatDoesNotMatchItsRequestFailsThePeerAndWritesNothing) {
     const FeatureFetchItem item = makeItem(kNodeType, kRaw, {2, 5, 8});
     const auto types = typesOfPartition(2);
-    using Entries = std::vector<FeatureSubResponseEntry>;
+    using Entries = std::vector<FeatureSubResponse>;
     // Edits the honest entry (3 raw rows of 12 bytes) and answers with the edited entries and rows filled with 0x5A.
-    const auto withEntry = [types](std::function<void(FeatureSubResponseEntry&)> edit) {
+    const auto withEntry = [types](std::function<void(FeatureSubResponse&)> edit) {
         return [types, edit](const FrameHeader& header, const std::vector<FeatureSubRequest>& subRequests) {
             Entries entries = honestEntries(subRequests, *types);
             edit(entries[0]);
@@ -792,7 +792,8 @@ TEST(FeatureFetchClient, LookupFailedErrorFailsOnlyTheFetchOfItsFrame) {
     const auto server1 = startFeatureServer(1, makeTestFeaturePartition(1, kPartitionCount));
     ScriptedFeatureTestServer failingServer(
         /*partitionIndex=*/2, [](const FrameHeader& header, const std::vector<FeatureSubRequest>&) {
-            return encodeError(ErrorMessage{header.requestId, kErrorCodeLookupFailed, "no such row"});
+            return encodeError(
+                ErrorMessage{header.requestId, static_cast<uint32_t>(ErrorCode::LookupFailed), "no such row"});
         });
     FeatureFetchClient client(makeClientConfig(
         {peerAt(server1->port(), /*partitionIndex=*/1), peerAt(failingServer.port(), /*partitionIndex=*/2)}));
@@ -1105,7 +1106,7 @@ TEST(FeatureFetchClient, ASubmitInAForkedChildThrowsAndDestroyingTheClientThereD
 
 namespace {
 
-using gigl::transport::test::ReplyShapingProxy;
+using gigl::networking::test::ReplyShapingProxy;
 
 constexpr size_t kHelloAckFrameBytes = 48;            // the first bytes of every reply stream
 constexpr size_t kClientInputBufferBytes = 64 * 1024; // kInputBufferBytes in fetch_client_base.h
