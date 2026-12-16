@@ -46,11 +46,11 @@
 #include <unordered_map>
 #include <vector>
 
-#include "sampling/transport/neighbor_fetch_client.h" // PeerAddress, SubmitGate
-#include "sampling/transport/transport_util.h"
-#include "sampling/transport/wire_format.h"
+#include "networking/neighbor_fetch_client.h" // PeerAddress, SubmitGate
+#include "networking/transport_util.h"
+#include "networking/wire_format.h"
 
-namespace gigl::transport {
+namespace gigl::networking {
 
 using SteadyClock = std::chrono::steady_clock;
 
@@ -835,7 +835,7 @@ private:
                 return;
             }
             const std::string text = "the peer reported " + errorCodeName(error.errorCode) + ": " + error.message;
-            if (error.errorCode == kErrorCodeLookupFailed) {
+            if (error.errorCode == static_cast<uint32_t>(ErrorCode::LookupFailed)) {
                 onLookupFailed(connection, error.requestId, text);
             } else {
                 failPeer(*connection.peer, text);
@@ -942,4 +942,4 @@ private:
     std::atomic<int64_t> _bytesReceived{0};
 };
 
-} // namespace gigl::transport
+} // namespace gigl::networking

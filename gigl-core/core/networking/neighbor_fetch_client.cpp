@@ -1,4 +1,4 @@
-#include "sampling/transport/neighbor_fetch_client.h"
+#include "networking/neighbor_fetch_client.h"
 
 #include <algorithm>
 #include <cstring>
@@ -6,10 +6,10 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "networking/fetch_client_base.h"
 #include "sampling/neighbor_lookup.h"
-#include "sampling/transport/fetch_client_base.h"
 
-namespace gigl::transport {
+namespace gigl::networking {
 
 void SubmitGate::open() {
     {
@@ -857,4 +857,4 @@ std::map<std::string, int64_t> NeighborFetchClient::takeCounters() {
     return _impl->takeCounters();
 }
 
-} // namespace gigl::transport
+} // namespace gigl::networking

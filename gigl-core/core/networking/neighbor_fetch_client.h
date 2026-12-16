@@ -27,10 +27,10 @@
 #include <utility>
 #include <vector>
 
-#include "sampling/transport/partition_routing.h"
-#include "sampling/transport/wire_format.h"
+#include "networking/partition_routing.h"
+#include "networking/wire_format.h"
 
-namespace gigl::transport {
+namespace gigl::networking {
 
 struct PeerAddress {
     std::string host;
@@ -148,4 +148,4 @@ private:
     std::unique_ptr<Impl> _impl;
 };
 
-} // namespace gigl::transport
+} // namespace gigl::networking

@@ -37,7 +37,7 @@
 #include <vector>
 
 #include "networking/feature_types.h"
-#include "sampling/transport/neighbor_fetch_client.h"
+#include "networking/neighbor_fetch_client.h"
 #include "networking/neighbor_fetch_server.h"
 #include "networking/partition_routing.h"
 #include "networking/wire_format.h"
