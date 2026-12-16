@@ -362,7 +362,7 @@ def _all_reduce_degrees(
 
 
 # Neighbor ids scattered per step when counting neighbor occurrences; bounds the int32 ones buffer and the int64 index copy.
-_IN_DEGREE_CHUNK: Final[int] = 16_000_000
+_IN_DEGREE_CHUNK: Final[int] = 1_000_000
 
 
 @overload
