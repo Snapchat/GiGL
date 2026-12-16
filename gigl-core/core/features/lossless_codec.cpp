@@ -62,18 +62,24 @@ constexpr uint32_t kNegativeZeroBits = 0x80000000U;
 // faster, at 12-16 the two were within 15% of each other, and from 32 the copy by column runs was 10-25% faster.
 constexpr int64_t kMinMeanRunLength = 16;
 
-// Bytes per column of an encoding (makeEncodingGroup); 0 for Bit, which packs eight columns per byte.
+// Bytes per column of an encoding (makeEncodingGroup): the size of the type that encodeColumnRuns stores; 0 for Bit,
+// which packs eight columns per byte.
 int64_t elementBytes(LosslessEncoding encoding) {
     switch (encoding) {
         case LosslessEncoding::Float32:
+            return sizeof(float);
         case LosslessEncoding::Int32:
-            return 4;
+            return sizeof(int32_t);
         case LosslessEncoding::Int16:
-            return 2;
+            return sizeof(int16_t);
         case LosslessEncoding::Int8:
+            return sizeof(int8_t);
+        // Uint8Bias1 stores uint8_t like Uint8. Each encoding keeps its own case instead of a fallthrough.
+        // NOLINTNEXTLINE(bugprone-branch-clone)
         case LosslessEncoding::Uint8:
+            return sizeof(uint8_t);
         case LosslessEncoding::Uint8Bias1:
-            return 1;
+            return sizeof(uint8_t);
         case LosslessEncoding::Bit:
             return 0;
     }
