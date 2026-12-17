@@ -27,8 +27,10 @@ reversal is needed since both follow the original edge direction.
 """
 
 import heapq
+import os
 from collections import defaultdict
 from typing import Literal, Optional
+from unittest import mock
 
 import networkx as nx
 import torch
@@ -39,6 +41,7 @@ from graphlearn_torch.typing import reverse_edge_type
 from parameterized import param, parameterized
 from torch_geometric.data import Data, HeteroData
 
+from gigl.distributed.constants import PPR_NEIGHBOR_TRANSPORT_ENV
 from gigl.distributed.dist_ablp_neighborloader import DistABLPLoader
 from gigl.distributed.distributed_neighborloader import DistNeighborLoader
 from gigl.distributed.sampler_options import PPRSamplerOptions
@@ -47,6 +50,9 @@ from gigl.types.graph import (
     DEFAULT_HOMOGENEOUS_EDGE_TYPE,
     DEFAULT_HOMOGENEOUS_NODE_TYPE,
     PPR_RELATION,
+)
+from tests.test_assets.distributed.multi_partition_graph import (
+    start_native_neighbor_server_if_tcp,
 )
 from tests.test_assets.distributed.test_dataset import (
     STORY,
@@ -681,6 +687,7 @@ def _run_ppr_ablp_loader_correctness_check(
         edge_dir=edge_dir,
     )
 
+    start_native_neighbor_server_if_tcp(dataset)
     train_node_ids = dataset.train_node_ids
     if train_node_ids is None or isinstance(train_node_ids, torch.Tensor):
         raise TypeError(
@@ -1234,14 +1241,19 @@ class DistPPRSamplerTest(TestCase):
         [
             param("edge_dir_in", edge_dir="in"),
             param("edge_dir_out", edge_dir="out"),
+            # The TCP neighbor transport, end to end through DistABLPLoader.
+            param("edge_dir_out_tcp", edge_dir="out", transport="tcp"),
         ]
     )
-    def test_ppr_sampler_ablp_correctness(self, _, edge_dir: str) -> None:
+    def test_ppr_sampler_ablp_correctness(
+        self, _, edge_dir: str, transport: str = "rpc"
+    ) -> None:
         """Verify PPR scores through DistABLPLoader on a heterogeneous graph."""
-        mp.spawn(
-            fn=_run_ppr_ablp_loader_correctness_check,
-            args=(_TEST_ALPHA, _TEST_MAX_PPR_NODES, edge_dir),
-        )
+        with mock.patch.dict(os.environ, {PPR_NEIGHBOR_TRANSPORT_ENV: transport}):
+            mp.spawn(
+                fn=_run_ppr_ablp_loader_correctness_check,
+                args=(_TEST_ALPHA, _TEST_MAX_PPR_NODES, edge_dir),
+            )
 
     def test_ppr_sampler_destination_only_node_type(self) -> None:
         """Verify PPR output includes destination-only node types."""
