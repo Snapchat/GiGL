@@ -8,7 +8,8 @@ If you are maintaining an older deployment that still relies on precomputed samp
 
 ## How It Works
 
-The in-memory path is currently enabled by setting `featureFlags.should_run_glt_backend` to `True` in the task config.
+The in-memory path is the default: `featureFlags.should_run_glt_backend` defaults to `"True"` when the task config
+leaves it unset. Tabularized pipelines must set it to `"False"`.
 
 At a high level:
 

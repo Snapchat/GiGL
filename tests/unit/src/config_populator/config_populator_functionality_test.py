@@ -28,6 +28,7 @@ _TEMPLATE_CONFIG_FOR_SGS = gbml_config_pb2.GbmlConfig(
     task_metadata=gbml_config_pb2.GbmlConfig.TaskMetadata(
         node_based_task_metadata=gbml_config_pb2.GbmlConfig.TaskMetadata.NodeBasedTaskMetadata()
     ),
+    feature_flags={"should_run_glt_backend": "False"},
 )
 
 _TEMPLATE_CONFIG_FOR_GLT = gbml_config_pb2.GbmlConfig(

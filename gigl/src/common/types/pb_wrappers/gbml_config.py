@@ -525,7 +525,10 @@ class GbmlConfigPbWrapper:
     @property
     def should_use_glt_backend(self) -> bool:
         """
-        Allows access to should_use_glt_backend under GbmlConfig
+        Whether this run uses the in-memory (GLT) backend, read from the ``should_run_glt_backend`` feature flag.
+
+        The flag defaults to ``"True"`` when unset. Tabularized pipelines (Subgraph Sampler, Split Generator, V1
+        trainer and inferencer) must set ``should_run_glt_backend: "False"``.
 
         Returns:
             bool: Whether to use GLT as a backend for current run
@@ -533,7 +536,7 @@ class GbmlConfigPbWrapper:
 
         return str_to_bool(
             dict(self.gbml_config_pb.feature_flags).get(
-                "should_run_glt_backend", "False"
+                "should_run_glt_backend", "True"
             )
         )
 
