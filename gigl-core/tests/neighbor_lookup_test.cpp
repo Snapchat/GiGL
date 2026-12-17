@@ -11,6 +11,7 @@
 #include <vector>
 
 using gigl::lookupNeighbors;
+using gigl::makeRegisteredCsr;
 using gigl::registerCsr;
 using gigl::RegisteredCsr;
 using gigl::setRandomSeed;
@@ -668,4 +669,76 @@ TEST(NeighborLookupTest, RegisterCsrRejectsInvalidEdgeWeights) {
                                 /*compressedIdOffset=*/0,
                                 /*withEdge=*/false));
     unregisterCsr(kSamplerForValidation);
+}
+
+TEST(NeighborLookupTest, MakeRegisteredCsrRejectsWhatRegisterCsrRejects) {
+    const torch::Tensor indices = smallIndices(torch::kLong);
+
+    const torch::Tensor indptrNotStartingAtZero = torch::tensor(std::vector<int64_t>{1, 3, 3, 4, 6}, torch::kLong);
+    EXPECT_THROW(makeRegisteredCsr(indptrNotStartingAtZero,
+                                   indices,
+                                   /*edgeIds=*/std::nullopt,
+                                   /*edgeWeights=*/std::nullopt,
+                                   kOffset,
+                                   /*withEdge=*/false),
+                 c10::Error);
+
+    const torch::Tensor indptrPastIndices = torch::tensor(std::vector<int64_t>{0, 3, 3, 4, 7}, torch::kLong);
+    EXPECT_THROW(makeRegisteredCsr(indptrPastIndices,
+                                   indices,
+                                   /*edgeIds=*/std::nullopt,
+                                   /*edgeWeights=*/std::nullopt,
+                                   kOffset,
+                                   /*withEdge=*/false),
+                 c10::Error);
+
+    const torch::Tensor shortEdgeIds = torch::tensor(std::vector<int64_t>{0, 1, 2}, torch::kLong);
+    EXPECT_THROW(makeRegisteredCsr(smallIndptr(),
+                                   indices,
+                                   shortEdgeIds,
+                                   /*edgeWeights=*/std::nullopt,
+                                   kOffset,
+                                   /*withEdge=*/true),
+                 c10::Error);
+}
+
+TEST(NeighborLookupTest, MakeRegisteredCsrDropsEmptyEdgeIds) {
+    const RegisteredCsr csr = makeRegisteredCsr(smallIndptr(),
+                                                smallIndices(torch::kLong),
+                                                torch::empty({0}, torch::kLong),
+                                                /*edgeWeights=*/std::nullopt,
+                                                kOffset,
+                                                /*withEdge=*/false);
+
+    EXPECT_FALSE(csr.edgeIds.has_value());
+}
+
+TEST(NeighborLookupTest, LookupOverAMadeCsrEqualsTheRegisteredLookup) {
+    constexpr int64_t kSamplerForMadeCsr = 9006;
+    const std::string edgeType = "made_csr_edge";
+    registerCsr(kSamplerForMadeCsr,
+                edgeType,
+                smallIndptr(),
+                smallIndices(torch::kLong),
+                smallEdgeIds(),
+                /*edgeWeights=*/std::nullopt,
+                kOffset,
+                /*withEdge=*/true);
+    const RegisteredCsr madeCsr = makeRegisteredCsr(smallIndptr(),
+                                                    smallIndices(torch::kLong),
+                                                    smallEdgeIds(),
+                                                    /*edgeWeights=*/std::nullopt,
+                                                    kOffset,
+                                                    /*withEdge=*/true);
+    const torch::Tensor requestedIds = ids({103, 100, 101, 102});
+
+    auto [madeNeighbors, madeCounts, madeEdgeIds] = lookupNeighbors(madeCsr, requestedIds, /*reqNum=*/10);
+    auto [neighbors, counts, edgeIds] = lookupNeighbors(kSamplerForMadeCsr, edgeType, requestedIds, /*reqNum=*/10);
+    unregisterCsr(kSamplerForMadeCsr);
+
+    EXPECT_TRUE(torch::equal(madeNeighbors, neighbors));
+    EXPECT_TRUE(torch::equal(madeCounts, counts));
+    ASSERT_TRUE(madeEdgeIds.has_value());
+    ASSERT_TRUE(edgeIds.has_value());
+    EXPECT_TRUE(torch::equal(*madeEdgeIds, *edgeIds));
 }
