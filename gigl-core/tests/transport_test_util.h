@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "networking/feature_types.h"
+#include "networking/neighbor_fetch_client.h"
 #include "networking/neighbor_fetch_server.h"
 #include "networking/partition_routing.h"
 #include "networking/wire_format.h"
@@ -252,6 +253,303 @@ inline std::vector<ServedEdgeType> toServedEdgeTypes(const std::vector<TestCsr>&
     return served;
 }
 
+// The TestCsrs as client edge types, all routed with the book of node type `sourceNodeTypeIndex` (0 for the
+// one-node-type test graph).
+inline std::vector<LocalEdgeType> toLocalEdgeTypes(const std::vector<TestCsr>& csrs, int32_t sourceNodeTypeIndex = 0) {
+    std::vector<LocalEdgeType> edgeTypes;
+    for (const TestCsr& csr : csrs) {
+        edgeTypes.push_back(
+            LocalEdgeType{csr.key, csr.indptr, csr.indices, csr.edgeIds, csr.compressedIdOffset, sourceNodeTypeIndex});
+    }
+    return edgeTypes;
+}
+
+// The owner table of makeTestPartition: node i belongs to partition i % numPartitions.
+inline PartitionBookView makeTestBook(int32_t numPartitions) {
+    return PartitionBookView::fromTensor(torch::arange(kTestNodeCount, torch::kLong) % numPartitions);
+}
+
+// A port on 127.0.0.1 that was bound and then closed, so a connect is refused.
+inline uint16_t closedLocalPort() {
+    asio::io_context ioContext;
+    asio::ip::tcp::acceptor acceptor(
+        ioContext, asio::ip::tcp::endpoint(asio::ip::make_address(/*str=*/"127.0.0.1"), /*port_num=*/0));
+    const uint16_t port = acceptor.local_endpoint().port();
+    acceptor.close();
+    return port;
+}
+
+namespace test_server_detail {
+
+inline constexpr uint64_t kTestMaxFrameBytes = kDefaultMaxFrameBytes;
+
+// One accepted connection of a test server. All of its handlers run on the server's single IO thread.
+class TestConnection : public std::enable_shared_from_this<TestConnection> {
+public:
+    // Called for each frame. Returns whether to keep reading from this connection.
+    using FrameHandler =
+        std::function<bool(const std::shared_ptr<TestConnection>&, const FrameHeader&, std::vector<uint8_t>&)>;
+
+    TestConnection(asio::ip::tcp::socket socket, FrameHandler handler)
+        : _socket(std::move(socket)), _handler(std::move(handler)) {}
+
+    void start() {
+        readHeader();
+    }
+
+    void send(std::vector<uint8_t> frame) {
+        _writeQueue.push_back(std::make_shared<std::vector<uint8_t>>(std::move(frame)));
+        if (_writeQueue.size() == 1) {
+            writeNext();
+        }
+    }
+
+    void close() {
+        asio::error_code ignored;
+        _socket.close(ignored);
+    }
+
+    asio::any_io_executor executor() {
+        return _socket.get_executor();
+    }
+
+private:
+    void writeNext() {
+        auto self = shared_from_this();
+        asio::async_write(_socket, asio::buffer(*_writeQueue.front()), [self](asio::error_code error, size_t) {
+            if (error) {
+                return;
+            }
+            self->_writeQueue.pop_front();
+            if (!self->_writeQueue.empty()) {
+                self->writeNext();
+            }
+        });
+    }
+
+    void readHeader() {
+        auto self = shared_from_this();
+        asio::async_read(_socket, asio::buffer(_headerBytes), [self](asio::error_code error, size_t) {
+            if (error) {
+                return;
+            }
+            FrameHeader header{};
+            const DecodeResult result = decodeFrameHeader(
+                self->_headerBytes.data(), self->_headerBytes.size(), /*maxFrameBytes=*/kTestMaxFrameBytes, header);
+            if (result.status != DecodeStatus::Ok) {
+                return;
+            }
+            self->_payload.assign(header.payloadBytes, 0);
+            asio::async_read(
+                self->_socket, asio::buffer(self->_payload), [self, header](asio::error_code error, size_t) {
+                    if (error) {
+                        return;
+                    }
+                    if (self->_handler(self, header, self->_payload)) {
+                        self->readHeader();
+                    }
+                });
+        });
+    }
+
+    asio::ip::tcp::socket _socket;
+    FrameHandler _handler;
+    std::array<uint8_t, kFrameHeaderBytes> _headerBytes{};
+    std::vector<uint8_t> _payload;
+    std::deque<std::shared_ptr<std::vector<uint8_t>>> _writeQueue;
+};
+
+// Accepts connections on 127.0.0.1 and gives each frame to `handler`, all on one IO thread of its own.
+class TestFrameServer {
+public:
+    explicit TestFrameServer(TestConnection::FrameHandler handler)
+        : _handler(std::move(handler)),
+          _acceptor(_ioContext, asio::ip::tcp::endpoint(asio::ip::make_address(/*str=*/"127.0.0.1"), /*port_num=*/0)) {
+        _port = _acceptor.local_endpoint().port();
+        acceptNext();
+        _thread = std::thread([this] { _ioContext.run(); });
+    }
+
+    ~TestFrameServer() {
+        std::promise<void> closed;
+        asio::post(_ioContext, [this, &closed] {
+            asio::error_code ignored;
+            _acceptor.close(ignored);
+            for (const std::shared_ptr<TestConnection>& connection : _connections) {
+                connection->close();
+            }
+            _connections.clear();
+            closed.set_value();
+        });
+        closed.get_future().wait();
+        _ioContext.stop();
+        _thread.join();
+    }
+
+    TestFrameServer(const TestFrameServer&) = delete;
+    TestFrameServer& operator=(const TestFrameServer&) = delete;
+
+    uint16_t port() const {
+        return _port;
+    }
+
+    // Runs `task` on the server's IO thread.
+    void post(std::function<void()> task) {
+        asio::post(_ioContext, std::move(task));
+    }
+
+private:
+    void acceptNext() {
+        _acceptor.async_accept([this](asio::error_code error, asio::ip::tcp::socket socket) {
+            if (error) {
+                return;
+            }
+            const auto connection = std::make_shared<TestConnection>(std::move(socket), _handler);
+            _connections.push_back(connection);
+            connection->start();
+            acceptNext();
+        });
+    }
+
+    TestConnection::FrameHandler _handler;
+    asio::io_context _ioContext;
+    asio::ip::tcp::acceptor _acceptor;
+    uint16_t _port = 0;
+    std::vector<std::shared_ptr<TestConnection>> _connections; // IO thread only
+    std::thread _thread;
+};
+
+} // namespace test_server_detail
+
+// Accepts connections and never writes a byte. Optionally answers HELLO or FEATURE_HELLO with HELLO_ACK for
+// `partitionIndex` and then goes silent. `schemaFingerprint` is accepted for the caller's convenience and is not
+// checked: the server always acknowledges.
+class SilentTestServer {
+public:
+    SilentTestServer(bool answerHello, int32_t partitionIndex, uint64_t schemaFingerprint)
+        : _server([answerHello, partitionIndex](const std::shared_ptr<test_server_detail::TestConnection>& connection,
+                                                const FrameHeader& header,
+                                                std::vector<uint8_t>&) {
+              if (answerHello &&
+                  (header.messageType == MessageType::Hello || header.messageType == MessageType::FeatureHello)) {
+                  connection->send(encodeHelloAck(
+                      header.requestId,
+                      HelloAckMessage{static_cast<uint32_t>(partitionIndex), test_server_detail::kTestMaxFrameBytes}));
+              }
+              return false; // go silent: read nothing more
+          }) {}
+
+    uint16_t port() const {
+        return _server.port();
+    }
+
+private:
+    test_server_detail::TestFrameServer _server;
+};
+
+// A correct server for one partition of makeTestPartition that answers HELLO at once and every NEIGHBOR_REQUEST after
+// `replyDelay`, with the same contents NeighborFetchServer would send (lookupNeighbors over the partition). It uses
+// its own Asio thread and no NeighborFetchServer code, so the client tests do not depend on server timing.
+class DelayedTestServer {
+public:
+    DelayedTestServer(int32_t partitionIndex, int32_t numPartitions, std::chrono::milliseconds replyDelay)
+        : _state(makeState(partitionIndex, numPartitions, replyDelay)), _server(makeHandler(_state)) {}
+
+    uint16_t port() const {
+        return _server.port();
+    }
+
+private:
+    struct State {
+        int32_t partitionIndex;
+        std::chrono::milliseconds replyDelay;
+        std::vector<RegisteredCsr> csrsWithEdgeIds;
+        std::vector<RegisteredCsr> csrsWithoutEdgeIds;
+    };
+
+    static std::shared_ptr<State> makeState(int32_t partitionIndex,
+                                            int32_t numPartitions,
+                                            std::chrono::milliseconds replyDelay) {
+        auto state = std::make_shared<State>();
+        state->partitionIndex = partitionIndex;
+        state->replyDelay = replyDelay;
+        for (const TestCsr& csr : makeTestPartition(partitionIndex, numPartitions)) {
+            for (const bool withEdge : {true, false}) {
+                std::vector<RegisteredCsr>& target = withEdge ? state->csrsWithEdgeIds : state->csrsWithoutEdgeIds;
+                target.push_back(makeRegisteredCsr(csr.indptr,
+                                                   csr.indices,
+                                                   csr.edgeIds,
+                                                   /*edgeWeights=*/std::nullopt,
+                                                   csr.compressedIdOffset,
+                                                   withEdge));
+            }
+        }
+        return state;
+    }
+
+    static test_server_detail::TestConnection::FrameHandler makeHandler(const std::shared_ptr<State>& state) {
+        return [state](const std::shared_ptr<test_server_detail::TestConnection>& connection,
+                       const FrameHeader& header,
+                       std::vector<uint8_t>& payload) {
+            if (header.messageType == MessageType::Hello) {
+                connection->send(encodeHelloAck(header.requestId,
+                                                HelloAckMessage{static_cast<uint32_t>(state->partitionIndex),
+                                                                test_server_detail::kTestMaxFrameBytes}));
+                return true;
+            }
+            if (header.messageType != MessageType::NeighborRequest) {
+                return false;
+            }
+            std::vector<NeighborSubRequest> subRequests;
+            if (decodeNeighborRequest(header, payload.data(), payload.size(), subRequests).status != DecodeStatus::Ok) {
+                return false;
+            }
+            const bool withEdgeIds = (header.flags & kFlagWithEdgeIds) != 0;
+            const std::vector<NeighborSubResponse> subResponses = answer(*state, withEdgeIds, subRequests);
+            auto frame = std::make_shared<std::vector<uint8_t>>(
+                encodeNeighborResponse(header.requestId, withEdgeIds, subResponses));
+            auto timer = std::make_shared<asio::steady_timer>(connection->executor(), state->replyDelay);
+            timer->async_wait([connection, frame, timer](asio::error_code error) {
+                if (!error) {
+                    connection->send(*frame);
+                }
+            });
+            return true;
+        };
+    }
+
+    static std::vector<NeighborSubResponse> answer(State& state,
+                                                   bool withEdgeIds,
+                                                   const std::vector<NeighborSubRequest>& subRequests) {
+        std::vector<NeighborSubResponse> subResponses;
+        for (const NeighborSubRequest& subRequest : subRequests) {
+            const RegisteredCsr& csr = withEdgeIds ? state.csrsWithEdgeIds.at(subRequest.edgeTypeId) :
+                                                     state.csrsWithoutEdgeIds.at(subRequest.edgeTypeId);
+            std::vector<int64_t> ids = subRequest.ids;
+            const torch::Tensor idTensor =
+                torch::from_blob(ids.data(), {static_cast<int64_t>(ids.size())}, torch::kLong);
+            auto [neighbors, counts, edgeIds] = lookupNeighbors(csr, idTensor, subRequest.requestedNeighborsPerId);
+            NeighborSubResponse response{subRequest.subRequestId, /*status=*/0, {}, {}, {}};
+            const torch::Tensor countsContiguous = counts.contiguous();
+            const torch::Tensor neighborsContiguous = neighbors.contiguous();
+            response.counts.assign(countsContiguous.data_ptr<int64_t>(),
+                                   countsContiguous.data_ptr<int64_t>() + countsContiguous.numel());
+            response.neighbors.assign(neighborsContiguous.data_ptr<int64_t>(),
+                                      neighborsContiguous.data_ptr<int64_t>() + neighborsContiguous.numel());
+            if (withEdgeIds) {
+                const torch::Tensor edgeIdsContiguous = edgeIds->contiguous();
+                response.edgeIds.assign(edgeIdsContiguous.data_ptr<int64_t>(),
+                                        edgeIdsContiguous.data_ptr<int64_t>() + edgeIdsContiguous.numel());
+            }
+            subResponses.push_back(std::move(response));
+        }
+        return subResponses;
+    }
+
+    std::shared_ptr<State> _state;
+    test_server_detail::TestFrameServer _server;
+};
+
 inline constexpr int64_t kTestFeatureNodeCount = kTestNodeCount;
 inline constexpr int64_t kTestFeatureEdgeCount = 20;
 
@@ -394,5 +692,186 @@ inline std::vector<ServedFeatureType> makeLargeTestFeaturePartition(int32_t part
 inline uint64_t testFeatureFingerprint(const std::vector<ServedFeatureType>& types, int32_t numPartitions) {
     return featureSchemaFingerprint(schemasOf(validateFeatureTypes(types)), numPartitions);
 }
+
+// A TCP relay between a client under test and a real server. Bytes from the client reach the server at once. The
+// server's bytes reach the client shaped as `Shape` says, so a test can make the client see a reply in two reads at any
+// byte, many replies in one read, or a reply that stops half way. All offsets count the server's stream of one
+// connection from its first byte (the HELLO_ACK).
+class ReplyShapingProxy {
+public:
+    struct Shape {
+        // > 0: the first splitAtByte bytes are written on their own, then, after a pause, the rest.
+        size_t splitAtByte = 0;
+        // > 0: server bytes are held for this long after the first one arrives and written together.
+        std::chrono::milliseconds coalesceFor{0};
+        // > 0: bytes after the first stallAtByte are held back until release().
+        size_t stallAtByte = 0;
+    };
+
+    ReplyShapingProxy(uint16_t upstreamPort, Shape shape) : _upstreamPort(upstreamPort), _shape(shape) {
+        _listenFd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (_listenFd < 0) {
+            throw std::runtime_error("ReplyShapingProxy: socket() failed");
+        }
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = 0;
+        ::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
+        if (::bind(_listenFd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
+            ::listen(_listenFd, 16) != 0) {
+            ::close(_listenFd);
+            throw std::runtime_error("ReplyShapingProxy: bind or listen failed");
+        }
+        socklen_t length = sizeof(address);
+        ::getsockname(_listenFd, reinterpret_cast<sockaddr*>(&address), &length);
+        _port = ntohs(address.sin_port);
+        _acceptThread = std::thread([this] { acceptLoop(); });
+    }
+
+    ~ReplyShapingProxy() {
+        _stopping.store(true);
+        _released.store(true);
+        ::shutdown(_listenFd, SHUT_RDWR);
+        {
+            const std::lock_guard<std::mutex> lock(_mutex);
+            for (const int fd : _fds) {
+                ::shutdown(fd, SHUT_RDWR);
+            }
+        }
+        _acceptThread.join();
+        for (std::thread& thread : _relayThreads) {
+            thread.join();
+        }
+        for (const int fd : _fds) {
+            ::close(fd);
+        }
+        ::close(_listenFd);
+    }
+
+    ReplyShapingProxy(const ReplyShapingProxy&) = delete;
+    ReplyShapingProxy& operator=(const ReplyShapingProxy&) = delete;
+
+    uint16_t port() const {
+        return _port;
+    }
+
+    // Lets the held bytes of `stallAtByte` through.
+    void release() {
+        _released.store(true);
+    }
+
+private:
+    void acceptLoop() {
+        while (!_stopping.load()) {
+            const int clientFd = ::accept4(_listenFd, nullptr, nullptr, SOCK_CLOEXEC);
+            if (clientFd < 0) {
+                return;
+            }
+            const int upstreamFd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            sockaddr_in address{};
+            address.sin_family = AF_INET;
+            address.sin_port = htons(_upstreamPort);
+            ::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
+            const int enable = 1;
+            ::setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable));
+            ::setsockopt(upstreamFd, IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable));
+            if (upstreamFd < 0 ||
+                ::connect(upstreamFd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
+                ::close(clientFd);
+                if (upstreamFd >= 0) {
+                    ::close(upstreamFd);
+                }
+                continue;
+            }
+            const std::lock_guard<std::mutex> lock(_mutex);
+            _fds.push_back(clientFd);
+            _fds.push_back(upstreamFd);
+            _relayThreads.emplace_back([this, clientFd, upstreamFd] { relay(clientFd, upstreamFd, /*shaped=*/false); });
+            _relayThreads.emplace_back([this, clientFd, upstreamFd] { relay(upstreamFd, clientFd, /*shaped=*/true); });
+        }
+    }
+
+    static bool sendAll(int fd, const uint8_t* bytes, size_t count) {
+        size_t sent = 0;
+        while (sent < count) {
+            const ssize_t written = ::send(fd, bytes + sent, count - sent, MSG_NOSIGNAL);
+            if (written < 0 && errno == EINTR) {
+                continue;
+            }
+            if (written <= 0) {
+                return false;
+            }
+            sent += static_cast<size_t>(written);
+        }
+        return true;
+    }
+
+    // Copies bytes from `from` to `to` until either closes.
+    void relay(int from, int to, bool shaped) {
+        std::vector<uint8_t> buffer(1 << 20);
+        size_t streamOffset = 0;
+        bool splitDone = _shape.splitAtByte == 0;
+        while (!_stopping.load()) {
+            ssize_t received = ::recv(from, buffer.data(), buffer.size(), 0);
+            if (received <= 0) {
+                break;
+            }
+            size_t count = static_cast<size_t>(received);
+            if (shaped && _shape.coalesceFor.count() > 0) {
+                const auto until = std::chrono::steady_clock::now() + _shape.coalesceFor;
+                while (count < buffer.size()) {
+                    const auto remaining =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now());
+                    pollfd descriptor{from, POLLIN, 0};
+                    if (remaining.count() <= 0 || ::poll(&descriptor, 1, static_cast<int>(remaining.count())) <= 0) {
+                        break;
+                    }
+                    received = ::recv(from, buffer.data() + count, buffer.size() - count, 0);
+                    if (received <= 0) {
+                        break;
+                    }
+                    count += static_cast<size_t>(received);
+                }
+            }
+            size_t position = 0;
+            if (shaped && !splitDone && streamOffset < _shape.splitAtByte &&
+                _shape.splitAtByte < streamOffset + count) {
+                const size_t firstPart = _shape.splitAtByte - streamOffset;
+                if (!sendAll(to, buffer.data(), firstPart)) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                position = firstPart;
+                splitDone = true;
+            }
+            if (shaped && _shape.stallAtByte > 0 && streamOffset + count > _shape.stallAtByte) {
+                const size_t allowed = _shape.stallAtByte > streamOffset ? _shape.stallAtByte - streamOffset : 0;
+                if (allowed > position && !sendAll(to, buffer.data() + position, allowed - position)) {
+                    break;
+                }
+                position = std::max(position, allowed);
+                while (!_released.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+            if (!sendAll(to, buffer.data() + position, count - position)) {
+                break;
+            }
+            streamOffset += count;
+        }
+        ::shutdown(to, SHUT_RDWR);
+    }
+
+    const uint16_t _upstreamPort;
+    const Shape _shape;
+    int _listenFd = -1;
+    uint16_t _port = 0;
+    std::atomic<bool> _stopping{false};
+    std::atomic<bool> _released{false};
+    std::mutex _mutex;
+    std::vector<int> _fds;
+    std::vector<std::thread> _relayThreads;
+    std::thread _acceptThread;
+};
 
 } // namespace gigl::networking::test
