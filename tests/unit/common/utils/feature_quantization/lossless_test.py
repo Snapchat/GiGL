@@ -4,6 +4,7 @@ from typing import Optional
 
 import torch
 from absl.testing import absltest
+from gigl_core import lossless_codec as native_lossless_codec
 from parameterized import parameterized
 
 from gigl.common.utils.feature_quantization.lossless import (
@@ -11,8 +12,33 @@ from gigl.common.utils.feature_quantization.lossless import (
     FeatureCodec,
     narrowest_integer_encoding,
 )
-from tests.test_assets.lossless_encode import encode_with_native_kernel
 from tests.test_assets.test_case import TestCase
+
+
+def _encode_with_native_kernel(
+    codec: FeatureCodec, features: torch.Tensor
+) -> torch.Tensor:
+    """Packs every column of float32 ``features`` ``[N, codec.num_columns]`` into ``uint8`` ``[N, codec.row_bytes]``.
+
+    The values are not range-checked: they must fit the codec's encodings, as they do for a codec from
+    ``FeatureCodec.from_stats`` of the same data.
+
+    Args:
+        codec: The layout to pack with.
+        features: The float32 CPU matrix to pack; column ``i`` is codec column ``i``.
+
+    Returns:
+        The packed rows.
+    """
+    packed = torch.empty(features.shape[0], codec.row_bytes, dtype=torch.uint8)
+    native_lossless_codec.encode(
+        features,
+        packed,
+        0,
+        codec.native_encoding_groups(range(codec.num_columns)),
+    )
+    return packed
+
 
 # A miniature feature set: real-valued columns around categorical id blocks of every width. Every
 # id block has an out-of-vocabulary id of -1, like a vocabulary feature.
@@ -92,7 +118,7 @@ class FeatureCodecTest(TestCase):
     def test_round_trip_is_bit_exact_including_extremes_and_non_finite_dense(
         self,
     ) -> None:
-        packed = encode_with_native_kernel(self.codec, self.features)
+        packed = _encode_with_native_kernel(self.codec, self.features)
         self.assertEqual(packed.dtype, torch.uint8)
         self.assertEqual(packed.shape, (1000, self.codec.row_bytes))
         decoded = self.codec.decode(packed)
@@ -112,14 +138,14 @@ class FeatureCodecTest(TestCase):
         codec = _fit(features)
         self.assertTrue(
             _same_bits(
-                codec.decode(encode_with_native_kernel(codec, features)), features
+                codec.decode(_encode_with_native_kernel(codec, features)), features
             )
         )
 
     def test_decode_handles_gathered_strided_misaligned_and_column_strided_rows(
         self,
     ) -> None:
-        packed = encode_with_native_kernel(self.codec, self.features)
+        packed = _encode_with_native_kernel(self.codec, self.features)
         index = torch.tensor([999, 0, 17, 17, 500, 3])
         self.assertTrue(
             _same_bits(self.codec.decode(packed[index]), self.features[index])
@@ -146,7 +172,7 @@ class FeatureCodecTest(TestCase):
             bits = torch.randint(0, 2, (50, num_bit_columns), generator=generator)
             features = torch.cat([torch.randn(50, 2), bits.float()], dim=1)
             features[:, 1] = torch.randint(-300, 300, (50,), generator=generator)
-            packed = encode_with_native_kernel(codec, features)
+            packed = _encode_with_native_kernel(codec, features)
             num_bit_bytes = (num_bit_columns + 7) // 8
             self.assertEqual(codec.row_bytes, (4 + 2 + num_bit_bytes + 3) // 4 * 4)
             self.assertTrue(_same_bits(codec.decode(packed), features))
@@ -166,7 +192,7 @@ class FeatureCodecTest(TestCase):
 
     def test_empty_batch_round_trips(self) -> None:
         empty = self.features[:0]
-        decoded = self.codec.decode(encode_with_native_kernel(self.codec, empty))
+        decoded = self.codec.decode(_encode_with_native_kernel(self.codec, empty))
         self.assertEqual(decoded.shape, (0, _NUM_COLUMNS))
 
     @parameterized.expand(
@@ -190,7 +216,7 @@ class FeatureCodecTest(TestCase):
         self.assertEqual(list(codec.column_encodings), expected)
         self.assertTrue(
             _same_bits(
-                codec.decode(encode_with_native_kernel(codec, features)), features
+                codec.decode(_encode_with_native_kernel(codec, features)), features
             )
         )
 
@@ -213,7 +239,8 @@ class FeatureCodecTest(TestCase):
         for features in (first, second):
             self.assertTrue(
                 _same_bits(
-                    merged.decode(encode_with_native_kernel(merged, features)), features
+                    merged.decode(_encode_with_native_kernel(merged, features)),
+                    features,
                 )
             )
 
@@ -234,7 +261,9 @@ class FeatureCodecTest(TestCase):
         self.assertEqual(merged.column_encodings, ("float32", "bit", "int8"))
         for part in (features, other_rank):
             self.assertTrue(
-                _same_bits(merged.decode(encode_with_native_kernel(merged, part)), part)
+                _same_bits(
+                    merged.decode(_encode_with_native_kernel(merged, part)), part
+                )
             )
 
     def test_stats_report_extremes_integrality_and_negative_zero(self) -> None:
@@ -284,7 +313,7 @@ class FeatureCodecTest(TestCase):
         )  # 9 bytes of columns, padded to a multiple of 4
         self.assertTrue(
             _same_bits(
-                codec.decode(encode_with_native_kernel(codec, features)), features
+                codec.decode(_encode_with_native_kernel(codec, features)), features
             )
         )
 
@@ -301,14 +330,14 @@ class FeatureCodecTest(TestCase):
         self.assertEqual(restored, self.codec)
         self.assertTrue(
             _same_bits(
-                restored.decode(encode_with_native_kernel(self.codec, self.features)),
+                restored.decode(_encode_with_native_kernel(self.codec, self.features)),
                 self.features,
             )
         )
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_decode_on_cuda_matches_cpu_decode(self) -> None:
-        packed = encode_with_native_kernel(self.codec, self.features)
+        packed = _encode_with_native_kernel(self.codec, self.features)
         decoded = self.codec.decode(packed.cuda())
         self.assertEqual(decoded.device.type, "cuda")
         self.assertTrue(_same_bits(decoded.cpu(), self.features))

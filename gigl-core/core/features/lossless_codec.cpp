@@ -186,7 +186,7 @@ EncodingGroup makeEncodingGroup(LosslessEncoding encoding,
     // The column runs are expected to cover the positions from 0 with no gap or overlap, as
     // FeatureCodec.native_encoding_groups and column_runs build them. This is not checked: a gap would leave bytes of
     // a torch::empty output unwritten.
-    for (const auto& [column, position, length] : columnRuns) {
+    for (auto [column, position, length] : columnRuns) {
         if (column < 0 || position < 0 || length < 0 || length > columnLimit - column ||
             length > std::numeric_limits<int64_t>::max() - position) {
             throw std::invalid_argument("a lossless column run is out of range");
@@ -374,7 +374,7 @@ void losslessEncode(const torch::Tensor& features,
     }
     std::sort(byteRanges.begin(), byteRanges.end());
     int64_t usedBytes = 0;
-    for (const auto& [byteOffset, numBytes] : byteRanges) {
+    for (auto [byteOffset, numBytes] : byteRanges) {
         if (byteOffset != usedBytes) {
             throw std::invalid_argument(
                 "lossless encoding groups must cover their bytes from 0 with no gap or overlap");
