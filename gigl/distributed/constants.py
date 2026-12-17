@@ -225,6 +225,39 @@ def resolve_ppr_merge_edge_type_rpcs() -> bool:
     return _on_off_from_env(PPR_MERGE_EDGE_TYPE_RPCS_ENV)
 
 
+# Window length, in batches, of the opt-in sampling statistics (see ``gigl/distributed/utils/sampling_stats.py``).
+# With a positive value N, every sampling worker logs one ``GLT_SAMPLING_STATS`` line per N batches it produces and every
+# loader logs one ``GLT_LOADER_STATS`` line per N batches it consumes. Each line holds per-batch means of the phase
+# times and counts over the window, plus the window's wall and CPU time.
+# Allowed values: a non-negative integer. Unset, empty, "0", negative and non-integer values (the last two with a
+# warning) mean off, and then no statistics object is created and each hook costs one ``is None`` check.
+# The variable must be set on the process that builds the loader: sampling workers inherit it. Read per process, so it
+# needs no agreement between nodes.
+SAMPLING_STATS_EVERY_N_BATCHES_ENV: Final[str] = "GIGL_SAMPLING_STATS_EVERY_N_BATCHES"
+
+# Comma-separated ``key=value`` pairs (for example ``phase=baseline_a,seed=3``) appended to the scope of every stats line,
+# so that lines of different runs in one log can be told apart. Keys and values may only contain ``[A-Za-z0-9_.-]``; any
+# other value is ignored with a warning. Unset or empty means no tags. Read per process, so it needs no agreement between
+# nodes.
+SAMPLING_STATS_TAGS_ENV: Final[str] = "GIGL_SAMPLING_STATS_TAGS"
+
+# Opt-in client-side RPC statistics of the sampling workers, added to the ``GLT_SAMPLING_STATS`` line: per neighbor round
+# local-lookup, stitch and payload sizes, the executor hand-off times of the PPR C++ calls (queue, run, resume), and an
+# event-loop lag probe. Truthy values are "1" and "true" (case-insensitive); anything else, or unset, means off. It only
+# has an effect when ``GIGL_SAMPLING_STATS_EVERY_N_BATCHES`` is positive. It only times client-side work, so it is per
+# process and needs no agreement between nodes.
+SAMPLING_RPC_STATS_ENV: Final[str] = "GIGL_SAMPLING_RPC_STATS"
+
+# Opt-in frontier-size histograms of the sampling workers (see ``FrontierStats`` in
+# ``gigl/distributed/utils/sampling_stats.py``): node ids per neighbor request to a remote partition, total frontier size per
+# PPR iteration (overall and by iteration index), remote partitions and local ids per neighbor round, and PPR iterations
+# per walk. They are logged as one ``GLT_FRONTIER_STATS`` line per window. Truthy values are "1" and "true"
+# (case-insensitive); anything else, or unset, means off. It only has an effect when
+# ``GIGL_SAMPLING_STATS_EVERY_N_BATCHES`` is positive. It only records client-side sizes, so it is per process and needs no
+# agreement between nodes.
+SAMPLING_FRONTIER_STATS_ENV: Final[str] = "GIGL_SAMPLING_FRONTIER_STATS"
+
+
 class NeighborTransport(str, Enum):
     """How a PPR sampler fetches neighbor rows of nodes owned by other partitions."""
 

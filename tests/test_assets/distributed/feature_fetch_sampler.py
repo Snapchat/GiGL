@@ -92,6 +92,8 @@ def bare_sampler(
         sampler.dist_node_feature, sampler.dist_edge_feature = features
     sampler._feature_fetch_client = client
     sampler._feature_type_index_by_key = index_by_key or {}
+    sampler._stats = None
+    sampler._loop_lag_probe = None
     return sampler
 
 

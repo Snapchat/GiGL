@@ -1,8 +1,9 @@
 import asyncio
+import time
 from collections import defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass
-from typing import Optional, Union, cast
+from typing import Any, Callable, Optional, Union, cast
 
 import torch
 
@@ -36,6 +37,8 @@ from gigl.distributed.utils.dist_typed_sampler import (
     compute_typed_channel_target_counts,
     parse_typed_channel_ratio_groups,
 )
+from gigl.distributed.utils.rpc_stats import timed_run_in_executor
+from gigl.distributed.utils.sampling_stats import SamplingStats
 from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE, is_label_edge_type
 
 logger = Logger()
@@ -572,6 +575,69 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             else edge_type
         )
 
+    def _run_in_executor(
+        self, stats_key: str, func: Callable[..., Any], *args: Any
+    ) -> Any:
+        """Runs ``func`` on the default executor and returns an awaitable for its result.
+
+        With sampling statistics on, the awaitable adds the submit-to-result wall time to ``stats_key``. That time is
+        spent off the event-loop thread (queueing for and running in an executor thread), so it is awaited time, not
+        loop CPU. The clock is local to each call, so concurrent calls are each counted in full. With statistics off
+        this is a plain ``run_in_executor`` call.
+        """
+        loop = asyncio.get_running_loop()
+        stats = self._stats
+        if stats is None:
+            return loop.run_in_executor(None, func, *args)
+        return self._timed_executor_call(stats, stats_key, loop, func, *args)
+
+    async def _timed_executor_call(
+        self,
+        stats: SamplingStats,
+        stats_key: str,
+        loop: asyncio.AbstractEventLoop,
+        func: Callable[..., Any],
+        *args: Any,
+    ) -> Any:
+        start = time.perf_counter()
+        if self._rpc_stats_enabled:
+            result = await timed_run_in_executor(stats, loop, func, *args)
+        else:
+            result = await loop.run_in_executor(None, func, *args)
+        stats.add(stats_key, (time.perf_counter() - start) * 1e3)
+        return result
+
+    def _timed_inducer_call(
+        self, stats_key: str, func: Callable[..., Any], *args: Any
+    ) -> Any:
+        """Calls ``func`` on the loop thread, adding its wall time to ``stats_key`` when statistics are on."""
+        stats = self._stats
+        if stats is None:
+            return func(*args)
+        start = time.perf_counter()
+        result = func(*args)
+        stats.add(stats_key, (time.perf_counter() - start) * 1e3)
+        return result
+
+    def _record_batch_size(
+        self,
+        sample_output: Union[SamplerOutput, HeteroSamplerOutput],
+        metadata: dict[str, Any],
+    ) -> None:
+        """Adds the node and PPR edge counts of one sampled batch to the statistics."""
+        assert self._stats is not None
+        if isinstance(sample_output, HeteroSamplerOutput):
+            num_nodes = sum(nodes.numel() for nodes in sample_output.node.values())
+            num_edges = 0
+            for metadata_key, metadata_value in metadata.items():
+                if metadata_key.startswith(PPR_EDGE_INDEX_METADATA_KEY):
+                    num_edges += metadata_value.shape[1]
+        else:
+            num_nodes = sample_output.node.numel()
+            num_edges = metadata["edge_index"].shape[1]
+        self._stats.add("nodes_per_batch", num_nodes)
+        self._stats.add("ppr_edges_per_batch", num_edges)
+
     async def _batch_fetch_neighbors_merged(
         self,
         nodes_by_edge_type_id: dict[int, torch.Tensor],
@@ -817,10 +883,9 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         """
         if seed_node_type is None:
             seed_node_type = DEFAULT_HOMOGENEOUS_NODE_TYPE
-        loop = asyncio.get_running_loop()
 
-        ppr_state = await loop.run_in_executor(
-            None,
+        ppr_state = await self._run_in_executor(
+            "ppr_state_init_ms",
             PPRForwardPush,
             seed_nodes,
             self._node_type_to_id[seed_node_type],
@@ -832,6 +897,7 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         )
 
         fetch_iteration_count = 0
+        iteration_count = 0
 
         # TODO: If Python/C++ boundary overhead in this loop becomes a blocker,
         # consider a coarser C++ PPR iteration API while keeping Python
@@ -844,33 +910,61 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             # ppr_scores_.
             # The pybind wrapper releases the GIL, but a direct call would still
             # occupy this coroutine's event-loop thread until C++ returns.
-            nodes_by_edge_type_id = await loop.run_in_executor(
-                None, ppr_state.drain_queue
+            nodes_by_edge_type_id = await self._run_in_executor(
+                "ppr_drain_ms", ppr_state.drain_queue
             )
             if nodes_by_edge_type_id is None:
                 break
+            if self._stats is not None:
+                self._stats.add("ppr_iterations", 1)
+            if self._frontier_stats is not None:
+                frontier_size = 0
+                for frontier_ids in nodes_by_edge_type_id.values():
+                    frontier_size += frontier_ids.numel()
+                self._frontier_stats.record_iteration(iteration_count, frontier_size)
+            iteration_count += 1
 
             fetch_budget_remaining = (
                 self._max_fetch_iterations is None
                 or fetch_iteration_count < self._max_fetch_iterations
             )
             if nodes_by_edge_type_id and fetch_budget_remaining:
-                fetched_by_edge_type_id = await self._batch_fetch_neighbors(
-                    nodes_by_edge_type_id
-                )
+                if self._stats is None:
+                    fetched_by_edge_type_id = await self._batch_fetch_neighbors(
+                        nodes_by_edge_type_id
+                    )
+                else:
+                    fetch_start = time.perf_counter()
+                    fetched_by_edge_type_id = await self._batch_fetch_neighbors(
+                        nodes_by_edge_type_id
+                    )
+                    self._stats.add(
+                        "ppr_neighbor_fetch_ms",
+                        (time.perf_counter() - fetch_start) * 1e3,
+                    )
+                    self._stats.add(
+                        "ppr_neighbor_fetch_count", len(nodes_by_edge_type_id)
+                    )
+                    for fetched in fetched_by_edge_type_id.values():
+                        self._stats.add("ppr_fetched_nodes", fetched.node_ids.numel())
+                        self._stats.add(
+                            "ppr_fetched_neighbors", fetched.flat_neighbor_ids.numel()
+                        )
                 fetch_iteration_count += 1
             else:
                 # Fetch budget exhausted; push_residuals will use the existing neighbor cache.
                 fetched_by_edge_type_id = {}
 
-            await loop.run_in_executor(
-                None,
+            await self._run_in_executor(
+                "ppr_push_ms",
                 ppr_state.push_residuals,
                 fetched_by_edge_type_id,
             )
 
-        arrays = await loop.run_in_executor(
-            None,
+        if self._frontier_stats is not None:
+            self._frontier_stats.record_walk(iteration_count)
+        arrays = await self._run_in_executor(
+            "ppr_extract_ms",
             self._extract_ppr_state_top_k,
             ppr_state,
         )
@@ -1193,6 +1287,13 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
         is_hetero = self.dist_graph.data_cls == "hetero"
         metadata = sample_loop_inputs.metadata
         nodes_to_sample = sample_loop_inputs.nodes_to_sample
+        if self._stats is not None:
+            if isinstance(nodes_to_sample, dict):
+                num_ppr_seeds = sum(seeds.numel() for seeds in nodes_to_sample.values())
+            else:
+                num_ppr_seeds = nodes_to_sample.numel()
+            self._stats.add("seeds_per_batch", input_seeds.numel())
+            self._stats.add("ppr_seeds", num_ppr_seeds)
 
         # The inducer is GLT's C++ data structure that maintains a global-ID →
         # local-index mapping for the subgraph being built.  It serves two roles:
@@ -1223,8 +1324,8 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             # Register all seeds (anchors + supervision nodes for ABLP) with the
             # inducer first, so they occupy the lowest local indices.  source_dict maps
             # NodeType -> global IDs (same values as nodes_to_sample).
-            source_dict: dict[NodeType, torch.Tensor] = inducer.init_node(
-                nodes_by_seed_type
+            source_dict: dict[NodeType, torch.Tensor] = self._timed_inducer_call(
+                "induce_init_ms", inducer.init_node, nodes_by_seed_type
             )
 
             # Compute PPR for all seed types concurrently, collecting flat global
@@ -1240,6 +1341,8 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             # which is most beneficial when there are 2+ distinct seed node types
             # (e.g. cross-type supervision edges like user→story).
             seed_types = list(nodes_by_seed_type.keys())
+            if self._stats is not None:
+                self._stats.add("ppr_walks", len(seed_types))
             typed_ppr_channel_target_counts = self._typed_ppr_channel_target_counts
             if typed_ppr_channel_target_counts is None:
                 ppr_results = await asyncio.gather(
@@ -1316,7 +1419,9 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             #   cols_dict[EdgeType]     -> flat local destination indices, one
             #                              per neighbor in the same order as the
             #                              flat_ids passed in neighbor_dict
-            new_nodes_dict, rows_dict, cols_dict = inducer.induce_next(neighbor_dict)
+            new_nodes_dict, rows_dict, cols_dict = self._timed_inducer_call(
+                "induce_ms", inducer.induce_next, neighbor_dict
+            )
 
             # node_dict = seeds (already in source_dict) + PPR neighbors not
             # previously registered.  merge_dict appends tensors into lists;
@@ -1361,8 +1466,8 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
                 (
                     sampled_edges,
                     cached_owner_masks_by_walk,
-                ) = await asyncio.get_running_loop().run_in_executor(
-                    None,
+                ) = await self._run_in_executor(
+                    "ppr_sampled_edge_extract_ms",
                     self._extract_original_edges_from_ppr_caches,
                     node_dict,
                     ppr_cache_states_by_walk,
@@ -1474,8 +1579,12 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
 
             # Register seeds; local indices 0..N-1 are assigned internally.
             # source_nodes holds their global IDs (same values as nodes_to_sample).
-            source_nodes = inducer.init_node(homogeneous_nodes_to_sample)
+            source_nodes = self._timed_inducer_call(
+                "induce_init_ms", inducer.init_node, homogeneous_nodes_to_sample
+            )
 
+            if self._stats is not None:
+                self._stats.add("ppr_walks", 1)
             ppr_result = await self._compute_ppr_scores(
                 homogeneous_nodes_to_sample, None
             )
@@ -1493,8 +1602,12 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             #   rows: flat local source indices (one per neighbor, expanded).
             #   cols: flat local destination indices for every neighbor, in the
             #         same order as homogeneous_flat_ids.
-            new_nodes, rows, cols = inducer.induce_next(
-                source_nodes, homogeneous_flat_ids, homogeneous_valid_counts
+            new_nodes, rows, cols = self._timed_inducer_call(
+                "induce_ms",
+                inducer.induce_next,
+                source_nodes,
+                homogeneous_flat_ids,
+                homogeneous_valid_counts,
             )
             all_nodes = torch.cat([source_nodes, new_nodes])
 
@@ -1518,4 +1631,6 @@ class DistPPRNeighborSampler(BaseDistNeighborSampler):
             )
 
         self.inducer_pool.put(inducer)
+        if self._stats is not None:
+            self._record_batch_size(sample_output, metadata)
         return sample_output
