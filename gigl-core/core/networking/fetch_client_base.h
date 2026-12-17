@@ -69,7 +69,7 @@ struct FetchClientBaseConfig {
     std::string className;     // for messages: "NeighborFetchClient"
     std::string fetchName;     // for messages: "neighbor fetch"
     std::string counterPrefix; // "tcp_" or "tcp_feature_"
-    MessageType helloType;     // Hello or FeatureHello
+    bool featureHello;         // a feature connection: FeatureHello instead of Hello
     uint64_t schemaFingerprint;
     int32_t partitionIndex;
     int32_t numPartitions;
@@ -77,6 +77,8 @@ struct FetchClientBaseConfig {
     double requestTimeoutSeconds;   // > 0
     uint64_t maxFrameBytes;         // >= 1
     int32_t connectionsPerPeer = 1; // [1, 8]
+    // A connection's receive buffer holds one whole frame. One larger than this is freed after its frame is handled.
+    uint64_t retainedReceiveBufferBytes = 1ULL << 20;
     std::shared_ptr<SubmitGate> testSubmitGate;
 };
 
@@ -102,8 +104,11 @@ public:
         uint64_t serverMaxFrameBytes = 0; // from the HelloAck
         std::deque<std::shared_ptr<const SendBuffer>> writeQueue;
         bool writing = false;
-        std::array<uint8_t, kFrameHeaderBytes> headerBytes{};
-        std::vector<uint8_t> controlPayload; // a HelloAck or Error payload
+        std::array<uint8_t, kFramePrefixBytes> prefixBytes{};
+        // The frame being read, prefix included: 8-byte aligned, as verifyFrame() needs. Not zero-filled.
+        std::unique_ptr<uint64_t[]> receiveBuffer;
+        uint64_t receiveCapacity = 0; // bytes
+        uint64_t frameBytes = 0;      // of the frame in receiveBuffer
         // Bytes read ahead of what readExactly() was asked for: inputBuffer[inputBegin, inputEnd). Allocated on the
         // first small read.
         std::vector<uint8_t> inputBuffer;
@@ -245,9 +250,10 @@ protected:
 
     // The handshake is done: send what was waiting for it.
     virtual void onConnectionReady(Connection& connection) = 0;
-    // A frame that is not HelloAck, Error or Goodbye has arrived; its payload is unread. Read it with readExactly()
-    // and end with readHeader(connection), or fail the peer.
-    virtual void onReplyHeader(Connection& connection, const FrameHeader& header) = 0;
+    // A verified frame that is not HelloAck, Error or Goodbye has arrived. It lives in the connection's receive buffer,
+    // which the next frame reuses, so nothing may keep a pointer into it. The base reads the next frame afterwards
+    // unless the hook failed the peer.
+    virtual void onReply(Connection& connection, const wire::Frame& frame) = 0;
     // The server could not answer request frame `requestId`: fail the fetches of that frame only.
     virtual void onLookupFailed(Connection& connection, uint64_t requestId, const std::string& cause) = 0;
     // The peer is failed for good and its sockets are closed (also at shutdown): fail every fetch that waits on it
@@ -531,8 +537,8 @@ protected:
 
     // Waits for the next frame of the connection.
     void readHeader(Connection& connection) {
-        readExactly(connection, connection.headerBytes.data(), connection.headerBytes.size(), [this, &connection] {
-            onHeader(connection);
+        readExactly(connection, connection.prefixBytes.data(), connection.prefixBytes.size(), [this, &connection] {
+            onPrefix(connection);
         });
     }
 
@@ -592,7 +598,8 @@ private:
     };
 
     static constexpr std::chrono::milliseconds kDeadlineCheckInterval{10};
-    static constexpr uint64_t kMaxControlPayloadBytes = 1ULL << 20;
+    // The most bytes a frame may have before the handshake is done (a HelloAck or an Error).
+    static constexpr uint64_t kMaxHandshakeFrameBytes = 1ULL << 20;
     // The size of a connection's input buffer, and the size above which a read goes straight to its destination.
     static constexpr size_t kInputBufferBytes = 64ULL << 10;
     static constexpr size_t kDirectReadMinBytes = 32ULL << 10;
@@ -612,6 +619,7 @@ private:
         if (config.maxFrameBytes < 1) {
             reject("maxFrameBytes must be at least 1");
         }
+        config.maxFrameBytes = std::min(config.maxFrameBytes, kMaxFrameBytes);
         if (config.connectionsPerPeer < 1 || config.connectionsPerPeer > 8) {
             reject("connectionsPerPeer must be in [1, 8]");
         }
@@ -715,7 +723,7 @@ private:
                 const HelloMessage hello{_base.schemaFingerprint,
                                          static_cast<uint32_t>(_base.partitionIndex),
                                          static_cast<uint32_t>(_creatorProcessId)};
-                std::vector<uint8_t> frame = encodeHello(/*requestId=*/0, hello, _base.helloType);
+                flatbuffers::DetachedBuffer frame = encodeHello(/*requestId=*/0, hello, _base.featureHello);
                 send(connection,
                      std::make_shared<const SendBuffer>(std::move(frame)),
                      /*subRequestCount=*/0,
@@ -758,86 +766,93 @@ private:
                           });
     }
 
-    // The frames the base reads itself: HelloAck and Error. Every other type is a client's reply.
-    static bool isControlFrame(MessageType messageType) {
-        return messageType == MessageType::HelloAck || messageType == MessageType::Error;
-    }
-
-    void onHeader(Connection& connection) {
-        FrameHeader header{};
-        // The client applies its own size limit to reply frames, so that it can name the setting.
-        const DecodeResult result = decodeFrameHeader(
-            connection.headerBytes.data(), connection.headerBytes.size(), std::numeric_limits<uint64_t>::max(), header);
+    // The size prefix has arrived: read the whole frame into the receive buffer.
+    void onPrefix(Connection& connection) {
+        const bool handshaking = connection.state != ConnectionState::Ready;
+        const uint64_t limit =
+            handshaking ? std::min(kMaxHandshakeFrameBytes, _base.maxFrameBytes) : _base.maxFrameBytes;
+        uint64_t frameBytes = 0;
+        const DecodeResult result = decodeFramePrefix(connection.prefixBytes.data(), limit, frameBytes);
         if (result.status != DecodeStatus::Ok) {
-            protocolError(connection, result.errorMessage);
+            protocolError(connection,
+                          result.errorMessage +
+                              "; raise GIGL_NATIVE_FETCH_MAX_FRAME_BYTES (it must be the same on every node) or ask "
+                              "for less per fetch");
             return;
         }
-        if (isControlFrame(header.messageType)) {
-            if (header.payloadBytes > std::min(kMaxControlPayloadBytes, _base.maxFrameBytes)) {
-                protocolError(connection, "a control frame of " + std::to_string(header.payloadBytes) + " bytes");
-                return;
-            }
-            connection.controlPayload.assign(header.payloadBytes, /*value=*/0);
-            if (header.payloadBytes == 0) {
-                onControlFrame(connection, header);
-                return;
-            }
-            readExactly(connection,
-                        connection.controlPayload.data(),
-                        connection.controlPayload.size(),
-                        [this, &connection, header] { onControlFrame(connection, header); });
-            return;
+        if (connection.receiveCapacity < frameBytes) {
+            connection.receiveBuffer.reset(); // free the old block before allocating the new one
+            connection.receiveBuffer.reset(new uint64_t[frameBytes / sizeof(uint64_t)]);
+            connection.receiveCapacity = frameBytes;
         }
-        if (header.messageType == MessageType::Goodbye) {
-            failPeer(*connection.peer, "the peer sent GOODBYE and is shutting down");
-            return;
-        }
-        onReplyHeader(connection, header);
+        auto* frame = reinterpret_cast<uint8_t*>(connection.receiveBuffer.get());
+        std::memcpy(frame, connection.prefixBytes.data(), kFramePrefixBytes);
+        readExactly(connection,
+                    frame + kFramePrefixBytes,
+                    frameBytes - kFramePrefixBytes,
+                    [this, &connection, frameBytes] { onFrame(connection, frameBytes); });
     }
 
-    void onControlFrame(Connection& connection, const FrameHeader& header) {
-        const std::vector<uint8_t>& payload = connection.controlPayload;
-        if (header.messageType == MessageType::HelloAck) {
-            onHelloAck(connection, header);
+    void onFrame(Connection& connection, uint64_t frameBytes) {
+        connection.frameBytes = frameBytes;
+        std::string error;
+        const wire::Frame* frame =
+            verifyFrame(reinterpret_cast<const uint8_t*>(connection.receiveBuffer.get()), frameBytes, error);
+        if (frame == nullptr) {
+            protocolError(connection, error);
+            return;
+        }
+        switch (frame->body_type()) {
+            case wire::Body::HelloAck:
+                onHelloAck(connection, *frame->body_as_HelloAck());
+                break;
+            case wire::Body::Error:
+                onError(connection, frame->request_id(), *frame->body_as_Error());
+                break;
+            case wire::Body::Goodbye:
+                failPeer(*connection.peer, "the peer sent GOODBYE and is shutting down");
+                break;
+            default:
+                if (connection.state != ConnectionState::Ready) {
+                    protocolError(connection, "a reply before the handshake is done");
+                    break;
+                }
+                onReply(connection, *frame);
+                break;
+        }
+        if (connection.state == ConnectionState::Closed) {
+            return;
+        }
+        if (connection.receiveCapacity > _base.retainedReceiveBufferBytes) {
+            connection.receiveBuffer.reset();
+            connection.receiveCapacity = 0;
+        }
+        readHeader(connection);
+    }
+
+    void onError(Connection& connection, uint64_t requestId, const wire::Error& error) {
+        const std::string message = error.message() == nullptr ? std::string() : error.message()->str();
+        const std::string text = "the peer reported " + errorCodeName(error.error_code()) + ": " + message;
+        if (error.error_code() == static_cast<uint32_t>(ErrorCode::LookupFailed)) {
+            onLookupFailed(connection, requestId, text);
         } else {
-            ErrorMessage error{};
-            const DecodeResult result = decodeError(header, payload.data(), payload.size(), error);
-            if (result.status != DecodeStatus::Ok) {
-                protocolError(connection, result.errorMessage);
-                return;
-            }
-            const std::string text = "the peer reported " + errorCodeName(error.errorCode) + ": " + error.message;
-            if (error.errorCode == static_cast<uint32_t>(ErrorCode::LookupFailed)) {
-                onLookupFailed(connection, error.requestId, text);
-            } else {
-                failPeer(*connection.peer, text);
-            }
-        }
-        if (connection.state != ConnectionState::Closed) {
-            readHeader(connection);
+            failPeer(*connection.peer, text);
         }
     }
 
-    void onHelloAck(Connection& connection, const FrameHeader& header) {
+    void onHelloAck(Connection& connection, const wire::HelloAck& ack) {
         const Peer& peer = *connection.peer;
-        HelloAckMessage ack{};
-        const DecodeResult result =
-            decodeHelloAck(header, connection.controlPayload.data(), connection.controlPayload.size(), ack);
-        if (result.status != DecodeStatus::Ok) {
-            protocolError(connection, result.errorMessage);
-            return;
-        }
         if (connection.state != ConnectionState::Handshaking) {
             protocolError(connection, "HELLO_ACK outside the handshake");
             return;
         }
-        if (static_cast<int32_t>(ack.serverPartitionIndex) != peer.address.partitionIndex) {
+        if (static_cast<int32_t>(ack.server_partition_index()) != peer.address.partitionIndex) {
             failPeer(*connection.peer,
-                     "the server at this address serves partition " + std::to_string(ack.serverPartitionIndex) +
+                     "the server at this address serves partition " + std::to_string(ack.server_partition_index()) +
                          ", not partition " + std::to_string(peer.address.partitionIndex));
             return;
         }
-        connection.serverMaxFrameBytes = ack.maxFrameBytes;
+        connection.serverMaxFrameBytes = std::min(ack.max_frame_bytes(), kMaxFrameBytes);
         connection.state = ConnectionState::Ready;
         onConnectionReady(connection);
     }
@@ -862,11 +877,11 @@ private:
             }
             for (const std::unique_ptr<Connection>& connection : peer->connections) {
                 if (connection->state == ConnectionState::Ready && !connection->writing) {
-                    // Best effort and never blocking: a 32-byte frame fits any socket buffer that is not already full.
-                    const std::vector<uint8_t> goodbye = encodeGoodbye(/*requestId=*/0);
+                    // Best effort and never blocking: a small frame fits any socket buffer that is not already full.
+                    const flatbuffers::DetachedBuffer goodbye = encodeGoodbye(/*requestId=*/0);
                     asio::error_code ignored;
                     connection->socket.non_blocking(true, ignored);
-                    connection->socket.write_some(asio::buffer(goodbye), ignored);
+                    connection->socket.write_some(asio::buffer(goodbye.data(), goodbye.size()), ignored);
                 }
             }
             failPeer(*peer, _shutdownMessage);

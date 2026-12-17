@@ -47,9 +47,9 @@ constexpr std::chrono::milliseconds kAcceptRetryDelay{10};
 constexpr std::chrono::seconds kAcceptErrorLogInterval{60};
 // The first frame of a connection is a HELLO or FEATURE_HELLO, which is a few dozen bytes. A longer first frame is
 // refused before any of it is read, so a peer that has not said hello cannot make the server allocate.
-constexpr uint64_t kMaxFirstFramePayloadBytes = 4096;
-// A payload of at most this size is read into a buffer of exactly its size. A larger payload is read in pieces of this
-// size and the buffer grows by one piece (zero-filled) before the piece arrives, so a header that announces a huge
+constexpr uint64_t kMaxFirstFrameBytes = 4096;
+// A frame of at most this size is read into a buffer of exactly its size. A larger frame is read in pieces of this
+// size and the buffer grows by one piece (zero-filled) before the piece arrives, so a prefix that announces a huge
 // frame costs about one piece plus the bytes the peer has sent so far, not the announced size. While it grows, the
 // vector can briefly hold up to about three times the bytes received (the old block, the new block and the copy).
 constexpr uint64_t kPayloadReadChunkBytes = 1ULL << 20;
@@ -96,8 +96,32 @@ struct QueuedFrame {
     uint64_t featureBudgetBytes;
 };
 
-std::shared_ptr<const SendBuffer> makeSendBuffer(std::vector<uint8_t> frame) {
+std::shared_ptr<const SendBuffer> makeSendBuffer(flatbuffers::DetachedBuffer frame) {
     return std::make_shared<const SendBuffer>(std::move(frame));
+}
+
+// A copy of a verified request frame, owned by the work that serves it after the connection's buffers have moved on.
+// 8-byte aligned, as the frame's int64 vectors need.
+class OwnedFrame {
+public:
+    OwnedFrame(const uint8_t* frame, size_t frameBytes)
+        : _words(new uint64_t[(frameBytes + 7) / 8]), _bytes(frameBytes) {
+        std::memcpy(_words.get(), frame, frameBytes);
+    }
+    [[nodiscard]] const wire::Frame& root() const {
+        return *wire::GetSizePrefixedFrame(_words.get());
+    }
+
+private:
+    std::unique_ptr<uint64_t[]> _words;
+    size_t _bytes;
+};
+
+const int64_t kEmptyIds = 0;
+
+// The ids of a sub-request, never null (an empty vector may be left out of the frame).
+const int64_t* idsOf(const flatbuffers::Vector<int64_t>* ids) {
+    return ids == nullptr || ids->size() == 0 ? &kEmptyIds : ids->data();
 }
 
 // Bounds the bytes of feature responses that exist at once across every connection: from the start of a gather until
@@ -272,11 +296,11 @@ std::vector<ServedCsr> buildServedCsrs(const std::vector<ServedEdgeType>& edgeTy
     return served;
 }
 
-std::vector<int64_t> toInt64Vector(const torch::Tensor& tensor) {
+// Writes the tensor's values (as int64) straight from its memory into the builder.
+flatbuffers::Offset<flatbuffers::Vector<int64_t>> createInt64Vector(flatbuffers::FlatBufferBuilder& builder,
+                                                                    const torch::Tensor& tensor) {
     const torch::Tensor contiguous = tensor.to(torch::kInt64).contiguous();
-    const int64_t* begin = contiguous.data_ptr<int64_t>();
-    std::vector<int64_t> values(begin, begin + contiguous.numel());
-    return values;
+    return builder.CreateVector(contiguous.data_ptr<int64_t>(), static_cast<size_t>(contiguous.numel()));
 }
 
 // For each feature type, the row width of every storeMask, or -1 for a mask that names a store the type lacks (and for
@@ -356,14 +380,24 @@ void unregisterConnection(ServerCore& core, const std::shared_ptr<Connection>& c
 // What a connection's first frame made it.
 enum class ConnectionKind { Unknown, Neighbor, Feature };
 
+// One sub-request of a FEATURE_REQUEST and the size of its answer. ids points into FeatureWork::request.
+struct FeatureEntry {
+    uint64_t subRequestId;
+    uint32_t featureTypeId;
+    uint32_t storeMask;
+    const int64_t* ids;
+    uint64_t rowCount;
+    uint64_t rowBytes;
+};
+
 // One FEATURE_REQUEST, validated and sized, on its way through the feature budget and the feature pool. The pool
 // reads every field except waitingTicket; the connection's strand writes only waitingTicket, so nothing is shared.
 struct FeatureWork {
     uint64_t requestId = 0;
-    std::vector<FeatureSubRequest> subRequests;
-    std::vector<FeatureSubResponse> entries; // one per sub-request, in order; rowCount and rowBytes are final
-    uint64_t frameBytes = 0;                 // featureResponseFrameBytes of the entries; at most INT64_MAX
-    uint64_t waitingTicket = 0;              // strand only: the budget ticket while waiting, else 0
+    std::shared_ptr<const OwnedFrame> request; // owns the ids
+    std::vector<FeatureEntry> entries;         // one per sub-request, in order
+    uint64_t frameBytes = 0;                   // frameBytesBound of the response: its budget and its builder size
+    uint64_t waitingTicket = 0;                // strand only: the budget ticket while waiting, else 0
 };
 
 // One client connection. Every member except the constructor arguments and _abandoned is touched only from the
@@ -462,84 +496,80 @@ private:
                 return; // resumed from onResponseReady and onWriteDone
             }
             const size_t buffered = _inputEnd - _inputBegin;
-            if (buffered < kFrameHeaderBytes) {
+            if (buffered < kFramePrefixBytes) {
                 startRead();
                 return;
             }
-            FrameHeader header{};
-            const DecodeResult result = decodeFrameHeader(
-                _inputBuffer.data() + _inputBegin, kFrameHeaderBytes, _core.config.maxFrameBytes, header);
+            // Every frame is a multiple of 8 bytes, so _inputBegin stays 8-byte aligned and frames are read in place.
+            const uint64_t limit = _kind == ConnectionKind::Unknown ? kMaxFirstFrameBytes : _core.config.maxFrameBytes;
+            uint64_t frameBytes = 0;
+            const DecodeResult result = decodeFramePrefix(_inputBuffer.data() + _inputBegin, limit, frameBytes);
             if (result.status != DecodeStatus::Ok) {
                 failFatal(ErrorCode::Protocol, result.errorMessage, /*requestId=*/0);
                 return;
             }
-            if (_kind == ConnectionKind::Unknown && header.payloadBytes > kMaxFirstFramePayloadBytes) {
-                failFatal(ErrorCode::Protocol, "the first frame is too long to be a HELLO", header.requestId);
-                return;
-            }
-            const uint64_t bufferedPayloadBytes = buffered - kFrameHeaderBytes;
-            if (header.payloadBytes <= bufferedPayloadBytes) {
-                _payloadData = _inputBuffer.data() + _inputBegin + kFrameHeaderBytes;
-                _payloadSize = static_cast<size_t>(header.payloadBytes);
-                _inputBegin += kFrameHeaderBytes + _payloadSize;
-                handleFrame(header);
+            if (frameBytes <= buffered) {
+                _frameData = _inputBuffer.data() + _inputBegin;
+                _frameSize = static_cast<size_t>(frameBytes);
+                _inputBegin += _frameSize;
+                handleFrame();
                 continue;
             }
-            if (kFrameHeaderBytes + header.payloadBytes <= _inputBuffer.size()) {
+            if (frameBytes <= _inputBuffer.size()) {
                 startRead(); // the whole frame fits the buffer: wait for the rest of it
                 return;
             }
-            // A large frame: move its buffered payload bytes to _payload and read the rest straight into it.
-            const uint8_t* bufferedPayload = _inputBuffer.data() + _inputBegin + kFrameHeaderBytes;
+            // A large frame: move its buffered bytes to _payload and read the rest straight into it.
+            const uint8_t* bufferedFrame = _inputBuffer.data() + _inputBegin;
             try {
-                _payload.assign(bufferedPayload, bufferedPayload + bufferedPayloadBytes);
+                _payload.assign(bufferedFrame, bufferedFrame + buffered);
             } catch (const std::bad_alloc&) {
-                failFatal(ErrorCode::Protocol, "cannot allocate the frame payload", /*requestId=*/0);
+                failFatal(ErrorCode::Protocol, "cannot allocate the frame", /*requestId=*/0);
                 return;
             }
             _inputBegin = 0;
             _inputEnd = 0;
             _reading = true;
-            readPayloadChunk(header);
+            readPayloadChunk(frameBytes);
             return;
         }
     }
 
-    // Reads the next piece of the payload: all of it when it is at most one piece, else one piece at a time, with the
-    // buffer growing by the piece.
-    void readPayloadChunk(const FrameHeader& header) {
+    // Reads the next piece of a large frame: all of it when it is at most one piece, else one piece at a time, with
+    // the buffer growing by the piece.
+    void readPayloadChunk(uint64_t frameBytes) {
         const size_t chunkStart = _payload.size();
-        const auto chunkBytes = static_cast<size_t>(std::min(header.payloadBytes - chunkStart, kPayloadReadChunkBytes));
+        const auto chunkBytes = static_cast<size_t>(std::min(frameBytes - chunkStart, kPayloadReadChunkBytes));
         try {
             _payload.resize(chunkStart + chunkBytes);
         } catch (const std::bad_alloc&) {
             _reading = false;
-            failFatal(ErrorCode::Protocol, "cannot allocate the frame payload", /*requestId=*/0);
+            failFatal(ErrorCode::Protocol, "cannot allocate the frame", /*requestId=*/0);
             return;
         }
         trackPayloadCapacity();
         asio::async_read(_socket,
                          asio::buffer(_payload.data() + chunkStart, chunkBytes),
-                         [self = shared_from_this(), header](const asio::error_code& payloadError, size_t payloadRead) {
-                             self->onPayloadChunkRead(header, payloadError, payloadRead);
+                         [self = shared_from_this(), frameBytes](const asio::error_code& error, size_t bytesRead) {
+                             self->onPayloadChunkRead(frameBytes, error, bytesRead);
                          });
     }
 
-    void onPayloadChunkRead(const FrameHeader& header, const asio::error_code& error, size_t bytesRead) {
+    void onPayloadChunkRead(uint64_t frameBytes, const asio::error_code& error, size_t bytesRead) {
         if (error) {
             _reading = false;
             closeNow();
             return;
         }
         _core.counters.bytesReceived.fetch_add(static_cast<int64_t>(bytesRead));
-        if (_payload.size() < header.payloadBytes) {
-            readPayloadChunk(header);
+        if (_payload.size() < frameBytes) {
+            readPayloadChunk(frameBytes);
             return;
         }
         _reading = false;
-        _payloadData = _payload.data();
-        _payloadSize = _payload.size();
-        handleFrame(header);
+        _frameData = _payload.data(); // operator new memory: 8-byte aligned
+        _frameSize = _payload.size();
+        handleFrame();
         if (_payload.capacity() > kRetainedPayloadBytes) {
             std::vector<uint8_t>().swap(_payload);
             trackPayloadCapacity();
@@ -548,66 +578,75 @@ private:
     }
 
     // On the strand. Running out of memory while decoding or expanding a request fails this connection only.
-    void handleFrame(const FrameHeader& header) {
-        try {
-            dispatchFrame(header);
-        } catch (const std::bad_alloc&) {
-            failFatal(ErrorCode::Protocol, "out of memory while handling the request", header.requestId);
-        }
-    }
-
-    void dispatchFrame(const FrameHeader& header) {
+    void handleFrame() {
         if (_closing || _closed) {
             return;
         }
-        if (_kind == ConnectionKind::Unknown) {
-            handleFirstFrame(header);
+        std::string error;
+        const wire::Frame* frame = verifyFrame(_frameData, _frameSize, error);
+        if (frame == nullptr) {
+            failFatal(ErrorCode::Protocol, error, /*requestId=*/0);
             return;
         }
-        switch (header.messageType) {
-            case MessageType::NeighborRequest:
+        try {
+            dispatchFrame(*frame);
+        } catch (const std::bad_alloc&) {
+            failFatal(ErrorCode::Protocol, "out of memory while handling the request", frame->request_id());
+        }
+    }
+
+    void dispatchFrame(const wire::Frame& frame) {
+        if (_kind == ConnectionKind::Unknown) {
+            handleFirstFrame(frame);
+            return;
+        }
+        switch (frame.body_type()) {
+            case wire::Body::NeighborRequest:
                 if (_kind != ConnectionKind::Neighbor) {
-                    failFatal(ErrorCode::Protocol, "a neighbor request on a feature connection", header.requestId);
+                    failFatal(ErrorCode::Protocol, "a neighbor request on a feature connection", frame.request_id());
                     return;
                 }
-                handleNeighborRequest(header);
+                handleNeighborRequest(frame);
                 return;
-            case MessageType::FeatureRequest:
+            case wire::Body::FeatureRequest:
                 if (_kind != ConnectionKind::Feature) {
-                    failFatal(ErrorCode::Protocol, "a feature request on a neighbor connection", header.requestId);
+                    failFatal(ErrorCode::Protocol, "a feature request on a neighbor connection", frame.request_id());
                     return;
                 }
-                handleFeatureRequest(header);
+                handleFeatureRequest(frame);
                 return;
-            case MessageType::Goodbye:
+            case wire::Body::Goodbye:
                 // The client has failed its own pending fetches. Frames still in service are discarded when their
                 // lookups finish, because the connection is closed.
                 closeNow();
                 return;
             default:
-                failFatal(ErrorCode::Protocol, "unexpected message type", header.requestId);
+                failFatal(ErrorCode::Protocol, "unexpected message type", frame.request_id());
                 return;
         }
     }
 
-    void handleFirstFrame(const FrameHeader& header) {
-        const bool isFeatureHello = header.messageType == MessageType::FeatureHello;
-        if (header.messageType != MessageType::Hello && !isFeatureHello) {
-            failFatal(ErrorCode::Protocol, "the first frame must be HELLO or FEATURE_HELLO", header.requestId);
+    void handleFirstFrame(const wire::Frame& frame) {
+        const bool isFeatureHello = frame.body_type() == wire::Body::FeatureHello;
+        if (frame.body_type() != wire::Body::Hello && !isFeatureHello) {
+            failFatal(ErrorCode::Protocol, "the first frame must be HELLO or FEATURE_HELLO", frame.request_id());
             return;
         }
+        // Hello and FeatureHello have the same fields.
         HelloMessage hello{};
-        const DecodeResult result = decodeHello(header, _payloadData, _payloadSize, hello);
-        if (result.status != DecodeStatus::Ok) {
-            failFatal(ErrorCode::Protocol, result.errorMessage, header.requestId);
-            return;
+        if (isFeatureHello) {
+            const wire::FeatureHello& body = *frame.body_as_FeatureHello();
+            hello = {body.schema_fingerprint(), body.client_partition_index(), body.client_process_id()};
+        } else {
+            const wire::Hello& body = *frame.body_as_Hello();
+            hello = {body.schema_fingerprint(), body.client_partition_index(), body.client_process_id()};
         }
         if (isFeatureHello && hello.schemaFingerprint != _core.featureFingerprint) {
             failFatal(ErrorCode::SchemaMismatch,
                       "the client's feature types or partition count differ from the server's (client partition " +
                           std::to_string(hello.clientPartitionIndex) + ", process " +
                           std::to_string(hello.clientProcessId) + ")",
-                      header.requestId);
+                      frame.request_id());
             return;
         }
         if (!isFeatureHello && hello.schemaFingerprint != _core.fingerprint) {
@@ -616,50 +655,49 @@ private:
                       "partition " +
                           std::to_string(hello.clientPartitionIndex) + ", process " +
                           std::to_string(hello.clientProcessId) + ")",
-                      header.requestId);
+                      frame.request_id());
             return;
         }
         _kind = isFeatureHello ? ConnectionKind::Feature : ConnectionKind::Neighbor;
         enqueueFrame(encodeHelloAck(
-            header.requestId,
+            frame.request_id(),
             HelloAckMessage{static_cast<uint32_t>(_core.config.partitionIndex), _core.config.maxFrameBytes}));
     }
 
-    void handleNeighborRequest(const FrameHeader& header) {
-        auto subRequests = std::make_shared<std::vector<NeighborSubRequest>>();
-        const DecodeResult result = decodeNeighborRequest(header, _payloadData, _payloadSize, *subRequests);
+    void handleNeighborRequest(const wire::Frame& frame) {
+        const wire::NeighborRequest& request = *frame.body_as_NeighborRequest();
+        const DecodeResult result = checkNeighborRequest(request);
         if (result.status != DecodeStatus::Ok) {
-            failFatal(ErrorCode::Protocol, result.errorMessage, header.requestId);
+            failFatal(ErrorCode::Protocol, result.errorMessage, frame.request_id());
             return;
         }
+        const size_t subRequestCount = sizeOf(request.sub_requests());
         int64_t idCount = 0;
-        for (const NeighborSubRequest& subRequest : *subRequests) {
-            if (subRequest.edgeTypeId >= _core.servedCsrs.size()) {
-                failFatal(ErrorCode::Protocol, "edge type id out of range", header.requestId);
+        for (size_t index = 0; index < subRequestCount; ++index) {
+            const wire::NeighborSubRequest& subRequest = *request.sub_requests()->Get(index);
+            if (subRequest.edge_type_id() >= _core.servedCsrs.size()) {
+                failFatal(ErrorCode::Protocol, "edge type id out of range", frame.request_id());
                 return;
             }
-            idCount += static_cast<int64_t>(subRequest.ids.size());
+            idCount += static_cast<int64_t>(sizeOf(subRequest.ids()));
         }
         _core.counters.frames.fetch_add(1);
-        _core.counters.subRequests.fetch_add(static_cast<int64_t>(subRequests->size()));
+        _core.counters.subRequests.fetch_add(static_cast<int64_t>(subRequestCount));
         _core.counters.ids.fetch_add(idCount);
         ++_framesInService;
-        const bool withEdgeIds = (header.flags & kFlagWithEdgeIds) != 0;
-        asio::post(_core.lookupPool,
-                   [self = shared_from_this(), requestId = header.requestId, withEdgeIds, subRequests] {
-                       self->serveOnLookupThread(requestId, withEdgeIds, subRequests);
-                   });
+        // The lookup runs after this frame's bytes in the connection's buffers are reused, so it gets its own copy.
+        auto owned = std::make_shared<const OwnedFrame>(_frameData, _frameSize);
+        asio::post(_core.lookupPool, [self = shared_from_this(), owned] { self->serveOnLookupThread(*owned); });
     }
 
     // Runs on the lookup pool. A lookup failure becomes an error frame. An exception that escapes (the error frame
     // itself cannot be allocated) reaches the pool, which terminates the process.
-    void serveOnLookupThread(uint64_t requestId,
-                             bool withEdgeIds,
-                             const std::shared_ptr<std::vector<NeighborSubRequest>>& subRequests) {
+    void serveOnLookupThread(const OwnedFrame& owned) {
         const auto start = std::chrono::steady_clock::now();
-        std::vector<uint8_t> frame;
+        const uint64_t requestId = owned.root().request_id();
+        flatbuffers::DetachedBuffer frame;
         try {
-            frame = encodeNeighborResponse(requestId, withEdgeIds, lookupAll(withEdgeIds, *subRequests));
+            frame = lookupAll(owned.root());
         } catch (const std::exception& exception) {
             frame = encodeLookupError(requestId, exception.what());
         } catch (...) {
@@ -673,7 +711,7 @@ private:
         });
     }
 
-    static std::vector<uint8_t> encodeLookupError(uint64_t requestId, const std::string& message) {
+    static flatbuffers::DetachedBuffer encodeLookupError(uint64_t requestId, const std::string& message) {
         try {
             return encodeError({requestId, static_cast<uint32_t>(ErrorCode::LookupFailed), message});
         } catch (...) {
@@ -681,39 +719,68 @@ private:
         }
     }
 
-    std::vector<NeighborSubResponse> lookupAll(bool withEdgeIds, std::vector<NeighborSubRequest>& subRequests) const {
-        std::vector<NeighborSubResponse> subResponses;
-        subResponses.reserve(subRequests.size());
-        for (NeighborSubRequest& subRequest : subRequests) {
-            const ServedCsr& served = _core.servedCsrs[subRequest.edgeTypeId];
+    // Looks up every sub-request, then writes the response from the lookup tensors straight into the builder, which is
+    // sized up front so it never grows.
+    flatbuffers::DetachedBuffer lookupAll(const wire::Frame& frame) const {
+        const wire::NeighborRequest& request = *frame.body_as_NeighborRequest();
+        const bool withEdgeIds = request.with_edge_ids();
+        const size_t subRequestCount = sizeOf(request.sub_requests());
+        std::vector<std::tuple<torch::Tensor, torch::Tensor, std::optional<torch::Tensor>>> results;
+        results.reserve(subRequestCount);
+        uint64_t arrayBytes = 0;
+        for (size_t index = 0; index < subRequestCount; ++index) {
+            const wire::NeighborSubRequest& subRequest = *request.sub_requests()->Get(index);
+            const ServedCsr& served = _core.servedCsrs[subRequest.edge_type_id()];
             if (withEdgeIds && !served.withEdgeIds.edgeIds.has_value()) {
                 throw std::runtime_error("edge ids requested for an edge type served without edge ids");
             }
             const gigl::RegisteredCsr& csr = withEdgeIds ? served.withEdgeIds : served.withoutEdgeIds;
-            const auto idCount = static_cast<int64_t>(subRequest.ids.size());
-            const torch::Tensor idTensor = idCount == 0 ?
-                                               torch::empty({0}, torch::kInt64) :
-                                               torch::from_blob(subRequest.ids.data(), {idCount}, torch::kInt64);
-            const auto lookupResult = gigl::lookupNeighbors(csr, idTensor, subRequest.requestedNeighborsPerId);
-            const std::optional<torch::Tensor>& edgeIds = std::get<2>(lookupResult);
-            NeighborSubResponse response{subRequest.subRequestId,
-                                         /*status=*/0,
-                                         toInt64Vector(std::get<1>(lookupResult)),
-                                         toInt64Vector(std::get<0>(lookupResult)),
-                                         {}};
-            if (withEdgeIds) {
-                if (!edgeIds.has_value()) {
-                    throw std::runtime_error("the lookup returned no edge ids");
-                }
-                response.edgeIds = toInt64Vector(*edgeIds);
+            const auto idCount = static_cast<int64_t>(sizeOf(subRequest.ids()));
+            // from_blob over the frame's own bytes: the lookup only reads the ids.
+            const torch::Tensor idTensor =
+                idCount == 0 ?
+                    torch::empty({0}, torch::kInt64) :
+                    torch::from_blob(const_cast<int64_t*>(subRequest.ids()->data()), {idCount}, torch::kInt64);
+            results.push_back(gigl::lookupNeighbors(csr, idTensor, subRequest.requested_neighbors_per_id()));
+            const auto& lookupResult = results.back();
+            if (withEdgeIds && !std::get<2>(lookupResult).has_value()) {
+                throw std::runtime_error("the lookup returned no edge ids");
             }
-            subResponses.push_back(std::move(response));
+            const auto neighborCount = static_cast<uint64_t>(std::get<0>(lookupResult).numel());
+            arrayBytes +=
+                (static_cast<uint64_t>(std::get<1>(lookupResult).numel()) + neighborCount * (withEdgeIds ? 2 : 1)) *
+                sizeof(int64_t);
         }
-        return subResponses;
+        const uint64_t frameBytes = frameBytesBound(subRequestCount, arrayBytes);
+        if (frameBytes > kMaxFrameBytes) {
+            throw std::runtime_error("the neighbor response would have about " + std::to_string(frameBytes) +
+                                     " bytes, over the format's limit of " + std::to_string(kMaxFrameBytes) +
+                                     "; ask for fewer ids or neighbors per fetch");
+        }
+        flatbuffers::FlatBufferBuilder builder(static_cast<size_t>(frameBytes));
+        std::vector<flatbuffers::Offset<wire::NeighborSubResponse>> entries;
+        entries.reserve(subRequestCount);
+        for (size_t index = 0; index < subRequestCount; ++index) {
+            const auto& [neighbors, counts, edgeIds] = results[index];
+            const auto countsOffset = createInt64Vector(builder, counts);
+            const auto neighborsOffset = createInt64Vector(builder, neighbors);
+            flatbuffers::Offset<flatbuffers::Vector<int64_t>> edgeIdsOffset;
+            if (withEdgeIds) {
+                edgeIdsOffset = createInt64Vector(builder, *edgeIds);
+            }
+            entries.push_back(wire::CreateNeighborSubResponse(builder,
+                                                              request.sub_requests()->Get(index)->sub_request_id(),
+                                                              /*status=*/0,
+                                                              countsOffset,
+                                                              neighborsOffset,
+                                                              edgeIdsOffset));
+        }
+        const auto body = wire::CreateNeighborResponse(builder, withEdgeIds, builder.CreateVector(entries));
+        return finishFrame(builder, frame.request_id(), wire::Body::NeighborResponse, body.Union());
     }
 
     // On the strand.
-    void onResponseReady(std::vector<uint8_t> frame) {
+    void onResponseReady(flatbuffers::DetachedBuffer frame) {
         --_framesInService;
         if (_closing || _closed) {
             return;
@@ -724,72 +791,75 @@ private:
 
     // On the strand. Validates the request and sizes its response before anything is allocated or gathered. Every
     // check that can fail on hostile input is here, so the gather can rely on the sizes.
-    void handleFeatureRequest(const FrameHeader& header) {
-        auto work = std::make_shared<FeatureWork>();
-        work->requestId = header.requestId;
-        const DecodeResult result = decodeFeatureRequest(header, _payloadData, _payloadSize, work->subRequests);
+    void handleFeatureRequest(const wire::Frame& frame) {
+        const uint64_t requestId = frame.request_id();
+        const DecodeResult result = checkFeatureRequest(*frame.body_as_FeatureRequest());
         if (result.status != DecodeStatus::Ok) {
-            failFatal(ErrorCode::Protocol, result.errorMessage, header.requestId);
+            failFatal(ErrorCode::Protocol, result.errorMessage, requestId);
             return;
         }
-        if (work->subRequests.empty()) {
-            failFatal(ErrorCode::Protocol, "a feature request has no sub-requests", header.requestId);
+        auto work = std::make_shared<FeatureWork>();
+        work->requestId = requestId;
+        // The gather runs after this frame's bytes in the connection's buffers are reused, so it gets its own copy.
+        work->request = std::make_shared<const OwnedFrame>(_frameData, _frameSize);
+        const wire::FeatureRequest& request = *work->request->root().body_as_FeatureRequest();
+        const size_t subRequestCount = sizeOf(request.sub_requests());
+        if (subRequestCount == 0) {
+            failFatal(ErrorCode::Protocol, "a feature request has no sub-requests", requestId);
             return;
         }
         std::vector<uint64_t> subRequestIds;
-        subRequestIds.reserve(work->subRequests.size());
-        for (const FeatureSubRequest& subRequest : work->subRequests) {
-            subRequestIds.push_back(subRequest.subRequestId);
+        subRequestIds.reserve(subRequestCount);
+        for (const wire::FeatureSubRequest* subRequest : *request.sub_requests()) {
+            subRequestIds.push_back(subRequest->sub_request_id());
         }
         std::sort(subRequestIds.begin(), subRequestIds.end());
         if (std::adjacent_find(subRequestIds.begin(), subRequestIds.end()) != subRequestIds.end()) {
-            failFatal(ErrorCode::Protocol, "a feature request repeats a sub-request id", header.requestId);
+            failFatal(ErrorCode::Protocol, "a feature request repeats a sub-request id", requestId);
             return;
         }
         uint64_t rowsBytes = 0;
         int64_t rowCount = 0;
-        work->entries.reserve(work->subRequests.size());
-        for (const FeatureSubRequest& subRequest : work->subRequests) {
-            if (subRequest.featureTypeId >= _core.featureTypes.size()) {
-                failFatal(ErrorCode::Protocol, "feature type id out of range", header.requestId);
+        work->entries.reserve(subRequestCount);
+        for (const wire::FeatureSubRequest* subRequest : *request.sub_requests()) {
+            if (subRequest->feature_type_id() >= _core.featureTypes.size()) {
+                failFatal(ErrorCode::Protocol, "feature type id out of range", requestId);
                 return;
             }
-            // The decoder guarantees a mask in 1..kFeatureStoreMaskAll; the table says which masks the type has, with
-            // -1 for a mask that names a store the type lacks.
-            const int64_t rowBytes = _core.featureRowBytes[subRequest.featureTypeId][subRequest.storeMask];
+            // checkFeatureRequest guarantees a mask in 1..kFeatureStoreMaskAll; the table says which masks the type
+            // has, with -1 for a mask that names a store the type lacks.
+            const int64_t rowBytes = _core.featureRowBytes[subRequest->feature_type_id()][subRequest->store_mask()];
             if (rowBytes < 0) {
-                failFatal(
-                    ErrorCode::Protocol, "a feature request names a store the type does not have", header.requestId);
+                failFatal(ErrorCode::Protocol, "a feature request names a store the type does not have", requestId);
                 return;
             }
-            const uint64_t subRowCount = subRequest.ids.size();
+            const uint64_t subRowCount = sizeOf(subRequest->ids());
             uint64_t subRowsBytes = 0;
             if (__builtin_mul_overflow(subRowCount, static_cast<uint64_t>(rowBytes), &subRowsBytes) ||
                 __builtin_add_overflow(rowsBytes, subRowsBytes, &rowsBytes)) {
-                failFatal(ErrorCode::Protocol, "the feature response size overflows", header.requestId);
+                failFatal(ErrorCode::Protocol, "the feature response size overflows", requestId);
                 return;
             }
             rowCount += static_cast<int64_t>(subRowCount);
-            work->entries.push_back(FeatureSubResponse{subRequest.subRequestId,
-                                                       /*status=*/0,
-                                                       subRequest.storeMask,
-                                                       subRowCount,
-                                                       static_cast<uint64_t>(rowBytes)});
+            work->entries.push_back(FeatureEntry{subRequest->sub_request_id(),
+                                                 subRequest->feature_type_id(),
+                                                 subRequest->store_mask(),
+                                                 idsOf(subRequest->ids()),
+                                                 subRowCount,
+                                                 static_cast<uint64_t>(rowBytes)});
         }
-        try {
-            work->frameBytes = featureResponseFrameBytes(work->entries.size(), rowsBytes);
-        } catch (const std::overflow_error&) {
-            failFatal(ErrorCode::Protocol, "the feature response size overflows", header.requestId);
-            return;
-        }
-        // The frame limit counts payload bytes, not the 32-byte header. INT64_MAX keeps every size below in int64.
-        const bool fitsInt64 = work->frameBytes <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
-        if (!fitsInt64 || work->frameBytes - kFrameHeaderBytes > _core.config.maxFrameBytes) {
-            failFatal(ErrorCode::Protocol, "the feature response would exceed the frame limit", header.requestId);
+        work->frameBytes = frameBytesBound(work->entries.size(), rowsBytes);
+        // The whole response is one FlatBuffer, so it must also fit the format's 2^31 - 8 bytes.
+        if (work->frameBytes > std::min(_core.config.maxFrameBytes, kMaxFrameBytes)) {
+            failFatal(ErrorCode::Protocol,
+                      "the feature response would have about " + std::to_string(work->frameBytes) +
+                          " bytes, over the frame limit of " +
+                          std::to_string(std::min(_core.config.maxFrameBytes, kMaxFrameBytes)),
+                      requestId);
             return;
         }
         _core.counters.featureFrames.fetch_add(1);
-        _core.counters.featureSubRequests.fetch_add(static_cast<int64_t>(work->subRequests.size()));
+        _core.counters.featureSubRequests.fetch_add(static_cast<int64_t>(work->entries.size()));
         _core.counters.featureRows.fetch_add(rowCount);
         ++_framesInService;
         FeatureBudget::Acquisition acquisition{};
@@ -848,35 +918,29 @@ private:
         }
     }
 
-    // Builds the whole response frame: head, then each sub-request's rows, store by store, straight from the stores.
+    // Builds the whole response frame, gathering each sub-request's rows, store by store, straight from the stores into
+    // the builder's uninitialized row vector.
     //
-    // Why every write is in bounds: handleFeatureRequest computed rowsBytes = sum(rowCount x rowBytes) with
-    // overflow-checked arithmetic and frameBytes = featureResponseFrameBytes(n, rowsBytes), so the buffer holds
-    // head + rowsBytes + padding. Sub-request k writes the rows [rowsStart + before(k), rowsStart + before(k) +
-    // rowCount x rowBytes). Row i of a store at byte offset o (the sum of the widths of the stores before it in the
-    // mask) writes [o, o + store.rowBytes) of that row, and o + store.rowBytes <= rowBytes because rowBytes is the sum
-    // of the widths of the stores in the mask. Destination rows are i itself (destinationRows = nullptr), so i <
-    // rowCount. The checks below restate that and cost nothing.
+    // Why every write is in bounds: CreateUninitializedVector returns a block of exactly rowCount x rowBytes bytes
+    // (overflow-checked in handleFeatureRequest). Row i of a store at byte offset o (the sum of the widths of the
+    // stores before it in the mask) writes [o, o + store.rowBytes) of that row, and o + store.rowBytes <= rowBytes
+    // because rowBytes is the sum of the widths of the stores in the mask. Destination rows are i itself
+    // (destinationRows = nullptr), so i < rowCount. The block pointer is used before the builder is touched again,
+    // and the builder is sized to frameBytesBound, so it does not grow.
     std::shared_ptr<const SendBuffer> gatherFrame(const FeatureWork& work) const {
-        // Not zero-filled: the head, every row byte and the padding are written below.
-        auto buffer = std::make_shared<SendBuffer>(static_cast<size_t>(work.frameBytes));
-        writeFeatureResponseHead(buffer->mutableData(), work.frameBytes, work.requestId, work.entries);
-        const uint64_t headBytes = featureResponseHeadBytes(work.entries.size());
-        uint64_t bytesLeft = work.frameBytes - headBytes; // the rows and the padding
-        uint8_t* subRows = buffer->mutableData() + headBytes;
-        for (size_t i = 0; i < work.subRequests.size(); ++i) {
-            const FeatureSubRequest& subRequest = work.subRequests[i];
-            const FeatureSubResponse& entry = work.entries[i];
-            const ValidatedFeatureType& type = _core.featureTypes[subRequest.featureTypeId];
-            const uint64_t subRowsBytes = entry.rowCount * entry.rowBytes; // checked in handleFeatureRequest
-            if (subRowsBytes > bytesLeft) {
-                throw std::logic_error("feature rows do not fit in the response frame");
-            }
+        flatbuffers::FlatBufferBuilder builder(static_cast<size_t>(work.frameBytes));
+        std::vector<flatbuffers::Offset<wire::FeatureSubResponse>> offsets;
+        offsets.reserve(work.entries.size());
+        for (const FeatureEntry& entry : work.entries) {
+            const ValidatedFeatureType& type = _core.featureTypes[entry.featureTypeId];
+            uint8_t* subRows = nullptr;
+            const auto rows = builder.CreateUninitializedVector<uint8_t>(
+                static_cast<size_t>(entry.rowCount * entry.rowBytes), &subRows);
             const auto rowCount = static_cast<int64_t>(entry.rowCount);
             const auto rowStride = static_cast<int64_t>(entry.rowBytes);
             int64_t storeOffsetInRow = 0;
             for (int32_t storeIndex = 0; storeIndex < kFeatureStoreCount; ++storeIndex) {
-                if ((subRequest.storeMask & featureStoreBit(static_cast<size_t>(storeIndex))) == 0) {
+                if ((entry.storeMask & featureStoreBit(static_cast<size_t>(storeIndex))) == 0) {
                     continue;
                 }
                 const std::optional<gigl::RegisteredFeatureColumns>& optionalStore = type.stores[storeIndex];
@@ -890,18 +954,21 @@ private:
                 // An id that the store's id-to-row table names but this partition does not own gets whatever row the
                 // table holds (row 0 in the test fixture): a silent wrong row, not an error. Client routing must send
                 // each id to its owner exactly.
-                gigl::gatherFeatureColumns(store,
-                                           subRequest.ids.data(),
-                                           rowCount,
-                                           /*destinationRows=*/nullptr,
-                                           subRows + storeOffsetInRow,
-                                           rowStride);
+                if (rowCount > 0) {
+                    gigl::gatherFeatureColumns(store,
+                                               entry.ids,
+                                               rowCount,
+                                               /*destinationRows=*/nullptr,
+                                               subRows + storeOffsetInRow,
+                                               rowStride);
+                }
                 storeOffsetInRow += store.rowBytes;
             }
-            subRows += subRowsBytes;
-            bytesLeft -= subRowsBytes;
+            offsets.push_back(wire::CreateFeatureSubResponse(
+                builder, entry.subRequestId, /*status=*/0, entry.storeMask, entry.rowCount, entry.rowBytes, rows));
         }
-        return buffer;
+        const auto body = wire::CreateFeatureResponse(builder, builder.CreateVector(offsets));
+        return makeSendBuffer(finishFrame(builder, work.requestId, wire::Body::FeatureResponse, body.Union()));
     }
 
     // Null if even the small error frame cannot be allocated; the strand then closes the connection.
@@ -940,7 +1007,7 @@ private:
     // (up to the limits in gatheredFrameCount) are written together in one gathered write; a large frame behind the
     // front one waits for the next write.
     // The frame's bytes are moved into the send buffer, not copied.
-    void enqueueFrame(std::vector<uint8_t> frame) {
+    void enqueueFrame(flatbuffers::DetachedBuffer frame) {
         try {
             enqueueBuffer(makeSendBuffer(std::move(frame)), /*featureBudgetBytes=*/0);
         } catch (const std::bad_alloc&) {
@@ -1096,9 +1163,9 @@ private:
     std::vector<uint8_t> _inputBuffer = std::vector<uint8_t>(kInputBufferBytes);
     size_t _inputBegin = 0; // the buffered bytes are _inputBuffer[_inputBegin, _inputEnd)
     size_t _inputEnd = 0;
-    std::vector<uint8_t> _payload;         // the payload of a frame too large for the input buffer
-    const uint8_t* _payloadData = nullptr; // the payload of the frame being handled: in _inputBuffer or _payload
-    size_t _payloadSize = 0;
+    std::vector<uint8_t> _payload;       // a frame too large for the input buffer
+    const uint8_t* _frameData = nullptr; // the frame being handled: in _inputBuffer or _payload
+    size_t _frameSize = 0;
     asio::steady_timer _writeStallTimer;
     bool _writeStallTimerArmed = false;
     std::chrono::steady_clock::time_point _lastWriteProgress{};

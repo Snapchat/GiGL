@@ -1,0 +1,115 @@
+// Messages of the neighbor and feature fetch TCP protocol. flatc generates wire_format_generated.h from this file at
+// build time (gigl-core/CMakeLists.txt).
+//
+// A frame on the socket is one size-prefixed FlatBuffer: a little-endian uint32 that counts the bytes after it, then a
+// Frame table. The frame's whole length (prefix included) is a multiple of 8, so every frame in a stream starts at an
+// 8-byte offset and its int64 vectors can be read in place. Both ends of a connection are the same build; the hello's
+// schema fingerprint checks that they serve the same graph.
+//
+// Terms:
+//   fetch         One client submit() call: the ids of one batch.
+//   sub-request   The part of a fetch that one server answers for one edge type or feature type, as an id list. A
+//                 request holds many, often from several fetches.
+//   sub-response  The answer to one sub-request, matched to it by sub_request_id. A response holds one per sub-request
+//                 of the request it answers, matched to that request by Frame.request_id.
+
+namespace gigl.networking.wire;
+
+// The first frame of a neighbor connection.
+table Hello {
+  schema_fingerprint: ulong;     // the server refuses the connection unless it equals its own
+  client_partition_index: uint;  // identifies the client in the server's error messages
+  client_process_id: uint;       // identifies the client in the server's error messages
+}
+
+// The first frame of a feature connection. schema_fingerprint is the feature schema fingerprint.
+table FeatureHello {
+  schema_fingerprint: ulong;
+  client_partition_index: uint;
+  client_process_id: uint;
+}
+
+table HelloAck {
+  server_partition_index: uint;  // the client checks it against the partition it dialed
+  max_frame_bytes: ulong;        // the server's frame size limit, for the client to size its requests
+}
+
+table NeighborSubRequest {
+  sub_request_id: ulong;              // the client's id for this sub-request; the sub-response echoes it
+  edge_type_id: uint;                 // index into the sorted edge type keys of the schema fingerprint
+  requested_neighbors_per_id: long;   // the most neighbors to return per id (lookupNeighbors' reqNum)
+  ids: [long];                        // the ids to look up
+}
+
+table NeighborRequest {
+  with_edge_ids: bool;                // return the edge id of every neighbor
+  sub_requests: [NeighborSubRequest];
+}
+
+// A sub-response with a non-zero status has no counts, neighbors or edge ids.
+table NeighborSubResponse {
+  sub_request_id: ulong;
+  status: uint;                       // 0 = ok
+  counts: [long];                     // neighbors returned for each requested id, in request order
+  neighbors: [long];                  // the neighbors of every id, concatenated; the counts sum to its length
+  edge_ids: [long];                   // one per neighbor when the response carries edge ids, else absent
+}
+
+table NeighborResponse {
+  with_edge_ids: bool;
+  sub_responses: [NeighborSubResponse];
+}
+
+table FeatureSubRequest {
+  sub_request_id: ulong;
+  feature_type_id: uint;              // index into the sorted feature type keys of the feature schema fingerprint
+  store_mask: uint;                   // which stores (bit 0 node labels, 1 raw, 2 packed) to return
+  ids: [long];
+}
+
+table FeatureRequest {
+  sub_requests: [FeatureSubRequest];
+}
+
+// row_count x row_bytes bytes of rows, the requested stores of each row in the order node labels, raw, packed. A
+// sub-response with a non-zero status has no rows.
+table FeatureSubResponse {
+  sub_request_id: ulong;
+  status: uint;
+  store_mask: uint;
+  row_count: ulong;
+  row_bytes: ulong;
+  rows: [ubyte];
+}
+
+// The whole answer to one FeatureRequest, in one frame.
+table FeatureResponse {
+  sub_responses: [FeatureSubResponse];
+}
+
+table Error {
+  error_code: uint;                   // an ErrorCode; the wire may carry any value
+  message: string;
+}
+
+table Goodbye {}
+
+union Body {
+  Hello,
+  FeatureHello,
+  HelloAck,
+  NeighborRequest,
+  NeighborResponse,
+  FeatureRequest,
+  FeatureResponse,
+  Error,
+  Goodbye,
+}
+
+table Frame {
+  // Pairs a response or Error with its request. Always written (wire_format.cpp), so that every frame is 8-byte aligned.
+  request_id: ulong;
+  body: Body (required);
+}
+
+root_type Frame;
