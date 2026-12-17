@@ -118,6 +118,21 @@ class FusedFeatureStore:
                 store.lazy_init_with_ipc_handle()
 
     @property
+    def raw_store(self) -> Optional[Feature]:
+        """The raw float store, or ``None`` if the type has none."""
+        return self._raw
+
+    @property
+    def packed_store(self) -> Optional[Feature]:
+        """The packed ``uint8`` sidecar store, or ``None`` if the type has none."""
+        return self._packed
+
+    @property
+    def node_label_store(self) -> Optional[Feature]:
+        """The ``int64`` node label store, or ``None`` if the type has none."""
+        return self._node_labels
+
+    @property
     def has_features(self) -> bool:
         """Whether the store has a raw or packed feature store, rather than node labels alone."""
         return self._raw is not None or self._packed is not None

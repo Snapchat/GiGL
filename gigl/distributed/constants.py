@@ -1,5 +1,6 @@
 import os
-from typing import Final
+from enum import Enum
+from typing import Final, Optional
 
 from gigl.common.logger import Logger
 
@@ -222,3 +223,320 @@ def resolve_ppr_merge_edge_type_rpcs() -> bool:
         ValueError: If the value is not ``on`` or ``off``.
     """
     return _on_off_from_env(PPR_MERGE_EDGE_TYPE_RPCS_ENV)
+
+
+class NeighborTransport(str, Enum):
+    """How a PPR sampler fetches neighbor rows of nodes owned by other partitions."""
+
+    RPC = "rpc"
+    TCP = "tcp"
+
+
+# How the PPR sampler fetches neighbor rows from other partitions in colocated mode.
+# Allowed values (case-insensitive): "rpc" or "tcp". Unset or empty means "rpc".
+#   rpc: GLT's torch RPC.
+#   tcp: a native C++ client talks to one native C++ neighbor server per machine over framed TCP. ``build_dataset``
+#        starts that server in the parent process for any colocated job, and its address travels in the ``DistDataset``.
+#        Graph Store mode never starts the server.
+# The sampler output is identical for both values when ``num_neighbors_per_hop`` is at least every frontier node's
+# degree. Above it, both draw a uniform sample of the same size and the draws differ: under "tcp" remote rows come from
+# the one server per machine, not from the remote sampling process. The same holds between two runs under "rpc".
+# Read when the dataset is built (``build_dataset``, which starts the server) and when each loader builds its producer,
+# in the process that creates the loader; the sampling workers receive the value from the loader. It must be set before
+# ``build_dataset`` and identical on every process of a job: a "tcp" sampler needs a server on every machine.
+PPR_NEIGHBOR_TRANSPORT_ENV: Final[str] = "GIGL_PPR_NEIGHBOR_TRANSPORT"
+
+
+def resolve_ppr_neighbor_transport() -> NeighborTransport:
+    """The neighbor transport selected by ``GIGL_PPR_NEIGHBOR_TRANSPORT``.
+
+    See the comment above ``PPR_NEIGHBOR_TRANSPORT_ENV`` for what each value does.
+
+    Returns:
+        NeighborTransport: ``RPC`` when the variable is unset or empty.
+
+    Raises:
+        ValueError: If the value is not ``rpc`` or ``tcp``.
+    """
+    raw_value = os.environ.get(PPR_NEIGHBOR_TRANSPORT_ENV, "").strip().lower()
+    if raw_value == "":
+        return NeighborTransport.RPC
+    try:
+        return NeighborTransport(raw_value)
+    except ValueError:
+        raise ValueError(
+            f"{PPR_NEIGHBOR_TRANSPORT_ENV}={raw_value!r} is not one of "
+            f"{[transport.value for transport in NeighborTransport]}"
+        ) from None
+
+
+# Deadline, in seconds, of one native fetch to a peer: one neighbor fetch request, or one whole feature fetch (every
+# feature type of a batch, all peers). A peer that has not answered by then fails the fetch. Allowed values: a positive
+# integer; anything else is ignored with a warning. Default: 600, the steady-state RPC timeout
+# (``SAMPLING_STEADY_STATE_RPC_TIMEOUT_SECONDS``). Only has an effect when ``GIGL_PPR_NEIGHBOR_TRANSPORT`` or
+# ``GIGL_FEATURE_TRANSPORT`` is "tcp". Read per sampling process, so it needs no agreement between nodes.
+NATIVE_FETCH_REQUEST_TIMEOUT_SECONDS_ENV: Final[str] = (
+    "GIGL_NATIVE_FETCH_REQUEST_TIMEOUT_SECONDS"
+)
+
+
+def native_fetch_request_timeout_seconds() -> int:
+    """Deadline of one native neighbor fetch request, from ``GIGL_NATIVE_FETCH_REQUEST_TIMEOUT_SECONDS``.
+
+    Returns:
+        int: The deadline in seconds; the default when the variable is unset, empty, not an integer or not positive.
+    """
+    return _positive_int_from_env(
+        NATIVE_FETCH_REQUEST_TIMEOUT_SECONDS_ENV,
+        SAMPLING_STEADY_STATE_RPC_TIMEOUT_SECONDS,
+    )
+
+
+# How long, in microseconds, the native neighbor fetch client holds small requests to one peer so that it can merge
+# them into one frame.
+# Allowed values: a non-negative integer. Anything else is ignored with a warning and means unset.
+#   unset or empty: adaptive. The client merges what is queued while the connection is busy and sends at once when it is
+#                   idle. This is the production setting.
+#   0:              send every request at once, with no merging window.
+#   > 0:            a fixed window that flushes only when the window ends or the byte limit is reached. Meant for
+#                   benchmarking, not production.
+# Only has an effect when ``GIGL_PPR_NEIGHBOR_TRANSPORT`` is "tcp". Read per sampling process, so it needs no agreement
+# between nodes.
+NATIVE_FETCH_MERGE_WINDOW_US_ENV: Final[str] = "GIGL_NATIVE_FETCH_MERGE_WINDOW_US"
+
+
+def native_fetch_merge_window_microseconds() -> Optional[int]:
+    """The merge window from ``GIGL_NATIVE_FETCH_MERGE_WINDOW_US``, or ``None`` for the adaptive default.
+
+    Returns:
+        Optional[int]: The window in microseconds, or ``None`` when the variable is unset, empty, not an integer or
+            negative.
+    """
+    raw = os.environ.get(NATIVE_FETCH_MERGE_WINDOW_US_ENV)
+    if not raw:
+        return None
+    try:
+        parsed = int(raw)
+    except ValueError:
+        logger.warning(
+            f"{NATIVE_FETCH_MERGE_WINDOW_US_ENV}={raw!r} is not an integer; using the adaptive window"
+        )
+        return None
+    if parsed < 0:
+        logger.warning(
+            f"{NATIVE_FETCH_MERGE_WINDOW_US_ENV}={parsed} is negative; using the adaptive window"
+        )
+        return None
+    return parsed
+
+
+# Number of lookup threads of the native neighbor fetch server, which runs once per machine in the process that built
+# the dataset. Allowed values: a positive integer; anything else is ignored with a warning. Default: 16. Only has an
+# effect when ``GIGL_PPR_NEIGHBOR_TRANSPORT`` is "tcp". Read once per machine when the server starts, so it needs no
+# agreement between nodes.
+NATIVE_SERVER_LOOKUP_THREADS_ENV: Final[str] = "GIGL_NATIVE_SERVER_LOOKUP_THREADS"
+
+
+def native_server_lookup_threads() -> int:
+    """Lookup thread count of the native neighbor fetch server, from ``GIGL_NATIVE_SERVER_LOOKUP_THREADS``.
+
+    Returns:
+        int: The thread count; 16 when the variable is unset, empty, not an integer or not positive.
+    """
+    return _positive_int_from_env(NATIVE_SERVER_LOOKUP_THREADS_ENV, 16)
+
+
+# Number of socket IO threads of the native neighbor fetch server, which runs once per machine in the process that
+# built the dataset. They read and write the sockets of every connection, neighbor and feature alike; lookups run on the
+# lookup threads (neighbors) and the feature threads (features). Allowed values: a positive integer; anything else is
+# ignored with a warning. Default: 4. Only has an effect when ``GIGL_PPR_NEIGHBOR_TRANSPORT`` or
+# ``GIGL_FEATURE_TRANSPORT`` is "tcp". Read once per machine when the server starts, so it needs no agreement between
+# nodes.
+NATIVE_SERVER_IO_THREADS_ENV: Final[str] = "GIGL_NATIVE_SERVER_IO_THREADS"
+
+
+def native_server_io_threads() -> int:
+    """Socket IO thread count of the native neighbor fetch server, from ``GIGL_NATIVE_SERVER_IO_THREADS``.
+
+    Returns:
+        int: The thread count; 4 when the variable is unset, empty, not an integer or not positive.
+    """
+    return _positive_int_from_env(NATIVE_SERVER_IO_THREADS_ENV, 4)
+
+
+# The largest frame payload, in bytes, of the native neighbor fetch protocol. A server rejects a request frame over it,
+# a client splits its requests so that none is over the server's limit, and a client fails every fetch of a reply
+# frame over its own limit. One reply frame carries every neighbor list that the requests of one merge window asked of
+# one peer, so a frame can hold many hub nodes with up to ``num_neighbors_per_hop`` neighbors each.
+# Allowed values: a positive integer; anything else is ignored with a warning. Default: 2147483648 (2 GiB). The wire
+# format stores lengths as 64-bit integers, so it does not limit the value; the limit bounds the memory that one
+# connection can allocate for one frame, on both sides.
+# Applies to neighbor frames and feature frames alike. Only has an effect when ``GIGL_PPR_NEIGHBOR_TRANSPORT`` or
+# ``GIGL_FEATURE_TRANSPORT`` is "tcp". Read when the server starts and when each sampling process builds its client. It must be identical on every node of a job: a client uses its own value for replies and
+# the server's value (sent in the handshake) for requests, and a feature client fails a peer whose handshake reports a
+# smaller limit than its own.
+NATIVE_FETCH_MAX_FRAME_BYTES_ENV: Final[str] = "GIGL_NATIVE_FETCH_MAX_FRAME_BYTES"
+DEFAULT_NATIVE_FETCH_MAX_FRAME_BYTES: Final[int] = 2 << 30
+
+
+def native_fetch_max_frame_bytes() -> int:
+    """The frame size limit of the native neighbor fetch, from ``GIGL_NATIVE_FETCH_MAX_FRAME_BYTES``.
+
+    Returns:
+        int: The limit in bytes; 2 GiB when the variable is unset, empty, not an integer or not positive.
+    """
+    return _positive_int_from_env(
+        NATIVE_FETCH_MAX_FRAME_BYTES_ENV, DEFAULT_NATIVE_FETCH_MAX_FRAME_BYTES
+    )
+
+
+class FeatureTransport(str, Enum):
+    """How a sampler fetches feature rows of nodes and edges owned by other partitions."""
+
+    RPC = "rpc"
+    TCP = "tcp"
+
+
+# How colocated k-hop and PPR samplers fetch feature rows from other partitions.
+# Allowed values (case-insensitive): "rpc" or "tcp". Unset or empty means "rpc".
+#   rpc: ``FusedDistFeature`` over torch RPC.
+#   tcp: one native feature fetch per batch to the per-machine native servers, over TCP connections that are separate
+#        from the neighbor connections. Requires ``GIGL_NATIVE_NEIGHBOR_LOOKUP`` on (the default) and a CPU sampling
+#        device. ``build_dataset`` starts the native server when this or ``GIGL_PPR_NEIGHBOR_TRANSPORT`` is "tcp".
+# Read when the dataset is built (``build_dataset``, which starts the server) and when each loader builds its producer.
+# It must be identical on every process of a job: a mismatch makes every rank raise when its samplers are built.
+FEATURE_TRANSPORT_ENV: Final[str] = "GIGL_FEATURE_TRANSPORT"
+
+
+def resolve_feature_transport() -> FeatureTransport:
+    """The feature transport selected by ``GIGL_FEATURE_TRANSPORT``.
+
+    See the comment above ``FEATURE_TRANSPORT_ENV`` for what each value does.
+
+    Returns:
+        FeatureTransport: ``RPC`` when the variable is unset or empty.
+
+    Raises:
+        ValueError: If the value is not ``rpc`` or ``tcp``.
+    """
+    raw_value = os.environ.get(FEATURE_TRANSPORT_ENV, "").strip().lower()
+    if raw_value == "":
+        return FeatureTransport.RPC
+    try:
+        return FeatureTransport(raw_value)
+    except ValueError:
+        raise ValueError(
+            f"{FEATURE_TRANSPORT_ENV}={raw_value!r} is not one of "
+            f"{[transport.value for transport in FeatureTransport]}"
+        ) from None
+
+
+def _int_in_range_from_env(
+    name: str, default: int, minimum: int, maximum: Optional[int] = None
+) -> int:
+    """Read an integer in ``[minimum, maximum]`` from the environment.
+
+    Raises:
+        ValueError: If the value is not an integer or is out of range.
+    """
+    raw = os.environ.get(name, "").strip()
+    if raw == "":
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r} is not an integer") from None
+    if parsed < minimum or (maximum is not None and parsed > maximum):
+        upper_bound = "" if maximum is None else f" and at most {maximum}"
+        raise ValueError(f"{name}={parsed} must be at least {minimum}{upper_bound}")
+    return parsed
+
+
+# Number of feature connections that each sampling process opens to each peer machine. Allowed values: an integer from
+# 1 to 8; anything else raises ``ValueError``. Default: 1. Only has an effect when ``GIGL_FEATURE_TRANSPORT`` is "tcp".
+# Read per sampling process when it builds its feature client, so it need not be identical on every node.
+NATIVE_FEATURE_CONNECTIONS_PER_PEER_ENV: Final[str] = (
+    "GIGL_NATIVE_FEATURE_CONNECTIONS_PER_PEER"
+)
+
+
+def native_feature_connections_per_peer() -> int:
+    """Feature connections per peer per sampling process, from ``GIGL_NATIVE_FEATURE_CONNECTIONS_PER_PEER``.
+
+    Returns:
+        int: The connection count; 1 when the variable is unset or empty.
+
+    Raises:
+        ValueError: If the value is not an integer from 1 to 8.
+    """
+    return _int_in_range_from_env(
+        NATIVE_FEATURE_CONNECTIONS_PER_PEER_ENV, default=1, minimum=1, maximum=8
+    )
+
+
+# Number of feature gather threads of the native server, which runs once per machine in the process that built the
+# dataset. Allowed values: an integer of at least 1; anything else raises ``ValueError``. Default: 8. Only has an effect
+# when the server serves features, that is when ``GIGL_FEATURE_TRANSPORT`` is "tcp" on the clients. Read once per
+# machine when the server starts, so it need not be identical on every node.
+NATIVE_SERVER_FEATURE_THREADS_ENV: Final[str] = "GIGL_NATIVE_SERVER_FEATURE_THREADS"
+
+
+def native_server_feature_threads() -> int:
+    """Feature gather thread count of the native server, from ``GIGL_NATIVE_SERVER_FEATURE_THREADS``.
+
+    Returns:
+        int: The thread count; 8 when the variable is unset or empty.
+
+    Raises:
+        ValueError: If the value is not an integer of at least 1.
+    """
+    return _int_in_range_from_env(
+        NATIVE_SERVER_FEATURE_THREADS_ENV, default=8, minimum=1
+    )
+
+
+# The largest total of feature response bytes that the native server holds at once, gathered or waiting to be written,
+# across all connections. A response larger than the budget is still served when nothing else is in flight. Allowed
+# values: an integer of at least 1; anything else raises ``ValueError``. Default: 2147483648 (2 GiB). Read once per
+# machine when the server starts, so it need not be identical on every node.
+NATIVE_SERVER_FEATURE_BUDGET_BYTES_ENV: Final[str] = (
+    "GIGL_NATIVE_SERVER_FEATURE_BUDGET_BYTES"
+)
+
+
+def native_server_feature_budget_bytes() -> int:
+    """Feature response byte budget of the native server, from ``GIGL_NATIVE_SERVER_FEATURE_BUDGET_BYTES``.
+
+    Returns:
+        int: The budget in bytes; 2 GiB when the variable is unset or empty.
+
+    Raises:
+        ValueError: If the value is not an integer of at least 1.
+    """
+    return _int_in_range_from_env(
+        NATIVE_SERVER_FEATURE_BUDGET_BYTES_ENV, default=2 << 30, minimum=1
+    )
+
+
+# Seconds that a feature connection of the native server may hold queued responses without any write progress before
+# the server closes it. It applies to feature connections only; a peer that reads slowly but keeps reading is not
+# affected. Allowed values: an integer of at least 1; anything else raises ``ValueError``. Default: 60. Read once per
+# machine when the server starts, so it need not be identical on every node.
+NATIVE_SERVER_WRITE_STALL_TIMEOUT_SECONDS_ENV: Final[str] = (
+    "GIGL_NATIVE_SERVER_WRITE_STALL_TIMEOUT_SECONDS"
+)
+
+
+def native_server_write_stall_timeout_seconds() -> int:
+    """Write stall timeout of the native server's feature connections, from
+    ``GIGL_NATIVE_SERVER_WRITE_STALL_TIMEOUT_SECONDS``.
+
+    Returns:
+        int: The timeout in seconds; 60 when the variable is unset or empty.
+
+    Raises:
+        ValueError: If the value is not an integer of at least 1.
+    """
+    return _int_in_range_from_env(
+        NATIVE_SERVER_WRITE_STALL_TIMEOUT_SECONDS_ENV, default=60, minimum=1
+    )
