@@ -25,6 +25,28 @@ if(CMAKE_CUDA_COMPILER)
 endif()
 
 # ---------------------------------------------------------------------------
+# Asio: standalone (no Boost), header-only networking, from the system:
+# libasio-dev on Ubuntu/Debian, asio on Homebrew. Set ASIO_INCLUDE_DIR to use
+# another copy. Targets that use it link the gigl_asio interface library.
+# ---------------------------------------------------------------------------
+find_path(ASIO_INCLUDE_DIR NAMES asio.hpp)
+if(NOT ASIO_INCLUDE_DIR)
+  message(
+    FATAL_ERROR
+      "Cannot find the standalone Asio headers (asio.hpp). Install them with "
+      "`sudo apt-get install libasio-dev` on Ubuntu or Debian (or run "
+      "`bash gigl-core/requirements/install_cpp_deps.sh`), or "
+      "`brew install asio` on macOS. To use another copy, pass "
+      "-DASIO_INCLUDE_DIR=<directory that holds asio.hpp>.")
+endif()
+message(STATUS "Found Asio in ${ASIO_INCLUDE_DIR}")
+add_library(gigl_asio INTERFACE)
+target_include_directories(gigl_asio SYSTEM INTERFACE "${ASIO_INCLUDE_DIR}")
+target_compile_definitions(
+  gigl_asio
+  INTERFACE ASIO_STANDALONE ASIO_NO_DEPRECATED)
+
+# ---------------------------------------------------------------------------
 # Extension modules — auto-discovered.
 # Files named python_*.cpp under core/ are compiled as pybind11 extension
 # modules. The companion <name>.cpp (without the "python_" prefix) is included

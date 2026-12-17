@@ -2,7 +2,7 @@
 # Install C++ tools for gigl-core.
 #
 # Usage:
-#   bash gigl-core/requirements/install_cpp_deps.sh        # cmake only: build and test gigl-core
+#   bash gigl-core/requirements/install_cpp_deps.sh        # cmake and Asio: build and test gigl-core
 #   bash gigl-core/requirements/install_cpp_deps.sh --dev  # also the clang-15 format and lint tools
 #
 # The default install is for CI jobs that only build or test, so they download as little as possible
@@ -36,7 +36,8 @@ if [ "$(uname)" == "Darwin" ]; then
     exit 1
 fi
 
-packages=(cmake)
+# libasio-dev: the standalone Asio headers that gigl-core's CMake build requires.
+packages=(cmake libasio-dev)
 if [ "$DEV" == "1" ]; then
     # The Makefile format and lint targets use these:
     #   - clang-format-15: format_cpp, check_format_cpp

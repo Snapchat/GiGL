@@ -37,6 +37,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- Building gigl-core from source needs the standalone Asio headers: `libasio-dev` on Ubuntu or Debian, `asio` on
+  Homebrew. `gigl-core/requirements/install_cpp_deps.sh` (run by `make install_dev_deps`) and every image install it;
+  CMake fails at configure time, naming the package, when the headers are missing by @kmontemayor2-sc
 - The CPU and CUDA images use jemalloc (`LD_PRELOAD` of the distro `libjemalloc2`, `MALLOC_CONF=background_thread:true`)
   instead of glibc malloc, so GLT sampler worker processes return freed memory to the OS rather than growing for the
   whole job. Set `LD_PRELOAD=` (empty) in the container environment to go back to glibc malloc. The Dataflow image is
