@@ -102,6 +102,7 @@ def build_storage_dataset(
         partitioner_class=DistPartitioner,
         splitter=splitter,
         _ssl_positive_label_percentage=ssl_positive_label_percentage,
+        native_neighbor_server=False,
     )
     dataset.max_labels_per_anchor_node = max_labels_per_anchor_node
     return dataset
