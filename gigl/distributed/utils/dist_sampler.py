@@ -16,7 +16,7 @@ from graphlearn_torch.distributed import (
 from graphlearn_torch.sampler import EdgeSamplerInput, NodeSamplerInput, SamplingConfig
 from graphlearn_torch.typing import NodeType
 
-from gigl.distributed.constants import NeighborTransport
+from gigl.distributed.constants import FeatureTransport, NeighborTransport
 from gigl.distributed.dist_neighbor_sampler import DistNeighborSampler
 from gigl.distributed.dist_ppr_sampler import DistPPRNeighborSampler
 from gigl.distributed.sampler import ABLPNodeSamplerInput
@@ -43,6 +43,7 @@ def create_dist_sampler(
     degree_tensors: Optional[Union[torch.Tensor, dict[NodeType, torch.Tensor]]],
     current_device: torch.device,
     neighbor_transport: Optional[NeighborTransport] = None,
+    feature_transport: Optional[FeatureTransport] = None,
 ) -> SamplerRuntime:
     """Create a GiGL sampler runtime for one channel on one worker.
 
@@ -62,6 +63,14 @@ def create_dist_sampler(
             ``None`` and ``NeighborTransport.RPC`` build :class:`DistPPRNeighborSampler`.
 
             K-hop sampling ignores it.
+
+            The environment is not read here; the caller resolves it once and passes it in.
+        feature_transport: How the sampler fetches feature rows of other partitions.
+
+            ``FeatureTransport.TCP`` is passed on to the k-hop and the PPR sampler.
+
+            ``None`` (and ``RPC``, which callers pass as ``None``) adds no keyword, so the sampler is built exactly as
+            before.
 
             The environment is not read here; the caller resolves it once and passes it in.
 
@@ -124,6 +133,8 @@ def create_dist_sampler(
             else random.getrandbits(32)
         ),
     )
+    if feature_transport is not None:
+        shared_sampler_kwargs["feature_transport"] = feature_transport
     if isinstance(sampler_options, KHopNeighborSamplerOptions):
         sampler: SamplerRuntime = DistNeighborSampler(
             **shared_sampler_kwargs,

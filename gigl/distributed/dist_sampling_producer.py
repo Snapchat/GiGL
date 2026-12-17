@@ -39,6 +39,7 @@ from gigl.common.logger import Logger
 from gigl.distributed.constants import (
     SAMPLING_RPC_INIT_TIMEOUT_ENV,
     SAMPLING_STEADY_STATE_RPC_TIMEOUT_SECONDS,
+    FeatureTransport,
     NeighborTransport,
     sampling_worker_init_timeout_seconds,
 )
@@ -90,6 +91,7 @@ def _sampling_worker_loop(
     sampler_options: SamplerOptions,
     degree_tensors: Optional[Union[torch.Tensor, dict[NodeType, torch.Tensor]]],
     neighbor_transport: Optional[NeighborTransport] = None,
+    feature_transport: Optional[FeatureTransport] = None,
 ):
     dist_sampler = None
     try:
@@ -133,6 +135,7 @@ def _sampling_worker_loop(
             degree_tensors=degree_tensors,
             current_device=current_device,
             neighbor_transport=neighbor_transport,
+            feature_transport=feature_transport,
         )
         dist_sampler.start_loop()
 
@@ -218,11 +221,13 @@ class DistSamplingProducer(DistMpSamplingProducer):
             Union[torch.Tensor, dict[NodeType, torch.Tensor]]
         ] = None,
         neighbor_transport: Optional[NeighborTransport] = None,
+        feature_transport: Optional[FeatureTransport] = None,
     ):
         super().__init__(data, sampler_input, sampling_config, worker_options, channel)
         self._sampler_options = sampler_options
         self._degree_tensors = degree_tensors
         self._neighbor_transport = neighbor_transport
+        self._feature_transport = feature_transport
 
     def init(self):
         r"""Create the subprocess pool. Init samplers and rpc server."""
@@ -258,6 +263,7 @@ class DistSamplingProducer(DistMpSamplingProducer):
                     self._sampler_options,
                     self._degree_tensors,
                     self._neighbor_transport,
+                    self._feature_transport,
                 ),
             )
             worker.daemon = True
