@@ -31,6 +31,8 @@
 using namespace gigl::networking;
 using gigl::networking::test::closedLocalPort;
 using gigl::networking::test::DelayedFeatureTestServer;
+using gigl::networking::test::encodeTestFeatureResponse;
+using gigl::networking::test::encodeTestNeighborResponse;
 using gigl::networking::test::makeFeatureResponseFrame;
 using gigl::networking::test::makeLargeTestFeaturePartition;
 using gigl::networking::test::makeTestBook;
@@ -40,6 +42,8 @@ using gigl::networking::test::makeWholeTestFeatureTypes;
 using gigl::networking::test::ScriptedFeatureTestServer;
 using gigl::networking::test::SilentTestServer;
 using gigl::networking::test::testFeatureFingerprint;
+using gigl::networking::test::TestFeatureSubResponse;
+using gigl::networking::test::toBytes;
 using gigl::networking::test::toLocalEdgeTypes;
 using gigl::networking::test::toLocalFeatureTypes;
 using gigl::networking::test::toServedEdgeTypes;
@@ -242,34 +246,31 @@ uint64_t helloAckFrameBytes(int32_t partitionIndex) {
         .size();
 }
 
-// A FeatureResponse frame with exactly these entries; every row byte is `fill`.
-std::vector<uint8_t> buildReply(uint64_t requestId, const std::vector<FeatureSubResponse>& entries, uint8_t fill) {
-    uint64_t rowsBytes = 0;
-    for (const FeatureSubResponse& entry : entries) {
-        rowsBytes += entry.rowCount * entry.rowBytes;
+// A FeatureResponse frame with exactly these entries. An entry without rows gets rowCount x rowBytes bytes of `fill`
+// (only for sane counts).
+std::vector<uint8_t> buildReply(uint64_t requestId, std::vector<TestFeatureSubResponse> entries, uint8_t fill) {
+    for (TestFeatureSubResponse& entry : entries) {
+        if (entry.rows.empty() && entry.status == 0) {
+            entry.rows.assign(entry.rowCount * entry.rowBytes, fill);
+        }
     }
-    const uint64_t frameBytes = featureResponseFrameBytes(entries.size(), rowsBytes);
-    std::vector<uint8_t> frame(frameBytes, 0);
-    writeFeatureResponseHead(frame.data(), frameBytes, requestId, entries);
-    if (fill != 0) {
-        std::fill(frame.begin() + static_cast<int64_t>(featureResponseHeadBytes(entries.size())),
-                  frame.begin() + static_cast<int64_t>(featureResponseHeadBytes(entries.size()) + rowsBytes),
-                  fill);
-    }
-    return frame;
+    return toBytes(encodeTestFeatureResponse(requestId, entries));
 }
 
-// What a correct server answers: one entry per sub-request, `rowBytesOf` bytes per row.
-std::vector<FeatureSubResponse> honestEntries(const std::vector<FeatureSubRequest>& subRequests,
-                                              const std::vector<ValidatedFeatureType>& types) {
-    std::vector<FeatureSubResponse> entries;
+// What a correct server answers: one entry per sub-request, `rowBytesOf` bytes per row, rows filled with `fill`.
+std::vector<TestFeatureSubResponse> honestEntries(const std::vector<FeatureSubRequest>& subRequests,
+                                                  const std::vector<ValidatedFeatureType>& types,
+                                                  uint8_t fill = 0) {
+    std::vector<TestFeatureSubResponse> entries;
     for (const FeatureSubRequest& subRequest : subRequests) {
-        entries.push_back(FeatureSubResponse{
-            subRequest.subRequestId,
-            /*status=*/0,
-            subRequest.storeMask,
-            subRequest.ids.size(),
-            static_cast<uint64_t>(wireRowBytes(types.at(subRequest.featureTypeId), subRequest.storeMask))});
+        const auto rowBytes =
+            static_cast<uint64_t>(wireRowBytes(types.at(subRequest.featureTypeId), subRequest.storeMask));
+        entries.push_back(TestFeatureSubResponse{subRequest.subRequestId,
+                                                 /*status=*/0,
+                                                 subRequest.storeMask,
+                                                 subRequest.ids.size(),
+                                                 rowBytes,
+                                                 std::vector<uint8_t>(subRequest.ids.size() * rowBytes, fill)});
     }
     return entries;
 }
@@ -281,20 +282,20 @@ std::shared_ptr<const std::vector<ValidatedFeatureType>> typesOfPartition(int32_
 
 ScriptedFeatureTestServer::Reply honestReply(int32_t partitionIndex) {
     const auto types = typesOfPartition(partitionIndex);
-    return [types](const FrameHeader& header, const std::vector<FeatureSubRequest>& subRequests) {
-        return makeFeatureResponseFrame(header.requestId, *types, subRequests);
+    return [types](uint64_t requestId, const std::vector<FeatureSubRequest>& subRequests) {
+        return makeFeatureResponseFrame(requestId, *types, subRequests);
     };
 }
 
 // A reply of zero-filled rows of `rowBytes` bytes for every id, whatever the types are.
 ScriptedFeatureTestServer::Reply zeroRowsReply(uint64_t rowBytes) {
-    return [rowBytes](const FrameHeader& header, const std::vector<FeatureSubRequest>& subRequests) {
-        std::vector<FeatureSubResponse> entries;
+    return [rowBytes](uint64_t requestId, const std::vector<FeatureSubRequest>& subRequests) {
+        std::vector<TestFeatureSubResponse> entries;
         for (const FeatureSubRequest& subRequest : subRequests) {
-            entries.push_back(FeatureSubResponse{
-                subRequest.subRequestId, /*status=*/0, subRequest.storeMask, subRequest.ids.size(), rowBytes});
+            entries.push_back(TestFeatureSubResponse{
+                subRequest.subRequestId, /*status=*/0, subRequest.storeMask, subRequest.ids.size(), rowBytes, {}});
         }
-        return buildReply(header.requestId, entries, /*fill=*/0);
+        return buildReply(requestId, entries, /*fill=*/0);
     };
 }
 
@@ -341,12 +342,6 @@ FailedReplyResult runBadReplyTest(ScriptedFeatureTestServer::Reply reply, const 
     return result;
 }
 
-// The bytes a client may have read before it found a reply wrong: the HelloAck, the reply's header and
-// sub-response table. A single row byte more means it read rows it had not validated.
-uint64_t bytesBeforeAnyRow(size_t subResponseCount) {
-    return helloAckFrameBytes(2) + kFrameHeaderBytes + 32 * subResponseCount;
-}
-
 } // namespace
 
 TEST(FeatureFetchClient, ThreePartitionFetchMatchesTheWholeGraph) {
@@ -368,9 +363,9 @@ TEST(FeatureFetchClient, ThreePartitionFetchMatchesTheWholeGraph) {
     EXPECT_EQ(stats.at("feat_remote_rows"), 9.0);
     EXPECT_EQ(stats.at("feat_local_rows"), 3.0);
     EXPECT_EQ(stats.at("feat_requests"), 6.0);
-    // One frame per peer. Peer 1 answers 4 rows in 3 sub-responses (2 x 33 + 3 + 4 = 73 row bytes), peer 2 answers 7
-    // rows (3 x 33 + 3 + 4 = 106 row bytes): payloads 96 + align8(73) = 176 and 96 + align8(106) = 208.
-    EXPECT_DOUBLE_EQ(stats.at("feat_reply_mb"), static_cast<double>(176 + 208) / static_cast<double>(kMebibyte));
+    // One reply frame per peer, each a few hundred bytes (FlatBuffers overhead included).
+    EXPECT_GT(stats.at("feat_reply_mb"), 0.0);
+    EXPECT_LT(stats.at("feat_reply_mb"), 0.01);
     EXPECT_GE(stats.at("feat_wait_ms"), 0.0);
     EXPECT_GE(stats.at("feat_copy_ms"), 0.0);
     EXPECT_GE(stats.at("feat_issue_ms"), 0.0);
@@ -389,19 +384,19 @@ TEST(FeatureFetchClient, EveryIdIsSentToTheServerThatOwnsIt) {
     auto received = std::make_shared<Received>();
     const auto makeRecordingReply = [received](int32_t partitionIndex) {
         const auto types = typesOfPartition(partitionIndex);
-        return [received, partitionIndex, types](const FrameHeader& header,
-                                                 const std::vector<FeatureSubRequest>& subRequests) {
-            {
-                const std::lock_guard<std::mutex> lock(received->mutex);
-                for (const FeatureSubRequest& subRequest : subRequests) {
-                    std::set<int64_t>& target = subRequest.featureTypeId == static_cast<uint32_t>(kEdgeType) ?
-                                                    received->edgeIds[partitionIndex] :
-                                                    received->nodeIds[partitionIndex];
-                    target.insert(subRequest.ids.begin(), subRequest.ids.end());
+        return
+            [received, partitionIndex, types](uint64_t requestId, const std::vector<FeatureSubRequest>& subRequests) {
+                {
+                    const std::lock_guard<std::mutex> lock(received->mutex);
+                    for (const FeatureSubRequest& subRequest : subRequests) {
+                        std::set<int64_t>& target = subRequest.featureTypeId == static_cast<uint32_t>(kEdgeType) ?
+                                                        received->edgeIds[partitionIndex] :
+                                                        received->nodeIds[partitionIndex];
+                        target.insert(subRequest.ids.begin(), subRequest.ids.end());
+                    }
                 }
-            }
-            return makeFeatureResponseFrame(header.requestId, *types, subRequests);
-        };
+                return makeFeatureResponseFrame(requestId, *types, subRequests);
+            };
     };
     ScriptedFeatureTestServer server1(/*partitionIndex=*/1, makeRecordingReply(1));
     ScriptedFeatureTestServer server2(/*partitionIndex=*/2, makeRecordingReply(2));
@@ -539,18 +534,23 @@ TEST(FeatureFetchClient, RepliesAreSplitToTheFrameLimit) {
 }
 
 TEST(FeatureFetchClient, RequestsAreSplitToTheFrameLimitToo) {
-    // 3-byte rows: the reply of 1,021 ids is small, so the request (24 + 8 x ids <= 8192) is what limits a frame.
+    // 3-byte rows: the reply of a thousand ids is small, so the request (about 8 x ids bytes) is what limits a frame.
+    // Frames are packed against an upper bound, so the test checks the bound, not an exact count.
     constexpr uint64_t kLimit = 8192;
-    auto maxRequestPayload = std::make_shared<std::atomic<uint64_t>>(0);
+    auto maxRequestBound = std::make_shared<std::atomic<uint64_t>>(0);
     auto types = typesOfPartition(1);
     ScriptedFeatureTestServer server(
         /*partitionIndex=*/1,
-        [maxRequestPayload, types](const FrameHeader& header, const std::vector<FeatureSubRequest>& subRequests) {
-            uint64_t previous = maxRequestPayload->load();
-            while (previous < header.payloadBytes &&
-                   !maxRequestPayload->compare_exchange_weak(previous, header.payloadBytes)) {
+        [maxRequestBound, types](uint64_t requestId, const std::vector<FeatureSubRequest>& subRequests) {
+            uint64_t idCount = 0;
+            for (const FeatureSubRequest& subRequest : subRequests) {
+                idCount += subRequest.ids.size();
             }
-            return makeFeatureResponseFrame(header.requestId, *types, subRequests);
+            const uint64_t bound = frameBytesBound(subRequests.size(), idCount * sizeof(int64_t));
+            uint64_t previous = maxRequestBound->load();
+            while (previous < bound && !maxRequestBound->compare_exchange_weak(previous, bound)) {
+            }
+            return makeFeatureResponseFrame(requestId, *types, subRequests);
         });
     FeatureFetchClientConfig config = makeClientConfig(
         {peerAt(server.port(), /*partitionIndex=*/1), peerAt(closedLocalPort(), /*partitionIndex=*/2)});
@@ -562,10 +562,10 @@ TEST(FeatureFetchClient, RequestsAreSplitToTheFrameLimitToo) {
     ASSERT_EQ(completions.size(), 1U);
     expectMatchesReference(completions[0], items);
     CounterTotals counters(client);
-    EXPECT_EQ(counters.get("tcp_feature_frames_sent"), 5); // 1021 x 4 + 916
-    EXPECT_EQ(counters.get("tcp_feature_sub_requests_sent"), 5);
+    EXPECT_GE(counters.get("tcp_feature_frames_sent"), 5); // 5000 ids x 8 bytes do not fit in fewer 8 KiB frames
+    EXPECT_EQ(counters.get("tcp_feature_sub_requests_sent"), counters.get("tcp_feature_frames_sent"));
     EXPECT_EQ(counters.get("tcp_feature_ids_sent"), 5000);
-    EXPECT_EQ(maxRequestPayload->load(), kLimit); // 24 + 8 x 1021, the largest that fits
+    EXPECT_LE(maxRequestBound->load(), kLimit); // every request frame fits the limit
 }
 
 TEST(FeatureFetchClient, ARowWiderThanTheFrameLimitFailsTheFetchAndNamesTheSetting) {
@@ -704,73 +704,69 @@ TEST(FeatureFetchClient, ADrainedLateReplyLeavesTheStreamAlignedForTheNextFetch)
     EXPECT_TRUE(client.takeCompletions().empty());
 }
 
-// Every way a reply can disagree with its request fails the peer, and a peer that fails stays failed with the same
-// cause. Rows marked `writesNothing` fail before any row byte is read, so nothing is written to the output.
-TEST(FeatureFetchClient, ReplyThatDoesNotMatchItsRequestFailsThePeerAndWritesNothing) {
+// Every way a reply can be wrong fails the peer, and a peer that fails stays failed with the same cause. The client
+// reads and checks the whole frame before it writes any row, so nothing reaches the output.
+TEST(FeatureFetchClient, ReplyThatDoesNotMatchItsRequestFailsThePeer) {
     const FeatureFetchItem item = makeItem(kNodeType, kRaw, {2, 5, 8});
     const auto types = typesOfPartition(2);
-    using Entries = std::vector<FeatureSubResponse>;
+    using Entries = std::vector<TestFeatureSubResponse>;
     // Edits the honest entry (3 raw rows of 12 bytes) and answers with the edited entries and rows filled with 0x5A.
-    const auto withEntry = [types](std::function<void(FeatureSubResponse&)> edit) {
-        return [types, edit](const FrameHeader& header, const std::vector<FeatureSubRequest>& subRequests) {
-            Entries entries = honestEntries(subRequests, *types);
+    const auto withEntry = [types](std::function<void(TestFeatureSubResponse&)> edit) {
+        return [types, edit](uint64_t requestId, const std::vector<FeatureSubRequest>& subRequests) {
+            Entries entries = honestEntries(subRequests, *types, /*fill=*/0x5A);
             edit(entries[0]);
-            return buildReply(header.requestId, entries, /*fill=*/0x5A);
+            return buildReply(requestId, entries, /*fill=*/0x5A);
+        };
+    };
+    // The honest frame, edited as bytes.
+    const auto withBytes = [types](std::function<void(std::vector<uint8_t>&)> edit) {
+        return [types, edit](uint64_t requestId, const std::vector<FeatureSubRequest>& subRequests) {
+            std::vector<uint8_t> frame = makeFeatureResponseFrame(requestId, *types, subRequests);
+            edit(frame);
+            return frame;
         };
     };
     struct BadReply {
         const char* name;
         ScriptedFeatureTestServer::Reply reply;
-        bool writesNothing;
-        const char* expectedCause; // "" when the text is not load-bearing
     };
     const std::vector<BadReply> badReplies{
-        // The head claims 2 rows for 3 ids and 2 rows of bytes follow: the payload size already disagrees.
-        {"the wrong row count", withEntry([](auto& entry) { entry.rowCount = 2; }), true, ""},
-        // 3 rows of 12 bytes = 2 rows of 18 bytes: every size in the frame is consistent, only the entry disagrees.
-        {"a row count and width whose product matches",
-         withEntry([](auto& entry) {
+        // 2 rows claimed for 3 ids, and 36 bytes of rows: the rows are not row_count x row_bytes.
+        {"the wrong row count", withEntry([](auto& entry) { entry.rowCount = 2; })},
+        // 3 rows of 12 bytes = 2 rows of 18 bytes: the frame is self-consistent, only the entry disagrees.
+        {"a row count and width whose product matches", withEntry([](auto& entry) {
              entry.rowCount = 2;
              entry.rowBytes = 18;
-         }),
-         true,
-         ""},
-        {"zero-width rows and a huge row count",
-         withEntry([](auto& entry) {
+         })},
+        {"zero-width rows and a huge row count", withEntry([](auto& entry) {
              entry.rowCount = 1ULL << 60;
              entry.rowBytes = 0;
-         }),
-         true,
-         ""},
-        {"the wrong row width", withEntry([](auto& entry) { entry.rowBytes = 8; }), true, ""},
-        {"an unknown sub-request id", withEntry([](auto& entry) { entry.subRequestId += 1000; }), true, ""},
+         })},
+        {"the wrong row width", withEntry([](auto& entry) { entry.rowBytes = 8; })},
+        {"an unknown sub-request id", withEntry([](auto& entry) { entry.subRequestId += 1000; })},
         // The same row width (a raw row of 12 bytes) under the wrong mask: only the mask comparison can catch it.
-        {"another store mask", withEntry([](auto& entry) { entry.storeMask = kLabels | kPacked; }), true, ""},
-        // 36 row bytes are followed by 4 padding bytes; the last one is not zero.
-        {"non-zero padding",
-         [types](const FrameHeader& header, const std::vector<FeatureSubRequest>& subRequests) {
-             std::vector<uint8_t> frame = makeFeatureResponseFrame(header.requestId, *types, subRequests);
-             frame.back() = 1;
-             return frame;
-         },
-         false,
-         "padding"},
+        {"another store mask", withEntry([](auto& entry) { entry.storeMask = kLabels | kPacked; })},
+        {"a failed sub-response that carries rows", withEntry([](auto& entry) { entry.status = 1; })},
+        {"an invalid store mask", withEntry([](auto& entry) { entry.storeMask = 0; })},
         {"an unknown request id",
-         [types](const FrameHeader& header, const std::vector<FeatureSubRequest>& subRequests) {
-             return makeFeatureResponseFrame(header.requestId + 1, *types, subRequests);
-         },
-         false,
-         ""},
-        // A header that promises 4 GiB of payload, over the client's 2 GiB default limit.
-        {"a frame over the limit",
-         [](const FrameHeader& header, const std::vector<FeatureSubRequest>&) {
-             std::vector<uint8_t> frame = buildReply(header.requestId, {}, /*fill=*/0);
-             const uint64_t payloadBytes = 4096 * kMebibyte;
-             std::memcpy(frame.data() + 24, &payloadBytes, sizeof(payloadBytes));
-             return frame;
-         },
-         false,
-         ""},
+         [types](uint64_t requestId, const std::vector<FeatureSubRequest>& subRequests) {
+             return makeFeatureResponseFrame(requestId + 1, *types, subRequests);
+         }},
+        {"a body of the wrong kind",
+         [](uint64_t requestId, const std::vector<FeatureSubRequest>&) {
+             return toBytes(encodeTestNeighborResponse(requestId, /*withEdgeIds=*/false, {}));
+         }},
+        // Bytes that fail the FlatBuffers verifier: the root offset points outside the frame.
+        {"bytes that are not a frame",
+         withBytes([](auto& frame) { std::fill(frame.begin() + 4, frame.begin() + 8, 0xFF); })},
+        // Prefixes the client refuses before reading the frame.
+        {"a prefix over the limit", withBytes([](auto& frame) { std::fill(frame.begin(), frame.begin() + 4, 0xFF); })},
+        {"a prefix that is not a multiple of 8", withBytes([](auto& frame) { frame[0] += 4; })},
+        {"a prefix under the minimum", withBytes([](auto& frame) {
+             frame.resize(8);
+             frame[0] = 4;
+             frame[1] = frame[2] = frame[3] = 0;
+         })},
     };
     for (const BadReply& badReply : badReplies) {
         SCOPED_TRACE(badReply.name);
@@ -780,10 +776,6 @@ TEST(FeatureFetchClient, ReplyThatDoesNotMatchItsRequestFailsThePeerAndWritesNot
             EXPECT_FALSE(result.firstError.empty());
             EXPECT_NE(result.secondError.find("unavailable"), std::string::npos) << result.secondError;
             EXPECT_NE(result.secondError.find(causeOf(result.firstError)), std::string::npos) << result.secondError;
-            EXPECT_NE(result.firstError.find(badReply.expectedCause), std::string::npos) << result.firstError;
-            if (badReply.writesNothing) {
-                EXPECT_LE(static_cast<uint64_t>(result.bytesReceived), bytesBeforeAnyRow(/*subResponseCount=*/1));
-            }
         }
     }
 }
@@ -791,9 +783,9 @@ TEST(FeatureFetchClient, ReplyThatDoesNotMatchItsRequestFailsThePeerAndWritesNot
 TEST(FeatureFetchClient, LookupFailedErrorFailsOnlyTheFetchOfItsFrame) {
     const auto server1 = startFeatureServer(1, makeTestFeaturePartition(1, kPartitionCount));
     ScriptedFeatureTestServer failingServer(
-        /*partitionIndex=*/2, [](const FrameHeader& header, const std::vector<FeatureSubRequest>&) {
-            return encodeError(
-                ErrorMessage{header.requestId, static_cast<uint32_t>(ErrorCode::LookupFailed), "no such row"});
+        /*partitionIndex=*/2, [](uint64_t requestId, const std::vector<FeatureSubRequest>&) {
+            return toBytes(
+                encodeError(ErrorMessage{requestId, static_cast<uint32_t>(ErrorCode::LookupFailed), "no such row"}));
         });
     FeatureFetchClient client(makeClientConfig(
         {peerAt(server1->port(), /*partitionIndex=*/1), peerAt(failingServer.port(), /*partitionIndex=*/2)}));
@@ -847,19 +839,29 @@ TEST(FeatureFetchClient, ShutdownDuringAReplyFailsTheFetchOnce) {
             {peerAt(closedLocalPort(), /*partitionIndex=*/1), peerAt(server.port(), /*partitionIndex=*/2)},
             makeSchemaOnlyBigType(3 * kRows, kColumns)));
         client.submit(/*token=*/1, {makeItem(/*featureTypeIndex=*/0, kRaw, ids)});
-        // The reply is being received once a whole 1 MiB chunk of its rows has been read, and the server holds the
-        // rest.
-        int64_t received = 0;
+        // The reply is being received once 1 MiB of it has been read, and the server holds the rest.
+        // A reply frame is counted once it is whole, so the stalled reply cannot be seen arriving: the request is sent,
+        // then
+
+        // the server's first bytes have time to reach the client, which holds the rest of the frame back.
+
+        int64_t framesSent = 0;
+
         ASSERT_TRUE(waitUntil(
+
             [&] {
                 for (const auto& [name, delta] : client.takeCounters()) {
-                    if (name == "tcp_feature_bytes_received") {
-                        received += delta;
+                    if (name == "tcp_feature_frames_sent") {
+                        framesSent += delta;
                     }
                 }
-                return received >= static_cast<int64_t>(kMebibyte);
+
+                return framesSent >= 1;
             },
+
             kCompletionTimeout));
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
         EXPECT_TRUE(client.takeCompletions().empty());
         client.shutdown();
         server.release();
@@ -954,9 +956,6 @@ TEST(FeatureFetchClient, ConstructorRejectsInvalidConfigs) {
     FeatureFetchClientConfig noFrame = makeClientConfig(peers);
     noFrame.maxFrameBytes = 0;
     EXPECT_THROW(FeatureFetchClient(std::move(noFrame)), std::invalid_argument);
-    FeatureFetchClientConfig noChunk = makeClientConfig(peers);
-    noChunk.receiveChunkBytes = 0;
-    EXPECT_THROW(FeatureFetchClient(std::move(noChunk)), std::invalid_argument);
     for (const int32_t partitionIndex : {-1, 3}) {
         FeatureFetchClientConfig badPartition = makeClientConfig(peers);
         badPartition.partitionIndex = partitionIndex;
@@ -970,22 +969,6 @@ TEST(FeatureFetchClient, ConstructorRejectsInvalidConfigs) {
     nonContiguous.featureTypes[kNodeType].served.raw->values =
         nonContiguous.featureTypes[kNodeType].served.raw->values.transpose(0, 1);
     EXPECT_THROW(FeatureFetchClient(std::move(nonContiguous)), c10::Error);
-}
-
-TEST(FeatureFetchClient, SmallReceiveChunksGiveTheSameRows) {
-    // 40-byte chunks: rows of 33 bytes arrive one at a time, rows of 4 bytes ten at a time, and so on.
-    Cluster cluster;
-    FeatureFetchClientConfig config = makeClientConfig(cluster.peers());
-    config.receiveChunkBytes = 40;
-    FeatureFetchClient client(std::move(config));
-    const std::vector<FeatureFetchItem> items{makeItem(kNodeType, kAllStores, {5, 0, 7, 2, 4, 3, 11, 1, 8}),
-                                              makeItem(kPackedOnlyType, kPacked, {1, 2, 4}),
-                                              makeItem(kEdgeType, kRaw, {19, 0, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})};
-    client.submit(/*token=*/1, items);
-    const std::vector<FeatureFetchCompletion> completions = waitForCompletions(client, /*expectedCount=*/1);
-    ASSERT_EQ(completions.size(), 1U);
-    expectMatchesReference(completions[0], items);
-    EXPECT_GT(completions[0].stats.at("feat_remote_rows"), 0.0);
 }
 
 namespace {
@@ -1047,17 +1030,28 @@ TEST(FeatureAndNeighborTraffic, AStalledFeatureReplyDoesNotBlockNeighborFetches)
         ids.push_back(1 + 2 * row);
     }
     featureClient.submit(/*token=*/1, {makeItem(/*featureTypeIndex=*/0, kRaw, ids)});
-    int64_t received = 0;
+    // A reply frame is counted once it is whole, so the stalled reply cannot be seen arriving: the request is sent,
+    // then
+
+    // the server's first bytes have time to reach the client, which holds the rest of the frame back.
+
+    int64_t framesSent = 0;
+
     ASSERT_TRUE(waitUntil(
+
         [&] {
             for (const auto& [name, delta] : featureClient.takeCounters()) {
-                if (name == "tcp_feature_bytes_received") {
-                    received += delta;
+                if (name == "tcp_feature_frames_sent") {
+                    framesSent += delta;
                 }
             }
-            return received >= static_cast<int64_t>(kMebibyte);
+
+            return framesSent >= 1;
         },
+
         kCompletionTimeout));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
     NeighborFetchClient neighborClient(makeNeighborClientConfig(neighborServer.port()));
     for (uint64_t token = 1; token <= 10; ++token) {
@@ -1100,16 +1094,16 @@ TEST(FeatureFetchClient, ASubmitInAForkedChildThrowsAndDestroyingTheClientThereD
     EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
-// ---- Framing: the client reads replies through a per-connection buffer for headers and small payloads, and rows
-// straight into its bounce buffer. A relay in front of a real server shapes how the reply bytes arrive.
+// ---- Framing: the client reads each reply frame whole. A relay in front of a real server shapes how the reply bytes
+// arrive.
 // ----------------
 
 namespace {
 
 using gigl::networking::test::ReplyShapingProxy;
 
-constexpr size_t kHelloAckFrameBytes = 48;            // the first bytes of every reply stream
-constexpr size_t kClientInputBufferBytes = 64 * 1024; // kInputBufferBytes in fetch_client_base.h
+const size_t kHelloAckFrameBytes = helloAckFrameBytes(1); // the first bytes of every reply stream
+constexpr size_t kClientInputBufferBytes = 64 * 1024;     // kInputBufferBytes in fetch_client_base.h
 constexpr int64_t kBigRowsPerPartition = 1024;
 constexpr int64_t kBigColumns = 64; // 256-byte float rows
 
@@ -1176,39 +1170,28 @@ TEST(FeatureFetchClientFraming, ReplySplitAtEveryByteOffsetCompletesTheFetch) {
     }
 }
 
-TEST(FeatureFetchClientFraming, RowsGoStraightToTheOutputWhereverTheReplyIsSplit) {
+TEST(FeatureFetchClientFraming, LargeRepliesCompleteWhereverTheyAreSplit) {
     BigCluster cluster;
-    // A reply of n 256-byte rows is 96 + 256 n bytes (a 32-byte entry per sub-request, then the rows): 128 rows are
-    // exactly 32 KiB of rows, the size above which a read goes straight to its destination.
+    // A reply of n 256-byte rows is a frame of about 256 n bytes: 128 rows are 32 KiB, 300 are far over the client's
+    // 64 KiB read buffer.
     for (const int64_t rowCount : {int64_t{1}, int64_t{50}, int64_t{128}, int64_t{129}, int64_t{300}}) {
-        for (const uint64_t receiveChunkBytes : {uint64_t{4096}, uint64_t{1} << 20}) {
-            const size_t replyBytes = 64 + 32 + static_cast<size_t>(256 * rowCount);
-            for (const size_t relativeSplit : {size_t{1},
-                                               kFrameHeaderBytes - 1,
-                                               kFrameHeaderBytes + 1,
-                                               kFrameHeaderBytes + 32,
-                                               kFrameHeaderBytes + 33,
-                                               kClientInputBufferBytes - 1,
-                                               kClientInputBufferBytes,
-                                               kClientInputBufferBytes + 1,
-                                               replyBytes - 1}) {
-                if (relativeSplit >= replyBytes) {
-                    continue;
-                }
-                SCOPED_TRACE(rowCount);
-                SCOPED_TRACE(receiveChunkBytes);
-                SCOPED_TRACE(relativeSplit);
-                ReplyShapingProxy proxy(cluster.server1->port(),
-                                        ReplyShapingProxy::Shape{/*splitAtByte=*/kHelloAckFrameBytes + relativeSplit});
-                FeatureFetchClientConfig config = cluster.config(proxy);
-                config.receiveChunkBytes = receiveChunkBytes;
-                FeatureFetchClient client(std::move(config));
-                const std::vector<FeatureFetchItem> items = BigCluster::items(rowCount);
-                client.submit(/*token=*/1, items);
-                const std::vector<FeatureFetchCompletion> completions = waitForCompletions(client, /*expectedCount=*/1);
-                ASSERT_EQ(completions.size(), 1U);
-                expectMatchesReference(completions[0], items, BigCluster::whole());
-            }
+        for (const size_t relativeSplit : {size_t{1},
+                                           size_t{4},
+                                           size_t{5},
+                                           size_t{100},
+                                           kClientInputBufferBytes - 1,
+                                           kClientInputBufferBytes,
+                                           kClientInputBufferBytes + 1}) {
+            SCOPED_TRACE(rowCount);
+            SCOPED_TRACE(relativeSplit);
+            ReplyShapingProxy proxy(cluster.server1->port(),
+                                    ReplyShapingProxy::Shape{/*splitAtByte=*/kHelloAckFrameBytes + relativeSplit});
+            FeatureFetchClient client(cluster.config(proxy));
+            const std::vector<FeatureFetchItem> items = BigCluster::items(rowCount);
+            client.submit(/*token=*/1, items);
+            const std::vector<FeatureFetchCompletion> completions = waitForCompletions(client, /*expectedCount=*/1);
+            ASSERT_EQ(completions.size(), 1U);
+            expectMatchesReference(completions[0], items, BigCluster::whole());
         }
     }
 }

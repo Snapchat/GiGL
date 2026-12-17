@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <asio.hpp>
+#include <flatbuffers/flatbuffers.h>
 
 #include <cstdint>
 #include <memory>
@@ -75,6 +76,10 @@ public:
     explicit SendBuffer(std::vector<uint8_t>&& frame)
         : _vector(std::move(frame)), _data(_vector.data()), _size(_vector.size()) {}
 
+    // Takes over a finished FlatBuffer frame.
+    explicit SendBuffer(flatbuffers::DetachedBuffer&& frame)
+        : _detached(std::move(frame)), _data(_detached.data()), _size(_detached.size()) {}
+
     // Allocates `size` bytes that are NOT zero-filled; the caller must write all of them before the buffer is sent.
     explicit SendBuffer(size_t size) : _block(new uint8_t[size]), _data(_block.get()), _size(size) {}
 
@@ -93,6 +98,7 @@ public:
 
 private:
     std::vector<uint8_t> _vector;
+    flatbuffers::DetachedBuffer _detached;
     std::unique_ptr<uint8_t[]> _block;
     const uint8_t* _data;
     size_t _size;

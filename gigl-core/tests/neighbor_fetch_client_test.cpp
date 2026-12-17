@@ -33,12 +33,17 @@
 using namespace gigl::networking;
 using gigl::networking::test::closedLocalPort;
 using gigl::networking::test::DelayedTestServer;
+using gigl::networking::test::encodeTestNeighborResponse;
 using gigl::networking::test::makeTestBook;
 using gigl::networking::test::makeTestPartition;
 using gigl::networking::test::makeWholeTestGraph;
 using gigl::networking::test::SilentTestServer;
 using gigl::networking::test::TestCsr;
+using gigl::networking::test::TestFrame;
+using gigl::networking::test::TestNeighborSubResponse;
+using gigl::networking::test::toBytes;
 using gigl::networking::test::toLocalEdgeTypes;
+using gigl::networking::test::toNeighborSubRequests;
 using gigl::networking::test::toServedEdgeTypes;
 using gigl::networking::test::test_server_detail::TestConnection;
 using gigl::networking::test::test_server_detail::TestFrameServer;
@@ -382,31 +387,29 @@ void doNothing(CounterTotals&) {}
 TEST(NeighborFetchClient, AFailedPeerFailsTheFetchesWaitingOnItAndStaysFailed) {
     {
         SCOPED_TRACE("protocol error");
-        TestFrameServer server(
-            [](const std::shared_ptr<TestConnection>& connection, const FrameHeader& header, std::vector<uint8_t>&) {
-                if (header.messageType == MessageType::Hello) {
-                    connection->send(encodeHelloAck(
-                        header.requestId, HelloAckMessage{/*serverPartitionIndex=*/2, /*maxFrameBytes=*/1ULL << 20}));
-                    return true;
-                }
-                connection->send(encodeError(
-                    ErrorMessage{header.requestId, static_cast<uint32_t>(ErrorCode::Protocol), "test protocol error"}));
-                return false;
-            });
+        TestFrameServer server([](const std::shared_ptr<TestConnection>& connection, const TestFrame& frame) {
+            if (frame.type() == wire::Body::Hello) {
+                connection->send(encodeHelloAck(
+                    frame.requestId(), HelloAckMessage{/*serverPartitionIndex=*/2, /*maxFrameBytes=*/1ULL << 20}));
+                return true;
+            }
+            connection->send(encodeError(
+                ErrorMessage{frame.requestId(), static_cast<uint32_t>(ErrorCode::Protocol), "test protocol error"}));
+            return false;
+        });
         expectPeerFailsAndStaysFailed(server.port(), "test protocol error", doNothing);
     }
     {
         SCOPED_TRACE("goodbye");
-        TestFrameServer server(
-            [](const std::shared_ptr<TestConnection>& connection, const FrameHeader& header, std::vector<uint8_t>&) {
-                if (header.messageType == MessageType::Hello) {
-                    connection->send(encodeHelloAck(
-                        header.requestId, HelloAckMessage{/*serverPartitionIndex=*/2, /*maxFrameBytes=*/1ULL << 20}));
-                    return true;
-                }
-                connection->send(encodeGoodbye(/*requestId=*/0));
-                return false;
-            });
+        TestFrameServer server([](const std::shared_ptr<TestConnection>& connection, const TestFrame& frame) {
+            if (frame.type() == wire::Body::Hello) {
+                connection->send(encodeHelloAck(
+                    frame.requestId(), HelloAckMessage{/*serverPartitionIndex=*/2, /*maxFrameBytes=*/1ULL << 20}));
+                return true;
+            }
+            connection->send(encodeGoodbye(/*requestId=*/0));
+            return false;
+        });
         expectPeerFailsAndStaysFailed(server.port(), "GOODBYE", doNothing);
     }
     {
@@ -422,6 +425,40 @@ TEST(NeighborFetchClient, AFailedPeerFailsTheFetchesWaitingOnItAndStaysFailed) {
             ASSERT_TRUE(waitUntil([&counters] { return counters.get("tcp_frames_sent") >= 1; }, kCompletionTimeout));
             silentServer.reset();
         });
+    }
+}
+
+// A reply that breaks the protocol fails the peer and names the cause: counts that do not sum to the neighbors, and
+// bytes that are no FlatBuffer.
+TEST(NeighborFetchClient, HostileRepliesFailThePeer) {
+    for (const bool garbage : {false, true}) {
+        SCOPED_TRACE(garbage);
+        TestFrameServer server([garbage](const std::shared_ptr<TestConnection>& connection, const TestFrame& frame) {
+            if (frame.type() == wire::Body::Hello) {
+                connection->send(encodeHelloAck(
+                    frame.requestId(), HelloAckMessage{/*serverPartitionIndex=*/2, /*maxFrameBytes=*/1ULL << 20}));
+                return true;
+            }
+            if (frame.type() != wire::Body::NeighborRequest) {
+                return false;
+            }
+            const auto& request = *frame.root().body_as_NeighborRequest();
+            std::vector<TestNeighborSubResponse> subResponses;
+            for (const NeighborSubRequest& subRequest : toNeighborSubRequests(request)) {
+                // One count of 5 but no neighbors: the counts do not sum to the neighbors.
+                subResponses.push_back({subRequest.subRequestId, /*status=*/0, {5}, {}, {}});
+            }
+            std::vector<uint8_t> bytes =
+                toBytes(encodeTestNeighborResponse(frame.requestId(), request.with_edge_ids(), subResponses));
+            if (garbage) {
+                for (size_t index = 4; index < 12; ++index) {
+                    bytes[index] = 0xFF; // the root offset points far outside the frame
+                }
+            }
+            connection->send(std::move(bytes));
+            return false;
+        });
+        expectPeerFailsAndStaysFailed(server.port(), "partition 2", doNothing);
     }
 }
 
@@ -466,12 +503,12 @@ TEST(NeighborFetchClient, ALateReplyLeavesTheStreamAlignedForTheNextFetch) {
         int requestsSeen = 0;
     };
     // Every id gets one neighbor, id + 100, and edge id id + 200, so the right reply is told from any other.
-    auto answerFor = [](const FrameHeader& header, const std::vector<uint8_t>& payload) {
-        std::vector<NeighborSubRequest> subRequests;
-        EXPECT_EQ(decodeNeighborRequest(header, payload.data(), payload.size(), subRequests).status, DecodeStatus::Ok);
-        std::vector<NeighborSubResponse> subResponses;
+    auto answerFor = [](const TestFrame& frame) {
+        const std::vector<NeighborSubRequest> subRequests =
+            toNeighborSubRequests(*frame.root().body_as_NeighborRequest());
+        std::vector<TestNeighborSubResponse> subResponses;
         for (const NeighborSubRequest& subRequest : subRequests) {
-            NeighborSubResponse response{subRequest.subRequestId, /*status=*/0, {}, {}, {}};
+            TestNeighborSubResponse response{subRequest.subRequestId, /*status=*/0, {}, {}, {}};
             for (const int64_t id : subRequest.ids) {
                 response.counts.push_back(1);
                 response.neighbors.push_back(id + 100);
@@ -479,26 +516,25 @@ TEST(NeighborFetchClient, ALateReplyLeavesTheStreamAlignedForTheNextFetch) {
             }
             subResponses.push_back(std::move(response));
         }
-        return encodeNeighborResponse(header.requestId, /*withEdgeIds=*/true, subResponses);
+        return toBytes(encodeTestNeighborResponse(frame.requestId(), /*withEdgeIds=*/true, subResponses));
     };
     auto script = std::make_shared<Script>();
     TestFrameServer server([script, answerFor](const std::shared_ptr<TestConnection>& connection,
-                                               const FrameHeader& header,
-                                               std::vector<uint8_t>& payload) {
-        if (header.messageType == MessageType::Hello) {
-            connection->send(encodeHelloAck(header.requestId,
+                                               const TestFrame& frame) {
+        if (frame.type() == wire::Body::Hello) {
+            connection->send(encodeHelloAck(frame.requestId(),
                                             HelloAckMessage{/*serverPartitionIndex=*/2, /*maxFrameBytes=*/1ULL << 20}));
             return true;
         }
-        if (header.messageType != MessageType::NeighborRequest) {
+        if (frame.type() != wire::Body::NeighborRequest) {
             return false; // the client's GOODBYE at shutdown
         }
         if (script->requestsSeen++ == 0) {
-            script->heldReply = answerFor(header, payload);
+            script->heldReply = answerFor(frame);
             return true;
         }
         connection->send(script->heldReply); // the late reply first, then the answer to this request
-        connection->send(answerFor(header, payload));
+        connection->send(answerFor(frame));
         return true;
     });
     NeighborFetchClientConfig config = makeClientConfig(
@@ -532,13 +568,12 @@ TEST(NeighborFetchClient, PeerAnsweringForAnotherPartitionFailsThePeer) {
         << *completions[0].errorMessage;
 }
 
-TEST(NeighborFetchClient, ResponseLargerThanTheFrameLimitFailsOnlyThatFetch) {
+TEST(NeighborFetchClient, ResponseLargerThanTheFrameLimitFailsThePeer) {
     Cluster cluster;
     NeighborFetchClientConfig config = makeClientConfig(cluster.peers());
-    // Large enough for HELLO_ACK and a one-id reply, too small for a four-id reply. A reply with edge ids has no
-    // 4 x 16 = 64-byte section table: a one-id reply is 72 bytes and the four-id reply is 32 + 32 + 64 + 64 = 192
-    // bytes, so a limit of 168 lies between them.
-    config.maxFrameBytes = 168;
+    // Room for the HELLO_ACK and a one-id reply, too small for a four-id reply.
+    const std::vector<TestNeighborSubResponse> oneIdReply{{/*subRequestId=*/1, /*status=*/0, {2}, {0, 0}, {0, 0}}};
+    config.maxFrameBytes = encodeTestNeighborResponse(/*requestId=*/1, /*withEdgeIds=*/true, oneIdReply).size() + 8;
     NeighborFetchClient client(std::move(config));
     client.submit(/*token=*/1, idsForEdgeTypeA({1, 4, 7, 10}), kRequestedNeighborsPerId);
     const std::vector<FetchCompletion> oversize =
@@ -549,12 +584,11 @@ TEST(NeighborFetchClient, ResponseLargerThanTheFrameLimitFailsOnlyThatFetch) {
     EXPECT_NE(oversize[0].errorMessage->find("GIGL_NATIVE_FETCH_MAX_FRAME_BYTES"), std::string::npos)
         << *oversize[0].errorMessage;
 
-    // The oversize payload is skipped and the connection keeps working.
-    const IdsByEdgeType smallIds = idsForEdgeTypeA({1});
-    client.submit(/*token=*/2, smallIds, kRequestedNeighborsPerId);
-    const std::vector<FetchCompletion> small = waitForCompletions(client, /*expectedCount=*/1);
-    ASSERT_EQ(small.size(), 1U);
-    expectCompletionMatchesReference(small[0], smallIds);
+    // The peer failed: a later fetch of its ids fails too.
+    client.submit(/*token=*/2, idsForEdgeTypeA({1}), kRequestedNeighborsPerId);
+    const std::vector<FetchCompletion> later = waitForCompletions(client, /*expectedCount=*/1);
+    ASSERT_EQ(later.size(), 1U);
+    EXPECT_TRUE(later[0].errorMessage.has_value());
 }
 
 TEST(NeighborFetchClient, PeerThatNeverAnswersHelloFailsTheFetchAtTheDeadline) {
@@ -583,33 +617,31 @@ TEST(NeighborFetchClient, LookupFailedErrorFailsOnlyTheFetchesOfItsOwnFrame) {
     const auto server1 = startServer(/*partitionIndex=*/1);
     auto requestsSeen = std::make_shared<std::atomic<int>>(0);
     TestFrameServer flakyServer([requestsSeen](const std::shared_ptr<TestConnection>& connection,
-                                               const FrameHeader& header,
-                                               std::vector<uint8_t>& payload) {
-        if (header.messageType == MessageType::Hello) {
-            connection->send(encodeHelloAck(header.requestId,
+                                               const TestFrame& frame) {
+        if (frame.type() == wire::Body::Hello) {
+            connection->send(encodeHelloAck(frame.requestId(),
                                             HelloAckMessage{/*serverPartitionIndex=*/2, /*maxFrameBytes=*/1ULL << 20}));
             return true;
         }
-        if (header.messageType != MessageType::NeighborRequest) {
+        if (frame.type() != wire::Body::NeighborRequest) {
             return false; // the client's GOODBYE at shutdown
         }
         if (requestsSeen->fetch_add(1) == 0) {
-            connection->send(encodeError(
-                ErrorMessage{header.requestId, static_cast<uint32_t>(ErrorCode::LookupFailed), "test lookup failure"}));
+            connection->send(encodeError(ErrorMessage{
+                frame.requestId(), static_cast<uint32_t>(ErrorCode::LookupFailed), "test lookup failure"}));
             return true;
         }
-        std::vector<NeighborSubRequest> subRequests;
-        EXPECT_EQ(decodeNeighborRequest(header, payload.data(), payload.size(), subRequests).status, DecodeStatus::Ok);
-        std::vector<NeighborSubResponse> subResponses;
+        const auto& request = *frame.root().body_as_NeighborRequest();
+        const std::vector<NeighborSubRequest> subRequests = toNeighborSubRequests(request);
+        std::vector<TestNeighborSubResponse> subResponses;
         for (const NeighborSubRequest& subRequest : subRequests) {
-            subResponses.push_back(NeighborSubResponse{subRequest.subRequestId,
-                                                       /*status=*/0,
-                                                       std::vector<int64_t>(subRequest.ids.size(), 0),
-                                                       /*neighbors=*/{},
-                                                       /*edgeIds=*/{}});
+            subResponses.push_back(TestNeighborSubResponse{subRequest.subRequestId,
+                                                           /*status=*/0,
+                                                           std::vector<int64_t>(subRequest.ids.size(), 0),
+                                                           /*neighbors=*/{},
+                                                           /*edgeIds=*/{}});
         }
-        const bool withEdgeIds = (header.flags & kFlagWithEdgeIds) != 0;
-        connection->send(encodeNeighborResponse(header.requestId, withEdgeIds, subResponses));
+        connection->send(encodeTestNeighborResponse(frame.requestId(), request.with_edge_ids(), subResponses));
         return true;
     });
     NeighborFetchClientConfig config = makeClientConfig(
@@ -638,13 +670,8 @@ TEST(NeighborFetchClient, LookupFailedErrorFailsOnlyTheFetchesOfItsOwnFrame) {
 
 TEST(NeighborFetchClient, RequestsAreSplitToTheServersMaxFrameBytes) {
     const IdsByEdgeType ids = idsForEdgeTypeA({1, 4, 7, 10});
-    // The size of one request frame with a single four-id sub-request; two sub-requests do not fit in it.
-    const uint64_t oneSubRequestFrameBytes =
-        encodeNeighborRequest(
-            /*requestId=*/1,
-            /*withEdgeIds=*/true,
-            {NeighborSubRequest{/*subRequestId=*/1, /*edgeTypeId=*/0, kRequestedNeighborsPerId, {1, 4, 7, 10}}})
-            .size();
+    // An upper bound of one request frame with a single four-id sub-request; two sub-requests do not fit in it.
+    const uint64_t oneSubRequestFrameBytes = frameBytesBound(/*entryCount=*/1, /*arrayBytes=*/4 * sizeof(int64_t));
     const auto server1 = startServer(
         /*partitionIndex=*/1, makeTestPartition(1, kPartitionCount), kEdgeDirection, oneSubRequestFrameBytes + 8);
     const auto server2 = startServer(/*partitionIndex=*/2);
@@ -925,18 +952,17 @@ TEST(NeighborFetchClient, EveryFetchEndsInExactlyOneCompletionOnEveryPath) {
         {"lookup failure reported by the server",
          [] {
              TestFrameServer failingServer([](const std::shared_ptr<TestConnection>& connection,
-                                              const FrameHeader& header,
-                                              std::vector<uint8_t>&) {
-                 if (header.messageType == MessageType::Hello) {
+                                              const TestFrame& frame) {
+                 if (frame.type() == wire::Body::Hello) {
                      connection->send(encodeHelloAck(
-                         header.requestId, HelloAckMessage{/*serverPartitionIndex=*/2, /*maxFrameBytes=*/1ULL << 20}));
+                         frame.requestId(), HelloAckMessage{/*serverPartitionIndex=*/2, /*maxFrameBytes=*/1ULL << 20}));
                      return true;
                  }
-                 if (header.messageType != MessageType::NeighborRequest) {
+                 if (frame.type() != wire::Body::NeighborRequest) {
                      return false; // the client's GOODBYE at shutdown
                  }
                  connection->send(encodeError(ErrorMessage{
-                     header.requestId, static_cast<uint32_t>(ErrorCode::LookupFailed), "test lookup failure"}));
+                     frame.requestId(), static_cast<uint32_t>(ErrorCode::LookupFailed), "test lookup failure"}));
                  return true;
              });
              NeighborFetchClientConfig config = makeClientConfig(
@@ -1183,7 +1209,12 @@ namespace {
 
 using gigl::networking::test::ReplyShapingProxy;
 
-constexpr size_t kHelloAckFrameBytes = 48;            // the first bytes of every reply stream
+// The first bytes of every reply stream.
+size_t helloAckFrameBytes() {
+    return encodeHelloAck(/*requestId=*/0, HelloAckMessage{/*serverPartitionIndex=*/1, /*maxFrameBytes=*/1ULL << 20})
+        .size();
+}
+const size_t kHelloAckFrameBytes = helloAckFrameBytes();
 constexpr size_t kClientInputBufferBytes = 64 * 1024; // kInputBufferBytes in fetch_client_base.h
 
 // `count` ids owned by partition 1 (all of them node 1).
@@ -1191,8 +1222,7 @@ IdsByEdgeType repeatedNodeOne(size_t count) {
     return idsForEdgeTypeA(std::vector<int64_t>(count, 1));
 }
 
-// A client config whose peer 1 is reached through `proxy` and peer 2 directly; no edge ids, so a reply of n repeated
-// ids is exactly 64 + 24 n bytes.
+// A client config whose peer 1 is reached through `proxy` and peer 2 directly; no edge ids.
 NeighborFetchClientConfig proxiedConfig(const ReplyShapingProxy& proxy, const Cluster& cluster) {
     NeighborFetchClientConfig config = makeClientConfig(
         {peerAt(proxy.port(), /*partitionIndex=*/1), peerAt(cluster.server2->port(), /*partitionIndex=*/2)});
@@ -1215,9 +1245,9 @@ void expectNeighborsMatchReference(const FetchCompletion& completion, const IdsB
 TEST(NeighborFetchClientFraming, ReplySplitAtEveryByteOffsetCompletesTheFetch) {
     Cluster cluster;
     constexpr size_t kIdCount = 4;
-    constexpr size_t kReplyFrameBytes = 64 + 24 * kIdCount;
-    for (size_t splitAt = 1; splitAt < kHelloAckFrameBytes + kReplyFrameBytes; ++splitAt) {
-        SCOPED_TRACE(splitAt); // 48 is the end of the HELLO_ACK, 80 the end of the reply's header
+    // Covers the HELLO_ACK and the whole reply (about 200 bytes); splits past the end of the stream do nothing.
+    for (size_t splitAt = 1; splitAt < kHelloAckFrameBytes + 256; ++splitAt) {
+        SCOPED_TRACE(splitAt);
         ReplyShapingProxy proxy(cluster.server1->port(), ReplyShapingProxy::Shape{/*splitAtByte=*/splitAt});
         NeighborFetchClient client(proxiedConfig(proxy, cluster));
         client.submit(/*token=*/1, repeatedNodeOne(kIdCount), kRequestedNeighborsPerId);
@@ -1227,34 +1257,13 @@ TEST(NeighborFetchClientFraming, ReplySplitAtEveryByteOffsetCompletesTheFetch) {
     }
 }
 
-TEST(NeighborFetchClientFraming, RepliesAroundTheInputBufferSizeCompleteWhereverTheyAreSplit) {
+TEST(NeighborFetchClientFraming, LargeRepliesCompleteWhereverTheyAreSplit) {
     Cluster cluster;
-    // A reply of n repeated ids is 64 + 24 n bytes: 2728 ids fill the buffer exactly. 1365 ids are 32 KiB of payload,
-    // the size above which a read goes straight to its own buffer; 5000 and 20000 ids are far over it.
-    for (const size_t idCount : {size_t{1364},
-                                 size_t{1365},
-                                 size_t{1366},
-                                 size_t{2727},
-                                 size_t{2728},
-                                 size_t{2729},
-                                 size_t{5000},
-                                 size_t{20000}}) {
+    // Replies of 5000 and 20000 ids are far over the client's 64 KiB read buffer; a frame is read whole.
+    for (const size_t idCount : {size_t{1}, size_t{5000}, size_t{20000}}) {
         SCOPED_TRACE(idCount);
-        const size_t replyBytes = 64 + 24 * idCount;
-        if (idCount == 2728) {
-            ASSERT_EQ(replyBytes, kClientInputBufferBytes);
-        }
-        for (const size_t relativeSplit : {size_t{1},
-                                           kFrameHeaderBytes - 1,
-                                           kFrameHeaderBytes,
-                                           kFrameHeaderBytes + 1,
-                                           kClientInputBufferBytes - 1,
-                                           kClientInputBufferBytes,
-                                           kClientInputBufferBytes + 1,
-                                           replyBytes - 1}) {
-            if (relativeSplit >= replyBytes) {
-                continue;
-            }
+        for (const size_t relativeSplit :
+             {size_t{1}, size_t{4}, size_t{5}, size_t{100}, kClientInputBufferBytes - 1, kClientInputBufferBytes + 1}) {
             SCOPED_TRACE(relativeSplit);
             ReplyShapingProxy proxy(cluster.server1->port(),
                                     ReplyShapingProxy::Shape{/*splitAtByte=*/kHelloAckFrameBytes + relativeSplit});

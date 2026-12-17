@@ -45,8 +45,9 @@ struct FeatureFetchClientConfig {
     double requestTimeoutSeconds;               // > 0; clamped to 1e9 like the neighbor client
     uint64_t maxFrameBytes = kDefaultMaxFrameBytes; // >= 1; the same as the servers'
     int32_t connectionsPerPeer = 1;                 // [1, 8]
-    uint64_t receiveChunkBytes = 1ULL << 20;    // bounce buffer target size; >= 1; tests only (no env var, not bound
-                                                // to Python; the settings rule has this one exception)
+    // Keep a connection's receive buffer (one whole reply frame) between frames; false frees it after every frame.
+    // Benchmarks only (no env var, not bound to Python; the settings rule has this one exception).
+    bool retainReceiveBuffer = true;
     std::shared_ptr<SubmitGate> testSubmitGate; // null in production; if set, submit waits on it before routing
 };
 

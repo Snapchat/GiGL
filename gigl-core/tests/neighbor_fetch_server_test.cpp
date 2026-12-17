@@ -16,6 +16,7 @@
 #include <future>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -27,20 +28,21 @@
 #include "networking/wire_format.h"
 #include "sampling/neighbor_lookup.h"
 #include "transport_test_util.h"
-#include "wire_format_test_corpus.h"
 
 using namespace gigl::networking;
-using gigl::networking::test::decodeFeatureResponse;
 using gigl::networking::test::makeLargeTestFeaturePartition;
-using gigl::networking::test::makeMalformedFrame;
 using gigl::networking::test::makeTestFeaturePartition;
 using gigl::networking::test::makeTestPartition;
 using gigl::networking::test::makeWholeTestFeatureTypes;
-using gigl::networking::test::MalformedFrame;
-using gigl::networking::test::malformedNeighborRequests;
 using gigl::networking::test::TestCsr;
 using gigl::networking::test::testFeatureFingerprint;
+using gigl::networking::test::TestFeatureSubResponse;
+using gigl::networking::test::TestFrame;
+using gigl::networking::test::TestNeighborSubResponse;
 using gigl::networking::test::TestSocket;
+using gigl::networking::test::toBytes;
+using gigl::networking::test::toFeatureSubResponses;
+using gigl::networking::test::toNeighborSubResponses;
 using gigl::networking::test::toServedEdgeTypes;
 
 namespace {
@@ -69,17 +71,21 @@ uint64_t correctFingerprint() {
     return schemaFingerprint(kEdgeTypeKeys, kEdgeDirection, kPartitionCount);
 }
 
-// Sends HELLO and checks the HELLO_ACK.
-void sayHello(TestSocket& socket, uint64_t maxFrameBytes = NeighborFetchServerConfig{}.maxFrameBytes) {
-    socket.sendBytes(encodeHello(
-        /*requestId=*/0, HelloMessage{correctFingerprint(), /*clientPartitionIndex=*/0, /*clientProcessId=*/0}));
+// Reads a HelloAck and checks it names this server's partition and `maxFrameBytes`.
+void expectHelloAck(TestSocket& socket, uint64_t maxFrameBytes) {
     const auto frame = socket.readFrame(kReadTimeout);
     ASSERT_TRUE(frame.has_value());
-    ASSERT_EQ(frame->first.messageType, MessageType::HelloAck);
-    HelloAckMessage ack{};
-    ASSERT_EQ(decodeHelloAck(frame->first, frame->second.data(), frame->second.size(), ack).status, DecodeStatus::Ok);
-    EXPECT_EQ(ack.serverPartitionIndex, static_cast<uint32_t>(kPartitionIndex));
-    EXPECT_EQ(ack.maxFrameBytes, maxFrameBytes);
+    ASSERT_EQ(frame->type(), wire::Body::HelloAck);
+    const wire::HelloAck& ack = *frame->root().body_as_HelloAck();
+    EXPECT_EQ(ack.server_partition_index(), static_cast<uint32_t>(kPartitionIndex));
+    EXPECT_EQ(ack.max_frame_bytes(), maxFrameBytes);
+}
+
+// Sends HELLO and checks the HELLO_ACK.
+void sayHello(TestSocket& socket, uint64_t maxFrameBytes = kMaxFrameBytes) {
+    socket.sendBytes(toBytes(encodeHello(
+        /*requestId=*/0, HelloMessage{correctFingerprint(), /*clientPartitionIndex=*/0, /*clientProcessId=*/0})));
+    expectHelloAck(socket, maxFrameBytes);
 }
 
 std::vector<NeighborSubRequest> twoSubRequests() {
@@ -87,25 +93,32 @@ std::vector<NeighborSubRequest> twoSubRequests() {
             NeighborSubRequest{/*subRequestId=*/9, /*edgeTypeId=*/1, /*requestedNeighborsPerId=*/5, {10, 1}}};
 }
 
-std::vector<NeighborSubResponse> readSubResponses(TestSocket& socket, uint64_t expectedRequestId, bool* hasEdgeIds) {
+// The sub-responses of a NeighborResponse frame, after checking its type, request id and semantics.
+std::vector<TestNeighborSubResponse> subResponsesOf(const TestFrame& frame,
+                                                    uint64_t expectedRequestId,
+                                                    bool* hasEdgeIds) {
+    EXPECT_EQ(frame.type(), wire::Body::NeighborResponse);
+    if (frame.type() != wire::Body::NeighborResponse) {
+        return {};
+    }
+    EXPECT_EQ(frame.requestId(), expectedRequestId);
+    const wire::NeighborResponse& response = *frame.root().body_as_NeighborResponse();
+    EXPECT_EQ(checkNeighborResponse(response).status, DecodeStatus::Ok);
+    if (hasEdgeIds != nullptr) {
+        *hasEdgeIds = response.with_edge_ids();
+    }
+    return toNeighborSubResponses(response);
+}
+
+std::vector<TestNeighborSubResponse> readSubResponses(TestSocket& socket,
+                                                      uint64_t expectedRequestId,
+                                                      bool* hasEdgeIds) {
     const auto frame = socket.readFrame(kReadTimeout);
     EXPECT_TRUE(frame.has_value());
     if (!frame.has_value()) {
         return {};
     }
-    EXPECT_EQ(frame->first.messageType, MessageType::NeighborResponse);
-    EXPECT_EQ(frame->first.requestId, expectedRequestId);
-    if (hasEdgeIds != nullptr) {
-        *hasEdgeIds = (frame->first.flags & kFlagWithEdgeIds) != 0;
-    }
-    std::vector<NeighborSubResponse> subResponses;
-    const DecodeResult result =
-        decodeNeighborResponse(frame->first, frame->second.data(), frame->second.size(), subResponses);
-    EXPECT_EQ(result.status, DecodeStatus::Ok);
-    if (result.status != DecodeStatus::Ok) {
-        return {};
-    }
-    return subResponses;
+    return subResponsesOf(*frame, expectedRequestId, hasEdgeIds);
 }
 
 std::vector<int64_t> toVector(const torch::Tensor& tensor) {
@@ -114,7 +127,7 @@ std::vector<int64_t> toVector(const torch::Tensor& tensor) {
 }
 
 // What lookupNeighbors gives over the served partition, as the wire carries it.
-NeighborSubResponse referenceResponse(const NeighborSubRequest& subRequest, bool withEdgeIds) {
+TestNeighborSubResponse referenceResponse(const NeighborSubRequest& subRequest, bool withEdgeIds) {
     const std::vector<TestCsr> partition = makeTestPartition(kPartitionIndex, kPartitionCount);
     const TestCsr& csr = partition.at(subRequest.edgeTypeId);
     const gigl::RegisteredCsr registered = gigl::makeRegisteredCsr(csr.indptr,
@@ -125,14 +138,14 @@ NeighborSubResponse referenceResponse(const NeighborSubRequest& subRequest, bool
                                                                    withEdgeIds);
     const torch::Tensor ids = torch::tensor(subRequest.ids, torch::kLong);
     auto [neighbors, counts, edgeIds] = gigl::lookupNeighbors(registered, ids, subRequest.requestedNeighborsPerId);
-    NeighborSubResponse response{subRequest.subRequestId, /*status=*/0, toVector(counts), toVector(neighbors), {}};
+    TestNeighborSubResponse response{subRequest.subRequestId, /*status=*/0, toVector(counts), toVector(neighbors), {}};
     if (withEdgeIds) {
         response.edgeIds = toVector(*edgeIds);
     }
     return response;
 }
 
-void expectSameSubResponse(const NeighborSubResponse& actual, const NeighborSubResponse& expected) {
+void expectSameSubResponse(const TestNeighborSubResponse& actual, const TestNeighborSubResponse& expected) {
     EXPECT_EQ(actual.subRequestId, expected.subRequestId);
     EXPECT_EQ(actual.status, expected.status);
     EXPECT_EQ(actual.counts, expected.counts);
@@ -143,23 +156,125 @@ void expectSameSubResponse(const NeighborSubResponse& actual, const NeighborSubR
 void expectErrorThenClose(TestSocket& socket, ErrorCode expectedErrorCode) {
     const auto frame = socket.readFrame(kReadTimeout);
     ASSERT_TRUE(frame.has_value());
-    ASSERT_EQ(frame->first.messageType, MessageType::Error);
-    ErrorMessage error{};
-    ASSERT_EQ(decodeError(frame->first, frame->second.data(), frame->second.size(), error).status, DecodeStatus::Ok);
-    EXPECT_EQ(error.errorCode, static_cast<uint32_t>(expectedErrorCode));
+    ASSERT_EQ(frame->type(), wire::Body::Error);
+    EXPECT_EQ(frame->root().body_as_Error()->error_code(), static_cast<uint32_t>(expectedErrorCode));
     EXPECT_TRUE(socket.isClosedByPeer(kReadTimeout));
 }
 
 // A request on `socket` that must be answered correctly, to show the connection still works.
 void expectWorkingConnection(TestSocket& socket) {
     const std::vector<NeighborSubRequest> subRequests = twoSubRequests();
-    socket.sendBytes(encodeNeighborRequest(/*requestId=*/4242, /*withEdgeIds=*/true, subRequests));
-    const std::vector<NeighborSubResponse> subResponses =
+    socket.sendBytes(toBytes(encodeNeighborRequest(/*requestId=*/4242, /*withEdgeIds=*/true, subRequests)));
+    const std::vector<TestNeighborSubResponse> subResponses =
         readSubResponses(socket, /*expectedRequestId=*/4242, /*hasEdgeIds=*/nullptr);
     ASSERT_EQ(subResponses.size(), subRequests.size());
     for (size_t i = 0; i < subRequests.size(); ++i) {
         expectSameSubResponse(subResponses[i], referenceResponse(subRequests[i], /*withEdgeIds=*/true));
     }
+}
+
+// ---- Frames a hostile or broken peer might send. ----
+
+struct HostileFrame {
+    std::string name;
+    std::vector<uint8_t> bytes;
+};
+
+// The position, in `frame`, of the Frame table's vtable slot of field `fieldIndex` (0 request_id, 1 body_type, 2 body).
+size_t frameSlotPosition(const std::vector<uint8_t>& frame, size_t fieldIndex) {
+    uint32_t rootOffset = 0;
+    std::memcpy(&rootOffset, frame.data() + kFramePrefixBytes, sizeof(rootOffset));
+    const size_t tablePosition = kFramePrefixBytes + rootOffset;
+    int32_t vtableDistance = 0;
+    std::memcpy(&vtableDistance, frame.data() + tablePosition, sizeof(vtableDistance));
+    return tablePosition - vtableDistance + 4 + 2 * fieldIndex;
+}
+
+// Overwrites the Frame's body_type byte.
+std::vector<uint8_t> withBodyType(std::vector<uint8_t> frame, uint8_t bodyType) {
+    uint32_t rootOffset = 0;
+    std::memcpy(&rootOffset, frame.data() + kFramePrefixBytes, sizeof(rootOffset));
+    frame[kFramePrefixBytes + rootOffset + frame[frameSlotPosition(frame, 1)]] = bodyType;
+    return frame;
+}
+
+// Removes the Frame's body offset, which the schema requires.
+std::vector<uint8_t> withoutBody(std::vector<uint8_t> frame) {
+    const size_t slot = frameSlotPosition(frame, 2);
+    frame[slot] = 0;
+    frame[slot + 1] = 0;
+    return frame;
+}
+
+void setPrefix(std::vector<uint8_t>& frame, uint32_t sizeField) {
+    std::memcpy(frame.data(), &sizeField, sizeof(sizeField));
+}
+
+// `bytes` bytes (a multiple of 8) that carry a correct prefix and nothing that verifies.
+std::vector<uint8_t> garbageFrame(size_t bytes) {
+    std::vector<uint8_t> frame(bytes, 0xFF);
+    setPrefix(frame, static_cast<uint32_t>(bytes - kFramePrefixBytes));
+    return frame;
+}
+
+std::vector<uint8_t> neighborRequestWith(uint32_t edgeTypeId) {
+    return toBytes(encodeNeighborRequest(
+        /*requestId=*/3,
+        /*withEdgeIds=*/true,
+        {NeighborSubRequest{/*subRequestId=*/1, edgeTypeId, /*requestedNeighborsPerId=*/5, {1, 4}}}));
+}
+
+// Frames that a neighbor connection must answer with a Protocol error and a close.
+std::vector<HostileFrame> hostileNeighborFrames() {
+    std::vector<HostileFrame> frames;
+    frames.push_back({"garbage that does not verify", garbageFrame(64)});
+
+    std::vector<uint8_t> tooShort(8, 0);
+    setPrefix(tooShort, 4); // a 8-byte frame, under the 16-byte minimum
+    frames.push_back({"a frame shorter than 16 bytes", tooShort});
+    std::vector<uint8_t> notMultipleOfEight = garbageFrame(24);
+    setPrefix(notMultipleOfEight, 21);
+    frames.push_back({"a frame length that is not a multiple of 8", notMultipleOfEight});
+    std::vector<uint8_t> oversized(8, 0);
+    setPrefix(oversized, 0xFFFFFFFFU);
+    frames.push_back({"a prefix that announces 4 GiB", oversized});
+
+    const std::vector<uint8_t> valid = neighborRequestWith(/*edgeTypeId=*/0);
+    frames.push_back({"an unknown message type", withBodyType(valid, 99)});
+    frames.push_back({"message type NONE", withBodyType(valid, 0)});
+    frames.push_back({"an absent body", withoutBody(valid)});
+
+    // The first id (a distinctive value) sits right after the ids vector's length field: claim far more ids than fit.
+    std::vector<uint8_t> longIds = toBytes(encodeNeighborRequest(
+        /*requestId=*/3,
+        /*withEdgeIds=*/true,
+        {NeighborSubRequest{
+            /*subRequestId=*/1, /*edgeTypeId=*/0, /*requestedNeighborsPerId=*/5, {0x1122334455667788}}}));
+    const int64_t marker = 0x1122334455667788;
+    for (size_t offset = kFramePrefixBytes; offset + sizeof(marker) <= longIds.size(); ++offset) {
+        if (std::memcmp(longIds.data() + offset, &marker, sizeof(marker)) == 0) {
+            const uint32_t claimedLength = 1U << 20;
+            std::memcpy(longIds.data() + offset - sizeof(claimedLength), &claimedLength, sizeof(claimedLength));
+            break;
+        }
+    }
+    frames.push_back({"an ids vector longer than the frame", longIds});
+
+    // A frame cut short inside, with a prefix that matches the shorter length.
+    std::vector<uint8_t> cut = valid;
+    cut.resize(cut.size() - 16);
+    setPrefix(cut, static_cast<uint32_t>(cut.size() - kFramePrefixBytes));
+    frames.push_back({"a frame cut short inside with a matching prefix", cut});
+
+    frames.push_back({"an unknown edge type id", neighborRequestWith(/*edgeTypeId=*/2)});
+    frames.push_back({"a response frame from the client",
+                      toBytes(gigl::networking::test::encodeTestNeighborResponse(3, false, {}))});
+    frames.push_back(
+        {"a second hello", toBytes(encodeHello(3, HelloMessage{correctFingerprint(), /*clientPartitionIndex=*/0, 0}))});
+    frames.push_back({"a hello ack from the client", toBytes(encodeHelloAck(3, HelloAckMessage{1, 1024}))});
+    frames.push_back({"an error from the client",
+                      toBytes(encodeError(ErrorMessage{3, static_cast<uint32_t>(ErrorCode::Protocol), "no"}))});
+    return frames;
 }
 
 } // namespace
@@ -170,9 +285,9 @@ TEST(NeighborFetchServer, AnswersAMergedRequestLikeLookupNeighbors) {
     sayHello(socket);
 
     const std::vector<NeighborSubRequest> subRequests = twoSubRequests();
-    socket.sendBytes(encodeNeighborRequest(/*requestId=*/11, /*withEdgeIds=*/true, subRequests));
+    socket.sendBytes(toBytes(encodeNeighborRequest(/*requestId=*/11, /*withEdgeIds=*/true, subRequests)));
     bool hasEdgeIds = false;
-    const std::vector<NeighborSubResponse> subResponses =
+    const std::vector<TestNeighborSubResponse> subResponses =
         readSubResponses(socket, /*expectedRequestId=*/11, /*hasEdgeIds=*/&hasEdgeIds);
 
     EXPECT_TRUE(hasEdgeIds);
@@ -185,8 +300,8 @@ TEST(NeighborFetchServer, AnswersAMergedRequestLikeLookupNeighbors) {
     EXPECT_EQ(subResponses[1].counts, (std::vector<int64_t>{1, 1}));
 
     // Without the edge-id flag the reply carries no edge ids.
-    socket.sendBytes(encodeNeighborRequest(/*requestId=*/12, /*withEdgeIds=*/false, subRequests));
-    const std::vector<NeighborSubResponse> withoutEdgeIds =
+    socket.sendBytes(toBytes(encodeNeighborRequest(/*requestId=*/12, /*withEdgeIds=*/false, subRequests)));
+    const std::vector<TestNeighborSubResponse> withoutEdgeIds =
         readSubResponses(socket, /*expectedRequestId=*/12, /*hasEdgeIds=*/&hasEdgeIds);
     EXPECT_FALSE(hasEdgeIds);
     ASSERT_EQ(withoutEdgeIds.size(), subRequests.size());
@@ -201,11 +316,11 @@ TEST(NeighborFetchServer, UnownedIdsHaveNoNeighbors) {
     sayHello(socket);
 
     // Nodes 0 and 2 belong to partition 0.
-    socket.sendBytes(encodeNeighborRequest(
+    socket.sendBytes(toBytes(encodeNeighborRequest(
         /*requestId=*/13,
         /*withEdgeIds=*/true,
-        {NeighborSubRequest{/*subRequestId=*/1, /*edgeTypeId=*/0, /*requestedNeighborsPerId=*/5, {0, 2}}}));
-    const std::vector<NeighborSubResponse> subResponses =
+        {NeighborSubRequest{/*subRequestId=*/1, /*edgeTypeId=*/0, /*requestedNeighborsPerId=*/5, {0, 2}}})));
+    const std::vector<TestNeighborSubResponse> subResponses =
         readSubResponses(socket, /*expectedRequestId=*/13, /*hasEdgeIds=*/nullptr);
     ASSERT_EQ(subResponses.size(), 1U);
     EXPECT_EQ(subResponses[0].counts, (std::vector<int64_t>{0, 0}));
@@ -215,8 +330,8 @@ TEST(NeighborFetchServer, UnownedIdsHaveNoNeighbors) {
 TEST(NeighborFetchServer, HelloWithAMismatchedFingerprintIsRejected) {
     NeighborFetchServer server(makeConfig());
     TestSocket socket(/*host=*/"127.0.0.1", server.port());
-    socket.sendBytes(encodeHello(
-        /*requestId=*/0, HelloMessage{correctFingerprint() + 1, /*clientPartitionIndex=*/0, /*clientProcessId=*/0}));
+    socket.sendBytes(toBytes(encodeHello(
+        /*requestId=*/0, HelloMessage{correctFingerprint() + 1, /*clientPartitionIndex=*/0, /*clientProcessId=*/0})));
     expectErrorThenClose(socket, ErrorCode::SchemaMismatch);
 }
 
@@ -226,11 +341,12 @@ TEST(NeighborFetchServer, MalformedFrameClosesOnlyThatConnection) {
     sayHello(socketB);
     server.takeCounters();
 
-    const std::vector<MalformedFrame> malformed = malformedNeighborRequests();
-    for (const MalformedFrame which : malformed) {
+    const std::vector<HostileFrame> malformed = hostileNeighborFrames();
+    for (const HostileFrame& hostile : malformed) {
+        SCOPED_TRACE(hostile.name);
         TestSocket socketA(/*host=*/"127.0.0.1", server.port());
         sayHello(socketA);
-        socketA.sendBytes(makeMalformedFrame(which));
+        socketA.sendBytes(hostile.bytes);
         expectErrorThenClose(socketA, ErrorCode::Protocol);
     }
 
@@ -246,7 +362,7 @@ TEST(NeighborFetchServer, ClientGoodbyeClosesOnlyThatConnection) {
     sayHello(socketB);
     EXPECT_EQ(server.takeCounters().at("open_connections"), 2);
 
-    socketA.sendBytes(encodeGoodbye(/*requestId=*/0));
+    socketA.sendBytes(toBytes(encodeGoodbye(/*requestId=*/0)));
     EXPECT_TRUE(socketA.isClosedByPeer(std::chrono::seconds(2)));
 
     expectWorkingConnection(socketB);
@@ -283,18 +399,18 @@ TEST(NeighborFetchServer, ConstructorRejectsDuplicateKeysBadPartitionBadThreadCo
     EXPECT_THROW(NeighborFetchServer server(std::move(zeroMaxFrameBytes)), std::invalid_argument);
 }
 
-TEST(NeighborFetchServer, HelloAckReportsTheConfiguredMaxFrameBytes) {
-    NeighborFetchServerConfig config = makeConfig();
-    config.maxFrameBytes = 3ULL << 30; // above 2^31, to show that nothing narrows the limit
-    NeighborFetchServer server(std::move(config));
-    TestSocket socket(/*host=*/"127.0.0.1", server.port());
-    socket.sendBytes(encodeHello(
-        /*requestId=*/0, HelloMessage{correctFingerprint(), /*clientPartitionIndex=*/0, /*clientProcessId=*/0}));
-    const auto frame = socket.readFrame(kReadTimeout);
-    ASSERT_TRUE(frame.has_value());
-    HelloAckMessage ack{};
-    ASSERT_EQ(decodeHelloAck(frame->first, frame->second.data(), frame->second.size(), ack).status, DecodeStatus::Ok);
-    EXPECT_EQ(ack.maxFrameBytes, 3ULL << 30);
+TEST(NeighborFetchServer, HelloAckReportsTheConfiguredMaxFrameBytesClampedToTheFormatLimit) {
+    for (const auto& [configured, reported] : std::vector<std::pair<uint64_t, uint64_t>>{
+             {1ULL << 20, 1ULL << 20}, {3ULL << 30, kMaxFrameBytes}, {kMaxFrameBytes, kMaxFrameBytes}}) {
+        SCOPED_TRACE(configured);
+        NeighborFetchServerConfig config = makeConfig();
+        config.maxFrameBytes = configured;
+        NeighborFetchServer server(std::move(config));
+        TestSocket socket(/*host=*/"127.0.0.1", server.port());
+        socket.sendBytes(toBytes(encodeHello(
+            /*requestId=*/0, HelloMessage{correctFingerprint(), /*clientPartitionIndex=*/0, /*clientProcessId=*/0})));
+        expectHelloAck(socket, reported);
+    }
 }
 
 namespace {
@@ -395,7 +511,7 @@ TEST(NeighborFetchServer, StopReachesPeersAndRefusesConnectsWhileAForkedChildHol
 
     const auto goodbye = socket.readFrame(kReadTimeout);
     ASSERT_TRUE(goodbye.has_value());
-    EXPECT_EQ(goodbye->first.messageType, MessageType::Goodbye);
+    EXPECT_EQ(goodbye->type(), wire::Body::Goodbye);
     EXPECT_FALSE(socket.readFrame(kReadTimeout).has_value()); // EOF although the child still holds the descriptor
     EXPECT_THROW(TestSocket(/*host=*/"127.0.0.1", port), std::runtime_error);
 
@@ -425,54 +541,42 @@ uint64_t featureFingerprint() {
 }
 
 void sayFeatureHelloWith(TestSocket& socket, uint64_t fingerprint) {
-    socket.sendBytes(encodeHello(
+    socket.sendBytes(toBytes(encodeHello(
         /*requestId=*/0,
         HelloMessage{fingerprint, /*clientPartitionIndex=*/0, /*clientProcessId=*/0},
-        MessageType::FeatureHello));
+        /*feature=*/true)));
 }
 
 // Sends FEATURE_HELLO and checks the HELLO_ACK.
 void sayFeatureHello(TestSocket& socket, uint64_t maxFrameBytes = NeighborFetchServerConfig{}.maxFrameBytes) {
     sayFeatureHelloWith(socket, featureFingerprint());
-    const auto frame = socket.readFrame(kReadTimeout);
-    ASSERT_TRUE(frame.has_value());
-    ASSERT_EQ(frame->first.messageType, MessageType::HelloAck);
-    HelloAckMessage ack{};
-    ASSERT_EQ(decodeHelloAck(frame->first, frame->second.data(), frame->second.size(), ack).status, DecodeStatus::Ok);
-    EXPECT_EQ(ack.serverPartitionIndex, static_cast<uint32_t>(kPartitionIndex));
-    EXPECT_EQ(ack.maxFrameBytes, maxFrameBytes);
+    expectHelloAck(socket, maxFrameBytes);
 }
 
 struct FeatureReply {
-    FrameHeader header;
-    std::vector<FeatureSubResponse> entries;
-    std::vector<uint8_t> rows;
+    TestFrame frame;
+    uint64_t requestId;
+    std::vector<TestFeatureSubResponse> entries;
+    std::vector<uint8_t> rows; // the rows of every sub-response, in order
 };
 
 // Reads one FEATURE_RESPONSE; fails the test and returns nothing for any other frame.
 std::optional<FeatureReply> readFeatureReply(TestSocket& socket, std::chrono::milliseconds timeout = kReadTimeout) {
-    const auto frame = socket.readFrame(timeout);
+    auto frame = socket.readFrame(timeout);
     EXPECT_TRUE(frame.has_value());
     if (!frame.has_value()) {
         return std::nullopt;
     }
-    EXPECT_EQ(frame->first.messageType, MessageType::FeatureResponse);
-    if (frame->first.messageType != MessageType::FeatureResponse) {
+    EXPECT_EQ(frame->type(), wire::Body::FeatureResponse);
+    if (frame->type() != wire::Body::FeatureResponse) {
         return std::nullopt;
     }
-    FeatureReply reply{frame->first, {}, {}};
-    const uint8_t* rows = nullptr;
-    const DecodeResult result =
-        decodeFeatureResponse(frame->first, frame->second.data(), frame->second.size(), reply.entries, rows);
-    EXPECT_EQ(result.status, DecodeStatus::Ok);
-    if (result.status != DecodeStatus::Ok) {
-        return std::nullopt;
+    const wire::FeatureResponse& response = *frame->root().body_as_FeatureResponse();
+    EXPECT_EQ(checkFeatureResponse(response).status, DecodeStatus::Ok);
+    FeatureReply reply{*frame, frame->requestId(), toFeatureSubResponses(response), {}};
+    for (const TestFeatureSubResponse& entry : reply.entries) {
+        reply.rows.insert(reply.rows.end(), entry.rows.begin(), entry.rows.end());
     }
-    uint64_t rowsBytes = 0;
-    for (const FeatureSubResponse& entry : reply.entries) {
-        rowsBytes += entry.rowCount * entry.rowBytes;
-    }
-    reply.rows.assign(rows, rows + rowsBytes);
     return reply;
 }
 
@@ -507,7 +611,7 @@ std::vector<uint8_t> referenceRows(const std::vector<FeatureSubRequest>& subRequ
 void expectReplyMatches(const FeatureReply& reply,
                         uint64_t requestId,
                         const std::vector<FeatureSubRequest>& subRequests) {
-    EXPECT_EQ(reply.header.requestId, requestId);
+    EXPECT_EQ(reply.requestId, requestId);
     ASSERT_EQ(reply.entries.size(), subRequests.size());
     for (size_t i = 0; i < subRequests.size(); ++i) {
         EXPECT_EQ(reply.entries[i].subRequestId, subRequests[i].subRequestId);
@@ -528,11 +632,9 @@ std::vector<FeatureSubRequest> threeFeatureSubRequests() {
 void expectError(TestSocket& socket, ErrorCode errorCode, uint64_t requestId, bool thenClose) {
     const auto frame = socket.readFrame(kReadTimeout);
     ASSERT_TRUE(frame.has_value());
-    ASSERT_EQ(frame->first.messageType, MessageType::Error);
-    ErrorMessage error{};
-    ASSERT_EQ(decodeError(frame->first, frame->second.data(), frame->second.size(), error).status, DecodeStatus::Ok);
-    EXPECT_EQ(error.errorCode, static_cast<uint32_t>(errorCode));
-    EXPECT_EQ(error.requestId, requestId);
+    ASSERT_EQ(frame->type(), wire::Body::Error);
+    EXPECT_EQ(frame->root().body_as_Error()->error_code(), static_cast<uint32_t>(errorCode));
+    EXPECT_EQ(frame->requestId(), requestId);
     if (thenClose) {
         EXPECT_TRUE(socket.isClosedByPeer(kReadTimeout));
     }
@@ -571,13 +673,33 @@ bool waitForValue(NeighborFetchServer& server,
 
 } // namespace
 
+TEST(NeighborFetchServer, AFrameCutOffByTheClientClosingClosesOnlyThatConnection) {
+    NeighborFetchServer server(makeConfig());
+    TestSocket healthy(/*host=*/"127.0.0.1", server.port());
+    sayHello(healthy);
+    server.takeCounters();
+
+    const std::vector<uint8_t> request = neighborRequestWith(/*edgeTypeId=*/0);
+    for (const size_t keptBytes : {size_t{1}, kFramePrefixBytes, kFramePrefixBytes + 1, request.size() - 1}) {
+        SCOPED_TRACE(keptBytes);
+        {
+            TestSocket cutOff(/*host=*/"127.0.0.1", server.port());
+            sayHello(cutOff);
+            cutOff.sendBytes(std::vector<uint8_t>(request.begin(), request.begin() + keptBytes));
+        } // closes the socket in the middle of the frame
+        EXPECT_TRUE(waitForValue(server, "open_connections", [](int64_t count) { return count == 1; }));
+    }
+    expectWorkingConnection(healthy);
+    EXPECT_EQ(server.takeCounters().at("protocol_errors"), 0);
+}
+
 TEST(NeighborFetchServer, AnswersAFeatureRequestWithTheGatheredRows) {
     NeighborFetchServer server(makeConfig());
     TestSocket socket(/*host=*/"127.0.0.1", server.port());
     sayFeatureHello(socket);
 
     const std::vector<FeatureSubRequest> subRequests = threeFeatureSubRequests();
-    socket.sendBytes(encodeFeatureRequest(/*requestId=*/31, subRequests));
+    socket.sendBytes(toBytes(encodeFeatureRequest(/*requestId=*/31, subRequests)));
     const auto reply = readFeatureReply(socket);
     ASSERT_TRUE(reply.has_value());
     expectReplyMatches(*reply, /*requestId=*/31, subRequests);
@@ -606,7 +728,7 @@ TEST(NeighborFetchServer, StopSendsGoodbyeAndJoins) {
     for (TestSocket* socket : {&socketA, &socketB, &featureSocket}) {
         const auto frame = socket->readFrame(kReadTimeout);
         ASSERT_TRUE(frame.has_value());
-        EXPECT_EQ(frame->first.messageType, MessageType::Goodbye);
+        EXPECT_EQ(frame->type(), wire::Body::Goodbye);
         EXPECT_FALSE(socket->readFrame(kReadTimeout).has_value());
     }
     server.stop(); // a no-op
@@ -616,32 +738,33 @@ TEST(NeighborFetchServer, FeatureRequestOnANeighborConnectionIsAProtocolError) {
     NeighborFetchServer server(makeConfig());
     TestSocket socket(/*host=*/"127.0.0.1", server.port());
     sayHello(socket);
-    socket.sendBytes(encodeFeatureRequest(/*requestId=*/5, threeFeatureSubRequests()));
+    socket.sendBytes(toBytes(encodeFeatureRequest(/*requestId=*/5, threeFeatureSubRequests())));
     expectErrorThenClose(socket, ErrorCode::Protocol);
 }
 
 TEST(NeighborFetchServer, FirstFrameThatIsNotAHelloIsAProtocolError) {
     NeighborFetchServer server(makeConfig());
     TestSocket socket(/*host=*/"127.0.0.1", server.port());
-    socket.sendBytes(encodeFeatureRequest(/*requestId=*/1, threeFeatureSubRequests()));
+    socket.sendBytes(toBytes(encodeFeatureRequest(/*requestId=*/1, threeFeatureSubRequests())));
     expectErrorThenClose(socket, ErrorCode::Protocol);
 
     TestSocket goodbyeFirst(/*host=*/"127.0.0.1", server.port());
-    goodbyeFirst.sendBytes(encodeGoodbye(/*requestId=*/1));
+    goodbyeFirst.sendBytes(toBytes(encodeGoodbye(/*requestId=*/1)));
     expectErrorThenClose(goodbyeFirst, ErrorCode::Protocol);
 }
 
-TEST(NeighborFetchServer, AFirstFrameThatAnnouncesTooLongAHelloIsRefusedBeforeItsPayloadArrives) {
+TEST(NeighborFetchServer, AFirstFrameThatAnnouncesTooLongAHelloIsRefusedBeforeItsBodyArrives) {
     NeighborFetchServer server(makeConfig());
     server.takeCounters();
     TestSocket socket(/*host=*/"127.0.0.1", server.port());
-    std::vector<uint8_t> frame = encodeHello(
-        /*requestId=*/1, HelloMessage{correctFingerprint(), /*clientPartitionIndex=*/0, /*clientProcessId=*/0});
-    const uint64_t announcedBytes = 1ULL << 30; // within the frame limit, so only the first-frame cap can refuse it
-    std::memcpy(frame.data() + 24, &announcedBytes, sizeof(announcedBytes)); // the payloadBytes field
-    frame.resize(kFrameHeaderBytes);                                         // the payload is never sent
+    std::vector<uint8_t> frame = toBytes(encodeHello(
+        /*requestId=*/1, HelloMessage{correctFingerprint(), /*clientPartitionIndex=*/0, /*clientProcessId=*/0}));
+    // Within the frame limit, so only the first-frame cap (4096 bytes for the whole frame) can refuse it.
+    const auto announcedSize = static_cast<uint32_t>((1ULL << 30) - kFramePrefixBytes);
+    std::memcpy(frame.data(), &announcedSize, sizeof(announcedSize));
+    frame.resize(kFramePrefixBytes); // the rest of the frame is never sent
     socket.sendBytes(frame);
-    // The server answers from the header alone, so this holds only if it did not wait for the payload.
+    // The server answers from the prefix alone, so this holds only if it did not wait for the rest of the frame.
     EXPECT_TRUE(socket.isClosedByPeer(kReadTimeout));
     EXPECT_EQ(waitForCounter(server, "protocol_errors", /*atLeast=*/1), 1);
 }
@@ -654,14 +777,29 @@ TEST(NeighborFetchServer, AFeatureRequestThatDoesNotMatchTheServedTypesIsAProtoc
         {"no sub-requests", {}},
         {"a repeated sub-request id",
          {FeatureSubRequest{5, kNodeType, kRaw, {1}}, FeatureSubRequest{5, kPackedOnlyType, kPacked, {7}}}},
+        {"a store mask of 0", {FeatureSubRequest{1, kNodeType, 0, {1}}}},
+        {"a store mask with a bit past the stores", {FeatureSubRequest{1, kNodeType, kRaw | 8U, {1}}}},
+        {"a store mask of all ones", {FeatureSubRequest{1, kNodeType, 0xFFFFFFFFU, {1}}}},
     };
     for (const auto& [name, subRequests] : cases) {
         SCOPED_TRACE(name);
         TestSocket socket(/*host=*/"127.0.0.1", server.port());
         sayFeatureHello(socket);
-        socket.sendBytes(encodeFeatureRequest(/*requestId=*/8, subRequests));
+        socket.sendBytes(toBytes(encodeFeatureRequest(/*requestId=*/8, subRequests)));
         expectError(socket, ErrorCode::Protocol, /*requestId=*/8, /*thenClose=*/true);
     }
+}
+
+TEST(NeighborFetchServer, AFeatureRequestWithTooManySubRequestsIsAProtocolError) {
+    NeighborFetchServer server(makeConfig());
+    std::vector<FeatureSubRequest> subRequests;
+    for (uint64_t index = 0; index <= kMaxFeatureSubRequestsPerFrame; ++index) {
+        subRequests.push_back(FeatureSubRequest{index, kNodeType, kRaw, {}});
+    }
+    TestSocket socket(/*host=*/"127.0.0.1", server.port());
+    sayFeatureHello(socket);
+    socket.sendBytes(toBytes(encodeFeatureRequest(/*requestId=*/8, subRequests)));
+    expectError(socket, ErrorCode::Protocol, /*requestId=*/8, /*thenClose=*/true);
 }
 
 TEST(NeighborFetchServer, IdOutsideTheStoreFailsOnlyThatFrame) {
@@ -671,13 +809,13 @@ TEST(NeighborFetchServer, IdOutsideTheStoreFailsOnlyThatFrame) {
 
     // Id 12 is past the 12-entry id-to-row table, and -1 is negative.
     for (const int64_t badId : {int64_t{12}, int64_t{-1}}) {
-        socket.sendBytes(encodeFeatureRequest(
-            /*requestId=*/40, {FeatureSubRequest{/*subRequestId=*/1, kNodeType, kRaw, {1, badId}}}));
+        socket.sendBytes(toBytes(encodeFeatureRequest(
+            /*requestId=*/40, {FeatureSubRequest{/*subRequestId=*/1, kNodeType, kRaw, {1, badId}}})));
         expectError(socket, ErrorCode::LookupFailed, /*requestId=*/40, /*thenClose=*/false);
     }
 
     const std::vector<FeatureSubRequest> subRequests = threeFeatureSubRequests();
-    socket.sendBytes(encodeFeatureRequest(/*requestId=*/41, subRequests));
+    socket.sendBytes(toBytes(encodeFeatureRequest(/*requestId=*/41, subRequests)));
     const auto reply = readFeatureReply(socket);
     ASSERT_TRUE(reply.has_value());
     expectReplyMatches(*reply, /*requestId=*/41, subRequests);
@@ -692,14 +830,14 @@ TEST(NeighborFetchServer, ManyFeatureFramesInFlightAreAllAnswered) {
     constexpr uint64_t kFrameCount = 200;
     const std::vector<FeatureSubRequest> subRequests = threeFeatureSubRequests();
     for (uint64_t requestId = 0; requestId < kFrameCount; ++requestId) {
-        socket.sendBytes(encodeFeatureRequest(requestId, subRequests));
+        socket.sendBytes(toBytes(encodeFeatureRequest(requestId, subRequests)));
     }
     std::set<uint64_t> seen;
     for (uint64_t i = 0; i < kFrameCount; ++i) {
         const auto reply = readFeatureReply(socket);
         ASSERT_TRUE(reply.has_value());
-        expectReplyMatches(*reply, reply->header.requestId, subRequests);
-        seen.insert(reply->header.requestId);
+        expectReplyMatches(*reply, reply->requestId, subRequests);
+        seen.insert(reply->requestId);
     }
     std::set<uint64_t> expected;
     for (uint64_t requestId = 0; requestId < kFrameCount; ++requestId) {
@@ -748,7 +886,7 @@ TEST(NeighborFetchServer, FeatureBudgetQueuesResponsesAndServesThemAll) {
     });
     for (uint64_t frameIndex = 0; frameIndex < kFramesPerSocket; ++frameIndex) {
         for (auto& socket : sockets) {
-            socket->sendBytes(encodeFeatureRequest(frameIndex, requestByFrame[frameIndex]));
+            socket->sendBytes(toBytes(encodeFeatureRequest(frameIndex, requestByFrame[frameIndex])));
         }
     }
     for (auto& socket : sockets) {
@@ -757,7 +895,7 @@ TEST(NeighborFetchServer, FeatureBudgetQueuesResponsesAndServesThemAll) {
             ASSERT_TRUE(reply.has_value());
             // One socket's frames come back in the order they were sent, since the budget is FIFO and each frame
             // is gathered and written whole.
-            expectReplyMatches(*reply, reply->header.requestId, requestByFrame[reply->header.requestId]);
+            expectReplyMatches(*reply, reply->requestId, requestByFrame[reply->requestId]);
         }
     }
     sampling = false;
@@ -783,7 +921,7 @@ TEST(NeighborFetchServer, AResponseLargerThanTheBudgetIsServedAlone) {
     const std::vector<FeatureSubRequest> subRequests{
         FeatureSubRequest{/*subRequestId=*/1, kNodeType, kLabels | kRaw | kPacked, ids}};
     for (uint64_t requestId = 0; requestId < 3; ++requestId) {
-        socket.sendBytes(encodeFeatureRequest(requestId, subRequests));
+        socket.sendBytes(toBytes(encodeFeatureRequest(requestId, subRequests)));
     }
     for (uint64_t requestId = 0; requestId < 3; ++requestId) {
         const auto reply = readFeatureReply(socket);
@@ -794,7 +932,7 @@ TEST(NeighborFetchServer, AResponseLargerThanTheBudgetIsServedAlone) {
     EXPECT_TRUE(waitForValue(server, "feature_budget_bytes_in_use", [](int64_t bytes) { return bytes == 0; }));
 }
 
-TEST(NeighborFetchServer, AResponseOverTheFrameLimitIsAProtocolErrorAndOneExactlyAtTheLimitIsServed) {
+TEST(NeighborFetchServer, AResponseWhoseBoundIsOverTheFrameLimitIsAProtocolErrorAndOneAtTheLimitIsServed) {
     NeighborFetchServerConfig config = makeConfig();
     config.maxFrameBytes = 8192;
     NeighborFetchServer server(std::move(config));
@@ -807,20 +945,52 @@ TEST(NeighborFetchServer, AResponseOverTheFrameLimitIsAProtocolErrorAndOneExactl
         return std::vector<FeatureSubRequest>{FeatureSubRequest{/*subRequestId=*/1, kNodeType, kRaw, ids}};
     };
 
-    // 12-byte raw rows, one sub-response: payloadBytes = 32 + align8(12 x rows). 680 rows give 8,160 and exactly 8,192;
-    // 681 rows give 8,172 -> 8,176 and 8,208 (the 32-byte header is not counted).
+    // The server compares frameBytesBound(sub-responses, row bytes) with the limit, before it gathers anything. With
+    // 12-byte raw rows and one sub-response, the most rows whose bound is within the limit are:
+    constexpr uint64_t kLimit = 8192;
+    constexpr uint64_t kRowBytes = 12;
+    const uint64_t rowsAtLimit = (kLimit - frameBytesBound(/*entryCount=*/1, /*arrayBytes=*/0)) / kRowBytes;
+    ASSERT_LE(frameBytesBound(1, rowsAtLimit * kRowBytes), kLimit);
+    ASSERT_GT(frameBytesBound(1, (rowsAtLimit + 1) * kRowBytes), kLimit);
     TestSocket fits(/*host=*/"127.0.0.1", server.port());
-    sayFeatureHello(fits, /*maxFrameBytes=*/8192);
-    fits.sendBytes(encodeFeatureRequest(/*requestId=*/1, subRequestsWithRows(/*rows=*/680)));
+    sayFeatureHello(fits, /*maxFrameBytes=*/kLimit);
+    fits.sendBytes(toBytes(encodeFeatureRequest(/*requestId=*/1, subRequestsWithRows(rowsAtLimit))));
     const auto reply = readFeatureReply(fits);
     ASSERT_TRUE(reply.has_value());
-    EXPECT_EQ(reply->header.payloadBytes, 8192U);
-    expectReplyMatches(*reply, /*requestId=*/1, subRequestsWithRows(/*rows=*/680));
+    EXPECT_LE(reply->frame.bytes, kLimit); // the frame itself is at most the bound
+    expectReplyMatches(*reply, /*requestId=*/1, subRequestsWithRows(rowsAtLimit));
 
     TestSocket oneRowOver(/*host=*/"127.0.0.1", server.port());
-    sayFeatureHello(oneRowOver, /*maxFrameBytes=*/8192);
-    oneRowOver.sendBytes(encodeFeatureRequest(/*requestId=*/2, subRequestsWithRows(/*rows=*/681)));
+    sayFeatureHello(oneRowOver, /*maxFrameBytes=*/kLimit);
+    oneRowOver.sendBytes(toBytes(encodeFeatureRequest(/*requestId=*/2, subRequestsWithRows(rowsAtLimit + 1))));
     expectError(oneRowOver, ErrorCode::Protocol, /*requestId=*/2, /*thenClose=*/true);
+}
+
+// A response is one FlatBuffer, whose offsets are 32-bit: the server's frame limit cannot exceed 2^31 - 8, and a
+// request whose response would is refused before anything is gathered or allocated.
+TEST(NeighborFetchServer, AFeatureResponseOverTheFormatLimitIsAProtocolErrorWhateverTheConfiguredLimit) {
+    NeighborFetchServerConfig config = makeConfig();
+    ASSERT_EQ(config.maxFrameBytes, kMaxFrameBytes);
+    constexpr int64_t kWideColumns = 100000; // 400 KB per row, so 2^31 bytes take about 5400 rows
+    config.featureTypes =
+        makeLargeTestFeaturePartition(kPartitionIndex, kPartitionCount, /*rowsPerPartition=*/1, kWideColumns);
+    NeighborFetchServer server(std::move(config));
+    TestSocket socket(/*host=*/"127.0.0.1", server.port());
+    sayFeatureHelloWith(
+        socket,
+        testFeatureFingerprint(makeLargeTestFeaturePartition(kPartitionIndex, kPartitionCount, 1, kWideColumns),
+                               kPartitionCount));
+    expectHelloAck(socket, kMaxFrameBytes);
+    server.takeCounters();
+
+    // The same owned id repeated: 16384 rows of 400 KB are 6.5 GB.
+    const std::vector<int64_t> ids(16384, kPartitionIndex);
+    socket.sendBytes(toBytes(encodeFeatureRequest(
+        /*requestId=*/77, {FeatureSubRequest{/*subRequestId=*/1, /*featureTypeId=*/0, kRaw, ids}})));
+    expectError(socket, ErrorCode::Protocol, /*requestId=*/77, /*thenClose=*/true);
+    const std::map<std::string, int64_t> counters = server.takeCounters();
+    EXPECT_EQ(counters.at("feature_frames"), 0);
+    EXPECT_EQ(counters.at("feature_budget_bytes_in_use"), 0);
 }
 
 TEST(NeighborFetchServer, ConstructorRejectsBadFeatureConfigs) {
@@ -878,21 +1048,22 @@ TEST(NeighborFetchServer, AServerWithNoFeatureTypesStillServesNeighbors) {
     sayFeatureHelloWith(featureSocket, testFeatureFingerprint({}, kPartitionCount));
     const auto ack = featureSocket.readFrame(kReadTimeout);
     ASSERT_TRUE(ack.has_value());
-    EXPECT_EQ(ack->first.messageType, MessageType::HelloAck);
-    featureSocket.sendBytes(encodeFeatureRequest(
-        /*requestId=*/1, {FeatureSubRequest{/*subRequestId=*/1, /*featureTypeId=*/0, kRaw, {1}}}));
+    EXPECT_EQ(ack->type(), wire::Body::HelloAck);
+    featureSocket.sendBytes(toBytes(encodeFeatureRequest(
+        /*requestId=*/1, {FeatureSubRequest{/*subRequestId=*/1, /*featureTypeId=*/0, kRaw, {1}}})));
     expectError(featureSocket, ErrorCode::Protocol, /*requestId=*/1, /*thenClose=*/true);
 }
 
-TEST(NeighborFetchServer, AHugeAnnouncedPayloadCostsOnlyOneReadChunkAndIsFreedWhenThePeerLeaves) {
+TEST(NeighborFetchServer, AHugeAnnouncedFrameCostsOnlyOneReadChunkAndIsFreedWhenThePeerLeaves) {
     NeighborFetchServer server(makeConfig());
     {
         TestSocket socket(/*host=*/"127.0.0.1", server.port());
         sayFeatureHello(socket);
-        std::vector<uint8_t> frame = encodeFeatureRequest(/*requestId=*/1, threeFeatureSubRequests());
-        const uint64_t announcedBytes = 1ULL << 30; // under the 2 GiB frame limit; the peer sends 100 bytes of it
-        std::memcpy(frame.data() + 24, &announcedBytes, sizeof(announcedBytes)); // the payloadBytes field
-        frame.resize(kFrameHeaderBytes + 100);
+        std::vector<uint8_t> frame = toBytes(encodeFeatureRequest(/*requestId=*/1, threeFeatureSubRequests()));
+        // 1 GiB frame, under the 2 GiB frame limit; the peer sends 100 bytes of it.
+        const auto announcedSize = static_cast<uint32_t>((1ULL << 30) - kFramePrefixBytes);
+        std::memcpy(frame.data(), &announcedSize, sizeof(announcedSize));
+        frame.resize(100);
         socket.sendBytes(frame);
         // The server has taken the header and is reading the payload: its request buffer holds the first 1 MiB chunk.
         EXPECT_TRUE(waitForValue(
@@ -929,7 +1100,8 @@ std::vector<uint8_t> largeFeatureRequest(uint64_t requestId, int64_t rowCount) {
     for (int64_t row = 0; row < rowCount; ++row) {
         ids.push_back(kPartitionIndex + kPartitionCount * row);
     }
-    return encodeFeatureRequest(requestId, {FeatureSubRequest{/*subRequestId=*/1, /*featureTypeId=*/0, kRaw, ids}});
+    return toBytes(
+        encodeFeatureRequest(requestId, {FeatureSubRequest{/*subRequestId=*/1, /*featureTypeId=*/0, kRaw, ids}}));
 }
 
 void sayLargeFeatureHello(TestSocket& socket) {
@@ -939,7 +1111,7 @@ void sayLargeFeatureHello(TestSocket& socket) {
                                kPartitionCount));
     const auto frame = socket.readFrame(kReadTimeout);
     ASSERT_TRUE(frame.has_value());
-    ASSERT_EQ(frame->first.messageType, MessageType::HelloAck);
+    ASSERT_EQ(frame->type(), wire::Body::HelloAck);
 }
 
 // A holder that asks for a 40 MiB response and never reads it (so it is half written: its receive buffer is 64 KiB and
@@ -988,7 +1160,7 @@ TEST(NeighborFetchServer, AWaitingGatherIsServedWhenThePeerHoldingTheBudgetClose
 
     const auto reply = readFeatureReply(*peers.waiter, std::chrono::seconds(30));
     ASSERT_TRUE(reply.has_value());
-    EXPECT_EQ(reply->header.requestId, 2U);
+    EXPECT_EQ(reply->requestId, 2U);
     ASSERT_EQ(reply->entries.size(), 1U);
     EXPECT_EQ(reply->entries[0].rowCount, static_cast<uint64_t>(kLargeRowsPerPartition));
     EXPECT_EQ(reply->rows.size(), static_cast<size_t>(kLargeRowsPerPartition * kLargeRawColumns * 4));
@@ -1010,7 +1182,7 @@ TEST(NeighborFetchServer, StopCompletesWithAHalfWrittenResponseAndAGatherWaiting
     // The waiting request never ran, so the waiter's connection only has the GOODBYE to read.
     const auto frame = peers.waiter->readFrame(kReadTimeout);
     ASSERT_TRUE(frame.has_value());
-    EXPECT_EQ(frame->first.messageType, MessageType::Goodbye);
+    EXPECT_EQ(frame->type(), wire::Body::Goodbye);
     EXPECT_TRUE(peers.holder->isClosedByPeer(std::chrono::seconds(20)));
 }
 
@@ -1021,8 +1193,8 @@ TEST(NeighborFetchServer, NeighborRequestsAreAnsweredWhileAFeatureResponseIsStal
     TestSocket neighborSocket(/*host=*/"127.0.0.1", server.port());
     sayHello(neighborSocket);
     const std::vector<NeighborSubRequest> subRequests = twoSubRequests();
-    neighborSocket.sendBytes(encodeNeighborRequest(/*requestId=*/11, /*withEdgeIds=*/true, subRequests));
-    const std::vector<NeighborSubResponse> subResponses =
+    neighborSocket.sendBytes(toBytes(encodeNeighborRequest(/*requestId=*/11, /*withEdgeIds=*/true, subRequests)));
+    const std::vector<TestNeighborSubResponse> subResponses =
         readSubResponses(neighborSocket, /*expectedRequestId=*/11, /*hasEdgeIds=*/nullptr);
     ASSERT_EQ(subResponses.size(), 2U);
     for (size_t i = 0; i < subRequests.size(); ++i) {
@@ -1059,8 +1231,8 @@ TEST(NeighborFetchServer, NeighborRequestsAreAnsweredWhileEveryFeatureThreadIsBu
     TestSocket socket(/*host=*/"127.0.0.1", server.port());
     sayHello(socket);
     const std::vector<NeighborSubRequest> subRequests = twoSubRequests();
-    socket.sendBytes(encodeNeighborRequest(/*requestId=*/11, /*withEdgeIds=*/true, subRequests));
-    const std::vector<NeighborSubResponse> subResponses =
+    socket.sendBytes(toBytes(encodeNeighborRequest(/*requestId=*/11, /*withEdgeIds=*/true, subRequests)));
+    const std::vector<TestNeighborSubResponse> subResponses =
         readSubResponses(socket, /*expectedRequestId=*/11, /*hasEdgeIds=*/nullptr);
     ASSERT_EQ(subResponses.size(), 2U);
     for (size_t i = 0; i < subRequests.size(); ++i) {
@@ -1114,7 +1286,7 @@ TEST(NeighborFetchServer, AClosedConnectionEndsForItsPeerWhileAForkedChildHoldsT
     }
     ::close(releasePipe[0]);
 
-    socket.sendBytes(encodeGoodbye(/*requestId=*/0));
+    socket.sendBytes(toBytes(encodeGoodbye(/*requestId=*/0)));
     const bool ended = socket.isClosedByPeer(kReadTimeout);
 
     ::close(releasePipe[1]);
@@ -1156,7 +1328,7 @@ TEST(NeighborFetchServer, AStalledPeerIsClosedAfterTheWriteDeadlineAndTheWaiterB
     EXPECT_LT(closedAfter.count(), 1.8 * kStallTimeoutSeconds);
     const auto reply = readFeatureReply(*peers.waiter, std::chrono::seconds(30));
     ASSERT_TRUE(reply.has_value());
-    EXPECT_EQ(reply->header.requestId, 2U);
+    EXPECT_EQ(reply->requestId, 2U);
     EXPECT_EQ(reply->rows.size(), static_cast<size_t>(kLargeRowsPerPartition * kLargeRawColumns * 4));
     EXPECT_TRUE(peers.holder->isClosedByPeer(std::chrono::seconds(20)));
     EXPECT_TRUE(waitForValue(server, "feature_budget_bytes_in_use", [](int64_t bytes) { return bytes == 0; }));
@@ -1173,7 +1345,8 @@ TEST(NeighborFetchServer, APeerThatReadsSlowlyButKeepsReadingIsNotClosedByTheWri
     socket.sendBytes(largeFeatureRequest(/*requestId=*/1, kRowCount));
 
     const auto start = std::chrono::steady_clock::now();
-    const size_t responseBytes = 64 + static_cast<size_t>(kRowCount * kLargeRawColumns * 4);
+    // The rows alone; the response is a few hundred bytes longer, which the test leaves unread.
+    const size_t responseBytes = static_cast<size_t>(kRowCount * kLargeRawColumns * 4);
     // At most 128 KiB per read (the receive buffer), 20 ms apart: about 320 reads and over 6 s in total, which is
     // three deadlines, but never a deadline without progress.
     EXPECT_TRUE(readSlowly(socket, responseBytes, /*chunkBytes=*/1 << 20, /*pause=*/std::chrono::milliseconds(20)));
@@ -1197,7 +1370,7 @@ TEST(NeighborFetchServer, ANeighborConnectionWhosePeerDoesNotReadIsNotClosedByTh
     for (size_t i = 0; i < 300000; ++i) {
         subRequests[0].ids.push_back(owned[i % owned.size()]);
     }
-    socket.sendBytes(encodeNeighborRequest(/*requestId=*/1, /*withEdgeIds=*/true, subRequests));
+    socket.sendBytes(toBytes(encodeNeighborRequest(/*requestId=*/1, /*withEdgeIds=*/true, subRequests)));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     while (socket.availableBytes() < 4096 && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -1215,7 +1388,7 @@ TEST(NeighborFetchServer, ANeighborConnectionWhosePeerDoesNotReadIsNotClosedByTh
     EXPECT_EQ(server.takeCounters().at("open_connections"), 1);
 
     // The peer now reads, and gets the whole response.
-    const std::vector<NeighborSubResponse> subResponses =
+    const std::vector<TestNeighborSubResponse> subResponses =
         readSubResponses(socket, /*expectedRequestId=*/1, /*hasEdgeIds=*/nullptr);
     ASSERT_EQ(subResponses.size(), 1U);
     EXPECT_EQ(subResponses[0].counts.size(), subRequests[0].ids.size());
@@ -1253,7 +1426,7 @@ void sayZeroWidthHello(TestSocket& socket) {
     sayFeatureHelloWith(socket, testFeatureFingerprint(zeroWidthFeatureTypes(), kPartitionCount));
     const auto frame = socket.readFrame(kReadTimeout);
     ASSERT_TRUE(frame.has_value());
-    ASSERT_EQ(frame->first.messageType, MessageType::HelloAck);
+    ASSERT_EQ(frame->type(), wire::Body::HelloAck);
 }
 
 NeighborFetchServerConfig makeZeroWidthConfig() {
@@ -1269,8 +1442,8 @@ TEST(NeighborFetchServer, AMaskOfOnlyAZeroWidthStoreIsAnsweredWithRowsOfNoBytes)
     TestSocket socket(/*host=*/"127.0.0.1", server.port());
     sayZeroWidthHello(socket);
 
-    socket.sendBytes(encodeFeatureRequest(
-        /*requestId=*/1, {FeatureSubRequest{/*subRequestId=*/9, kZeroType, kRaw, {1, 4, 7}}}));
+    socket.sendBytes(toBytes(encodeFeatureRequest(
+        /*requestId=*/1, {FeatureSubRequest{/*subRequestId=*/9, kZeroType, kRaw, {1, 4, 7}}})));
     auto reply = readFeatureReply(socket);
     ASSERT_TRUE(reply.has_value());
     ASSERT_EQ(reply->entries.size(), 1U);
@@ -1279,11 +1452,11 @@ TEST(NeighborFetchServer, AMaskOfOnlyAZeroWidthStoreIsAnsweredWithRowsOfNoBytes)
     EXPECT_EQ(reply->entries[0].rowCount, 3U);
     EXPECT_EQ(reply->entries[0].rowBytes, 0U);
     EXPECT_TRUE(reply->rows.empty());
-    EXPECT_EQ(reply->header.payloadBytes, 32U); // 32 x 1 sub-response, no rows
+    EXPECT_LE(reply->frame.bytes, frameBytesBound(/*entryCount=*/1, /*arrayBytes=*/0)); // no rows
 
     // The ids of a zero-width store are still checked.
-    socket.sendBytes(encodeFeatureRequest(
-        /*requestId=*/2, {FeatureSubRequest{/*subRequestId=*/9, kZeroType, kRaw, {1, 12}}}));
+    socket.sendBytes(toBytes(encodeFeatureRequest(
+        /*requestId=*/2, {FeatureSubRequest{/*subRequestId=*/9, kZeroType, kRaw, {1, 12}}})));
     expectError(socket, ErrorCode::LookupFailed, /*requestId=*/2, /*thenClose=*/false);
 }
 
@@ -1293,7 +1466,7 @@ TEST(NeighborFetchServer, ASubRequestWithNoIdsIsAnsweredWithNoRowsAloneAndNextTo
     sayFeatureHello(socket);
 
     const std::vector<FeatureSubRequest> alone{FeatureSubRequest{/*subRequestId=*/1, kNodeType, kRaw, {}}};
-    socket.sendBytes(encodeFeatureRequest(/*requestId=*/1, alone));
+    socket.sendBytes(toBytes(encodeFeatureRequest(/*requestId=*/1, alone)));
     auto reply = readFeatureReply(socket);
     ASSERT_TRUE(reply.has_value());
     EXPECT_EQ(reply->entries.at(0).rowCount, 0U);
@@ -1303,7 +1476,7 @@ TEST(NeighborFetchServer, ASubRequestWithNoIdsIsAnsweredWithNoRowsAloneAndNextTo
     const std::vector<FeatureSubRequest> mixed{FeatureSubRequest{/*subRequestId=*/1, kNodeType, kRaw, {}},
                                                FeatureSubRequest{/*subRequestId=*/2, kNodeType, kRaw, {1, 4}},
                                                FeatureSubRequest{/*subRequestId=*/3, kPackedOnlyType, kPacked, {}}};
-    socket.sendBytes(encodeFeatureRequest(/*requestId=*/2, mixed));
+    socket.sendBytes(toBytes(encodeFeatureRequest(/*requestId=*/2, mixed)));
     reply = readFeatureReply(socket);
     ASSERT_TRUE(reply.has_value());
     expectReplyMatches(*reply, /*requestId=*/2, mixed);
@@ -1315,16 +1488,18 @@ TEST(NeighborFetchServer, ASubRequestWithNoIdsIsAnsweredWithNoRowsAloneAndNextTo
 namespace {
 
 constexpr size_t kServerInputBufferBytes = 64 * 1024; // kInputBufferBytes in neighbor_fetch_server.cpp
-constexpr size_t kHelloAckFrameBytes = 48;
+// Frames of the wire format are the sum of a fixed part and their arrays, so these are measured, not assumed.
+const size_t kHelloAckFrameBytes =
+    encodeHelloAck(/*requestId=*/0, HelloAckMessage{/*serverPartitionIndex=*/0, kMaxFrameBytes}).size();
 
-// A request for `idCount` copies of node 1 on edge type "a": 32 + 32 + 8 * idCount bytes.
+// A request for `idCount` copies of node 1 on edge type "a".
 std::vector<NeighborSubRequest> repeatedIdSubRequests(size_t idCount) {
     return {NeighborSubRequest{
         /*subRequestId=*/1, /*edgeTypeId=*/0, /*requestedNeighborsPerId=*/5, std::vector<int64_t>(idCount, 1)}};
 }
 
 std::vector<uint8_t> repeatedIdRequest(uint64_t requestId, size_t idCount) {
-    return encodeNeighborRequest(requestId, /*withEdgeIds=*/false, repeatedIdSubRequests(idCount));
+    return toBytes(encodeNeighborRequest(requestId, /*withEdgeIds=*/false, repeatedIdSubRequests(idCount)));
 }
 
 // Sends the first `splitAt` bytes, lets the server read them on their own, then sends the rest.
@@ -1336,8 +1511,14 @@ void sendSplit(TestSocket& socket, const std::vector<uint8_t>& bytes, size_t spl
 
 // Reads `count` NEIGHBOR_RESPONSE frames (they may arrive in any order) and checks each is the right answer to a
 // request of `idCount` repeated ids; returns the request ids seen.
+// The bytes of a request with no ids; each id adds 8.
+size_t repeatedIdRequestBaseBytes() {
+    return repeatedIdRequest(/*requestId=*/1, /*idCount=*/0).size();
+}
+
 std::multiset<uint64_t> expectRepeatedIdResponses(TestSocket& socket, size_t count, size_t idCount) {
-    const NeighborSubResponse expected = referenceResponse(repeatedIdSubRequests(idCount)[0], /*withEdgeIds=*/false);
+    const TestNeighborSubResponse expected =
+        referenceResponse(repeatedIdSubRequests(idCount)[0], /*withEdgeIds=*/false);
     std::multiset<uint64_t> requestIds;
     for (size_t index = 0; index < count; ++index) {
         const auto frame = socket.readFrame(kReadTimeout);
@@ -1345,11 +1526,9 @@ std::multiset<uint64_t> expectRepeatedIdResponses(TestSocket& socket, size_t cou
         if (!frame.has_value()) {
             break;
         }
-        EXPECT_EQ(frame->first.messageType, MessageType::NeighborResponse);
-        requestIds.insert(frame->first.requestId);
-        std::vector<NeighborSubResponse> subResponses;
-        EXPECT_EQ(decodeNeighborResponse(frame->first, frame->second.data(), frame->second.size(), subResponses).status,
-                  DecodeStatus::Ok);
+        requestIds.insert(frame->requestId());
+        const std::vector<TestNeighborSubResponse> subResponses =
+            subResponsesOf(*frame, frame->requestId(), /*hasEdgeIds=*/nullptr);
         EXPECT_EQ(subResponses.size(), 1U);
         if (subResponses.size() == 1) {
             expectSameSubResponse(subResponses[0], expected);
@@ -1362,15 +1541,15 @@ std::multiset<uint64_t> expectRepeatedIdResponses(TestSocket& socket, size_t cou
 
 TEST(NeighborFetchServerFraming, HelloSplitAtEveryByteOffsetIsAnswered) {
     NeighborFetchServer server(makeConfig());
-    const std::vector<uint8_t> hello = encodeHello(
-        /*requestId=*/0, HelloMessage{correctFingerprint(), /*clientPartitionIndex=*/0, /*clientProcessId=*/0});
+    const std::vector<uint8_t> hello = toBytes(encodeHello(
+        /*requestId=*/0, HelloMessage{correctFingerprint(), /*clientPartitionIndex=*/0, /*clientProcessId=*/0}));
     for (size_t splitAt = 1; splitAt < hello.size(); ++splitAt) {
         SCOPED_TRACE(splitAt);
         TestSocket socket(/*host=*/"127.0.0.1", server.port());
         sendSplit(socket, hello, splitAt);
         const auto ack = socket.readFrame(kReadTimeout);
         ASSERT_TRUE(ack.has_value());
-        EXPECT_EQ(ack->first.messageType, MessageType::HelloAck);
+        EXPECT_EQ(ack->type(), wire::Body::HelloAck);
         expectWorkingConnection(socket);
     }
     EXPECT_EQ(server.takeCounters().at("protocol_errors"), 0);
@@ -1379,13 +1558,14 @@ TEST(NeighborFetchServerFraming, HelloSplitAtEveryByteOffsetIsAnswered) {
 TEST(NeighborFetchServerFraming, RequestSplitAtEveryByteOffsetIsAnswered) {
     NeighborFetchServer server(makeConfig());
     const std::vector<NeighborSubRequest> subRequests = twoSubRequests();
-    const std::vector<uint8_t> request = encodeNeighborRequest(/*requestId=*/11, /*withEdgeIds=*/true, subRequests);
+    const std::vector<uint8_t> request =
+        toBytes(encodeNeighborRequest(/*requestId=*/11, /*withEdgeIds=*/true, subRequests));
     for (size_t splitAt = 1; splitAt < request.size(); ++splitAt) {
-        SCOPED_TRACE(splitAt); // 32 is the end of the header
+        SCOPED_TRACE(splitAt);
         TestSocket socket(/*host=*/"127.0.0.1", server.port());
         sayHello(socket);
         sendSplit(socket, request, splitAt);
-        const std::vector<NeighborSubResponse> subResponses =
+        const std::vector<TestNeighborSubResponse> subResponses =
             readSubResponses(socket, /*expectedRequestId=*/11, /*hasEdgeIds=*/nullptr);
         ASSERT_EQ(subResponses.size(), subRequests.size());
         for (size_t i = 0; i < subRequests.size(); ++i) {
@@ -1398,7 +1578,7 @@ TEST(NeighborFetchServerFraming, RequestSplitAtEveryByteOffsetIsAnswered) {
 TEST(NeighborFetchServerFraming, FeatureRequestSplitAtEveryByteOffsetIsAnswered) {
     NeighborFetchServer server(makeConfig());
     const std::vector<FeatureSubRequest> subRequests = threeFeatureSubRequests();
-    const std::vector<uint8_t> request = encodeFeatureRequest(/*requestId=*/5, subRequests);
+    const std::vector<uint8_t> request = toBytes(encodeFeatureRequest(/*requestId=*/5, subRequests));
     for (size_t splitAt = 1; splitAt < request.size(); ++splitAt) {
         SCOPED_TRACE(splitAt);
         TestSocket socket(/*host=*/"127.0.0.1", server.port());
@@ -1413,20 +1593,26 @@ TEST(NeighborFetchServerFraming, FeatureRequestSplitAtEveryByteOffsetIsAnswered)
 
 TEST(NeighborFetchServerFraming, RequestsAroundTheInputBufferSizeAreAnsweredWhereverTheyAreSplit) {
     NeighborFetchServer server(makeConfig());
-    // A frame is 64 + 8 * idCount bytes: 8184 ids fill the buffer exactly, one id less leaves 8 bytes, one more does
-    // not fit and its payload is read straight into its own buffer; 20000 ids is a request far over the buffer.
-    for (const size_t idCount : {size_t{8183}, size_t{8184}, size_t{8185}, size_t{20000}}) {
+    // A frame is base + 8 * idCount bytes: the ids that fill the buffer exactly, one id less (which leaves 8 bytes),
+    // and one more (which does not fit, so its body is read straight into its own buffer); 20000 ids is a request far
+    // over the buffer.
+    const size_t baseBytes = repeatedIdRequestBaseBytes();
+    ASSERT_EQ((kServerInputBufferBytes - baseBytes) % 8, 0U);
+    const size_t fillingIdCount = (kServerInputBufferBytes - baseBytes) / 8;
+    for (const size_t idCount : {fillingIdCount - 1, fillingIdCount, fillingIdCount + 1, size_t{20000}}) {
         SCOPED_TRACE(idCount);
         const std::vector<uint8_t> request = repeatedIdRequest(/*requestId=*/21, idCount);
-        const size_t expectedFrameBytes = 64 + 8 * idCount;
-        ASSERT_EQ(request.size(), expectedFrameBytes);
-        if (idCount == 8184) {
+        ASSERT_EQ(request.size(), baseBytes + 8 * idCount);
+        if (idCount == fillingIdCount) {
             ASSERT_EQ(request.size(), kServerInputBufferBytes);
         }
         const std::vector<size_t> splits{1,
-                                         kFrameHeaderBytes - 1,
-                                         kFrameHeaderBytes,
-                                         kFrameHeaderBytes + 1,
+                                         kFramePrefixBytes - 1,
+                                         kFramePrefixBytes,
+                                         kFramePrefixBytes + 1,
+                                         baseBytes - 1,
+                                         baseBytes,
+                                         baseBytes + 1,
                                          kServerInputBufferBytes - 1,
                                          kServerInputBufferBytes,
                                          kServerInputBufferBytes + 1,
@@ -1449,7 +1635,7 @@ TEST(NeighborFetchServerFraming, RequestsAroundTheInputBufferSizeAreAnsweredWher
             const auto second = socket.readFrame(kReadTimeout);
             ASSERT_TRUE(first.has_value());
             ASSERT_TRUE(second.has_value());
-            EXPECT_EQ(std::multiset<uint64_t>({first->first.requestId, second->first.requestId}),
+            EXPECT_EQ(std::multiset<uint64_t>({first->requestId(), second->requestId()}),
                       (std::multiset<uint64_t>{21, 22}));
         }
     }
@@ -1489,11 +1675,10 @@ TEST(NeighborFetchServerFraming, ALargeFrameBetweenSmallFramesInOneWriteIsAnswer
     for (size_t index = 0; index < frames.size(); ++index) {
         const auto frame = socket.readFrame(kReadTimeout);
         ASSERT_TRUE(frame.has_value());
-        std::vector<NeighborSubResponse> subResponses;
-        ASSERT_EQ(decodeNeighborResponse(frame->first, frame->second.data(), frame->second.size(), subResponses).status,
-                  DecodeStatus::Ok);
+        const std::vector<TestNeighborSubResponse> subResponses =
+            subResponsesOf(*frame, frame->requestId(), /*hasEdgeIds=*/nullptr);
         ASSERT_EQ(subResponses.size(), 1U);
-        countsByRequestId[frame->first.requestId] = subResponses[0].counts.size();
+        countsByRequestId[frame->requestId()] = subResponses[0].counts.size();
     }
     const std::map<uint64_t, size_t> expectedCounts{{1, 3}, {2, 20000}, {3, 5}, {4, 8185}, {5, 1}};
     EXPECT_EQ(countsByRequestId, expectedCounts);
@@ -1530,7 +1715,7 @@ TEST(NeighborFetchServerFraming, GoodbyeInTheMiddleOfBufferedFramesStopsHandling
     NeighborFetchServer server(makeConfig());
     TestSocket socket(/*host=*/"127.0.0.1", server.port());
     sayHello(socket);
-    std::vector<uint8_t> bytes = encodeGoodbye(/*requestId=*/0);
+    std::vector<uint8_t> bytes = toBytes(encodeGoodbye(/*requestId=*/0));
     const std::vector<uint8_t> request = repeatedIdRequest(/*requestId=*/9, /*idCount=*/3);
     bytes.insert(bytes.end(), request.begin(), request.end());
     socket.sendBytes(bytes);
@@ -1543,15 +1728,15 @@ TEST(NeighborFetchServerFraming, ABadFrameAfterAGoodFrameInOneWriteFailsTheConne
     TestSocket socket(/*host=*/"127.0.0.1", server.port());
     sayHello(socket);
     std::vector<uint8_t> bytes = repeatedIdRequest(/*requestId=*/1, /*idCount=*/3);
-    const std::vector<uint8_t> bad = makeMalformedFrame(MalformedFrame::WrongMagic);
+    const std::vector<uint8_t> bad = garbageFrame(64);
     bytes.insert(bytes.end(), bad.begin(), bad.end());
     socket.sendBytes(bytes);
     // The ERROR may or may not be preceded by the answer to the good frame, which races with the failure.
-    std::set<MessageType> seen;
+    std::multiset<wire::Body> seen;
     while (const auto frame = socket.readFrame(kReadTimeout)) {
-        seen.insert(frame->first.messageType);
+        seen.insert(frame->type());
     }
-    EXPECT_EQ(seen.count(MessageType::Error), 1U);
+    EXPECT_EQ(seen.count(wire::Body::Error), 1U);
     EXPECT_EQ(server.takeCounters().at("protocol_errors"), 1);
 }
 
@@ -1564,7 +1749,7 @@ TEST(NeighborFetchServerGatheredWrites, ResponsesQueuedBehindAStalledWriteArrive
     sayHello(socket);
     constexpr uint64_t kFrameCount = 300;
     // Mostly 400-id requests (about 9.6 KB responses, gathered); one 40000-id request in the middle, a response too
-    // large to be gathered (over 256 KiB of payload), which goes out alone.
+    // large to be gathered (over 256 KiB), which goes out alone.
     constexpr uint64_t kLargeRequestId = 150;
     std::vector<uint8_t> bytes;
     for (uint64_t requestId = 1; requestId <= kFrameCount; ++requestId) {
@@ -1574,21 +1759,21 @@ TEST(NeighborFetchServerGatheredWrites, ResponsesQueuedBehindAStalledWriteArrive
     }
     socket.sendBytes(bytes);
     std::this_thread::sleep_for(std::chrono::milliseconds(300)); // the responses have queued up
-    const NeighborSubResponse expectedSmall = referenceResponse(repeatedIdSubRequests(400)[0], /*withEdgeIds=*/false);
-    const NeighborSubResponse expectedLarge = referenceResponse(repeatedIdSubRequests(40000)[0], /*withEdgeIds=*/false);
+    const TestNeighborSubResponse expectedSmall =
+        referenceResponse(repeatedIdSubRequests(400)[0], /*withEdgeIds=*/false);
+    const TestNeighborSubResponse expectedLarge =
+        referenceResponse(repeatedIdSubRequests(40000)[0], /*withEdgeIds=*/false);
     std::multiset<uint64_t> requestIds;
     uint64_t bytesRead = 0;
     for (uint64_t index = 0; index < kFrameCount; ++index) {
         const auto frame = socket.readFrame(std::chrono::seconds(20));
         ASSERT_TRUE(frame.has_value());
-        bytesRead += kFrameHeaderBytes + frame->second.size();
-        requestIds.insert(frame->first.requestId);
-        std::vector<NeighborSubResponse> subResponses;
-        ASSERT_EQ(decodeNeighborResponse(frame->first, frame->second.data(), frame->second.size(), subResponses).status,
-                  DecodeStatus::Ok);
+        bytesRead += frame->bytes;
+        requestIds.insert(frame->requestId());
+        const std::vector<TestNeighborSubResponse> subResponses =
+            subResponsesOf(*frame, frame->requestId(), /*hasEdgeIds=*/nullptr);
         ASSERT_EQ(subResponses.size(), 1U);
-        expectSameSubResponse(subResponses[0],
-                              frame->first.requestId == kLargeRequestId ? expectedLarge : expectedSmall);
+        expectSameSubResponse(subResponses[0], frame->requestId() == kLargeRequestId ? expectedLarge : expectedSmall);
     }
     std::multiset<uint64_t> expectedIds;
     for (uint64_t requestId = 1; requestId <= kFrameCount; ++requestId) {
@@ -1612,7 +1797,7 @@ TEST(NeighborFetchServerGatheredWrites, FeatureResponsesGiveTheirBudgetBackWhenW
     const std::vector<FeatureSubRequest> subRequests = threeFeatureSubRequests();
     std::vector<uint8_t> bytes;
     for (uint64_t requestId = 1; requestId <= kFrameCount; ++requestId) {
-        const std::vector<uint8_t> frame = encodeFeatureRequest(requestId, subRequests);
+        const std::vector<uint8_t> frame = toBytes(encodeFeatureRequest(requestId, subRequests));
         bytes.insert(bytes.end(), frame.begin(), frame.end());
     }
     socket.sendBytes(bytes);
@@ -1621,8 +1806,8 @@ TEST(NeighborFetchServerGatheredWrites, FeatureResponsesGiveTheirBudgetBackWhenW
     for (uint64_t index = 0; index < kFrameCount; ++index) {
         const auto reply = readFeatureReply(socket, std::chrono::seconds(20));
         ASSERT_TRUE(reply.has_value());
-        requestIds.insert(reply->header.requestId);
-        expectReplyMatches(*reply, reply->header.requestId, subRequests);
+        requestIds.insert(reply->requestId);
+        expectReplyMatches(*reply, reply->requestId, subRequests);
     }
     EXPECT_EQ(requestIds.size(), kFrameCount);
     EXPECT_TRUE(waitForValue(server, "feature_budget_bytes_in_use", [](int64_t bytes) { return bytes == 0; }));
@@ -1642,7 +1827,7 @@ TEST(NeighborFetchServer, ARequestOverTheFrameLimitOnAnEstablishedConnectionClos
     expectWorkingConnection(offender);
 
     const std::vector<uint8_t> tooLarge = repeatedIdRequest(/*requestId=*/9, /*idCount=*/2000);
-    ASSERT_GT(tooLarge.size() - kFrameHeaderBytes, kLimitBytes);
+    ASSERT_GT(tooLarge.size(), kLimitBytes);
     offender.sendBytes(tooLarge);
     expectErrorThenClose(offender, ErrorCode::Protocol);
     expectWorkingConnection(healthy);

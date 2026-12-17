@@ -47,6 +47,35 @@ target_compile_definitions(
   INTERFACE ASIO_STANDALONE ASIO_NO_DEPRECATED)
 
 # ---------------------------------------------------------------------------
+# FlatBuffers: header-only runtime and the flatc code generator, from the
+# system: flatbuffers-compiler and libflatbuffers-dev on Ubuntu/Debian. The
+# generated header must come from the same version as the headers. Set
+# FLATC_EXECUTABLE and FLATBUFFERS_INCLUDE_DIR to use another copy.
+# ---------------------------------------------------------------------------
+find_program(FLATC_EXECUTABLE NAMES flatc)
+find_path(FLATBUFFERS_INCLUDE_DIR NAMES flatbuffers/flatbuffers.h)
+if(NOT FLATC_EXECUTABLE OR NOT FLATBUFFERS_INCLUDE_DIR)
+  message(
+    FATAL_ERROR
+      "Cannot find flatc or the FlatBuffers headers. Install them with "
+      "`sudo apt-get install flatbuffers-compiler libflatbuffers-dev`, or pass "
+      "-DFLATC_EXECUTABLE=<flatc> -DFLATBUFFERS_INCLUDE_DIR=<directory that holds flatbuffers/>.")
+endif()
+set(GIGL_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(GIGL_WIRE_SCHEMA "${CMAKE_CURRENT_SOURCE_DIR}/core/networking/wire_format.fbs")
+set(GIGL_WIRE_HEADER "${GIGL_GENERATED_DIR}/networking/wire_format_generated.h")
+add_custom_command(
+  OUTPUT "${GIGL_WIRE_HEADER}"
+  COMMAND "${FLATC_EXECUTABLE}" --cpp --scoped-enums -o "${GIGL_GENERATED_DIR}/networking" "${GIGL_WIRE_SCHEMA}"
+  DEPENDS "${GIGL_WIRE_SCHEMA}"
+  COMMENT "Generating the wire format from wire_format.fbs")
+add_custom_target(gigl_wire_format_generated DEPENDS "${GIGL_WIRE_HEADER}")
+add_library(gigl_flatbuffers INTERFACE)
+target_include_directories(gigl_flatbuffers SYSTEM INTERFACE "${FLATBUFFERS_INCLUDE_DIR}")
+target_include_directories(gigl_flatbuffers INTERFACE "${GIGL_GENERATED_DIR}")
+add_dependencies(gigl_flatbuffers gigl_wire_format_generated)
+
+# ---------------------------------------------------------------------------
 # Torch, threads, and the kernel library shared by every module and test.
 # ---------------------------------------------------------------------------
 # Locate the torch cmake config by scanning CMAKE_PREFIX_PATH, which
@@ -94,7 +123,7 @@ target_include_directories(
   PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/core")
 target_link_libraries(
   gigl_core_kernels
-  PUBLIC "${TORCH_LIBRARIES}" Threads::Threads gigl_asio)
+  PUBLIC "${TORCH_LIBRARIES}" Threads::Threads gigl_asio gigl_flatbuffers)
 target_compile_options(
   gigl_core_kernels
   PRIVATE

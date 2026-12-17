@@ -1,3 +1,4 @@
+// FLATBUFFERS_TEST_UTIL_READY
 // Helpers shared by the neighbor and feature fetch server and client tests: a blocking raw test socket, servers that
 // misbehave on purpose, a small partitioned test graph and small partitioned feature stores. Header-only; include it
 // from one translation unit per test binary.
@@ -45,6 +46,174 @@
 #include "sampling/neighbor_lookup.h"
 
 namespace gigl::networking::test {
+
+// A frame read off a socket and verified, owning its 8-byte-aligned bytes.
+struct TestFrame {
+    std::shared_ptr<std::vector<uint64_t>> words;
+    size_t bytes = 0;
+
+    const uint8_t* data() const {
+        return reinterpret_cast<const uint8_t*>(words->data());
+    }
+    const wire::Frame& root() const {
+        return *wire::GetSizePrefixedFrame(data());
+    }
+    wire::Body type() const {
+        return root().body_type();
+    }
+    uint64_t requestId() const {
+        return root().request_id();
+    }
+};
+
+// Verifies bytes [data, data+size) (copied into aligned storage); throws std::runtime_error on a bad prefix or verify
+// failure.
+inline TestFrame makeTestFrame(const uint8_t* data, size_t size) {
+    if (size < kFramePrefixBytes) {
+        throw std::runtime_error("makeTestFrame: shorter than the size prefix");
+    }
+    uint64_t frameBytes = 0;
+    const DecodeResult prefixResult = decodeFramePrefix(data, kMaxFrameBytes, frameBytes);
+    if (prefixResult.status != DecodeStatus::Ok) {
+        throw std::runtime_error("makeTestFrame: bad prefix: " + prefixResult.errorMessage);
+    }
+    if (frameBytes != size) {
+        throw std::runtime_error("makeTestFrame: the prefix says " + std::to_string(frameBytes) + " bytes, got " +
+                                 std::to_string(size));
+    }
+    TestFrame frame;
+    frame.words = std::make_shared<std::vector<uint64_t>>((size + 7) / 8);
+    frame.bytes = size;
+    std::memcpy(frame.words->data(), data, size);
+    std::string error;
+    if (verifyFrame(frame.data(), frame.bytes, error) == nullptr) {
+        throw std::runtime_error("makeTestFrame: " + error);
+    }
+    return frame;
+}
+
+inline std::vector<uint8_t> toBytes(const flatbuffers::DetachedBuffer& buffer) {
+    return std::vector<uint8_t>(buffer.data(), buffer.data() + buffer.size());
+}
+
+struct TestNeighborSubResponse {
+    uint64_t subRequestId;
+    uint32_t status;
+    std::vector<int64_t> counts, neighbors, edgeIds;
+};
+
+struct TestFeatureSubResponse {
+    uint64_t subRequestId;
+    uint32_t status;
+    uint32_t storeMask;
+    uint64_t rowCount;
+    uint64_t rowBytes;
+    std::vector<uint8_t> rows;
+};
+
+inline flatbuffers::DetachedBuffer encodeTestNeighborResponse(
+    uint64_t requestId, bool withEdgeIds, const std::vector<TestNeighborSubResponse>& subResponses) {
+    flatbuffers::FlatBufferBuilder builder(1024);
+    std::vector<flatbuffers::Offset<wire::NeighborSubResponse>> entries;
+    for (const TestNeighborSubResponse& subResponse : subResponses) {
+        const auto counts = builder.CreateVector(subResponse.counts.data(), subResponse.counts.size());
+        const auto neighbors = builder.CreateVector(subResponse.neighbors.data(), subResponse.neighbors.size());
+        flatbuffers::Offset<flatbuffers::Vector<int64_t>> edgeIds = 0;
+        if (withEdgeIds && subResponse.status == 0) {
+            edgeIds = builder.CreateVector(subResponse.edgeIds.data(), subResponse.edgeIds.size());
+        }
+        entries.push_back(wire::CreateNeighborSubResponse(
+            builder, subResponse.subRequestId, subResponse.status, counts, neighbors, edgeIds));
+    }
+    const auto body = wire::CreateNeighborResponse(builder, withEdgeIds, builder.CreateVector(entries));
+    return finishFrame(builder, requestId, wire::Body::NeighborResponse, body.Union());
+}
+
+inline flatbuffers::DetachedBuffer encodeTestFeatureResponse(uint64_t requestId,
+                                                             const std::vector<TestFeatureSubResponse>& subResponses) {
+    flatbuffers::FlatBufferBuilder builder(1024);
+    std::vector<flatbuffers::Offset<wire::FeatureSubResponse>> entries;
+    for (const TestFeatureSubResponse& subResponse : subResponses) {
+        const auto rows = builder.CreateVector(subResponse.rows.data(), subResponse.rows.size());
+        entries.push_back(wire::CreateFeatureSubResponse(builder,
+                                                         subResponse.subRequestId,
+                                                         subResponse.status,
+                                                         subResponse.storeMask,
+                                                         subResponse.rowCount,
+                                                         subResponse.rowBytes,
+                                                         rows));
+    }
+    const auto body = wire::CreateFeatureResponse(builder, builder.CreateVector(entries));
+    return finishFrame(builder, requestId, wire::Body::FeatureResponse, body.Union());
+}
+
+inline std::vector<int64_t> toInt64s(const flatbuffers::Vector<int64_t>* vector) {
+    if (vector == nullptr) {
+        return {};
+    }
+    return std::vector<int64_t>(vector->begin(), vector->end());
+}
+
+inline std::vector<NeighborSubRequest> toNeighborSubRequests(const wire::NeighborRequest& request) {
+    std::vector<NeighborSubRequest> subRequests;
+    if (request.sub_requests() == nullptr) {
+        return subRequests;
+    }
+    for (const wire::NeighborSubRequest* entry : *request.sub_requests()) {
+        subRequests.push_back(NeighborSubRequest{entry->sub_request_id(),
+                                                 entry->edge_type_id(),
+                                                 entry->requested_neighbors_per_id(),
+                                                 toInt64s(entry->ids())});
+    }
+    return subRequests;
+}
+
+inline std::vector<FeatureSubRequest> toFeatureSubRequests(const wire::FeatureRequest& request) {
+    std::vector<FeatureSubRequest> subRequests;
+    if (request.sub_requests() == nullptr) {
+        return subRequests;
+    }
+    for (const wire::FeatureSubRequest* entry : *request.sub_requests()) {
+        subRequests.push_back(FeatureSubRequest{
+            entry->sub_request_id(), entry->feature_type_id(), entry->store_mask(), toInt64s(entry->ids())});
+    }
+    return subRequests;
+}
+
+inline std::vector<TestNeighborSubResponse> toNeighborSubResponses(const wire::NeighborResponse& response) {
+    std::vector<TestNeighborSubResponse> subResponses;
+    if (response.sub_responses() == nullptr) {
+        return subResponses;
+    }
+    for (const wire::NeighborSubResponse* entry : *response.sub_responses()) {
+        subResponses.push_back(TestNeighborSubResponse{entry->sub_request_id(),
+                                                       entry->status(),
+                                                       toInt64s(entry->counts()),
+                                                       toInt64s(entry->neighbors()),
+                                                       toInt64s(entry->edge_ids())});
+    }
+    return subResponses;
+}
+
+inline std::vector<TestFeatureSubResponse> toFeatureSubResponses(const wire::FeatureResponse& response) {
+    std::vector<TestFeatureSubResponse> subResponses;
+    if (response.sub_responses() == nullptr) {
+        return subResponses;
+    }
+    for (const wire::FeatureSubResponse* entry : *response.sub_responses()) {
+        std::vector<uint8_t> rows;
+        if (entry->rows() != nullptr) {
+            rows.assign(entry->rows()->begin(), entry->rows()->end());
+        }
+        subResponses.push_back(TestFeatureSubResponse{entry->sub_request_id(),
+                                                      entry->status(),
+                                                      entry->store_mask(),
+                                                      entry->row_count(),
+                                                      entry->row_bytes(),
+                                                      std::move(rows)});
+    }
+    return subResponses;
+}
 
 // A blocking client socket. Every read has a timeout; a timeout throws, which fails the test.
 class TestSocket {
@@ -98,24 +267,24 @@ public:
         }
     }
 
-    // Returns {header, payload}; std::nullopt on EOF. Throws on a timeout or on bytes that are not a frame.
-    std::optional<std::pair<FrameHeader, std::vector<uint8_t>>> readFrame(std::chrono::milliseconds timeout) {
+    // The next frame, verified; std::nullopt on EOF. Throws on a timeout or on bytes that are not a frame.
+    std::optional<TestFrame> readFrame(std::chrono::milliseconds timeout) {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
-        std::vector<uint8_t> headerBytes(kFrameHeaderBytes);
-        if (!readExactly(headerBytes.data(), headerBytes.size(), deadline)) {
+        std::vector<uint8_t> prefix(kFramePrefixBytes);
+        if (!readExactly(prefix.data(), prefix.size(), deadline)) {
             return std::nullopt;
         }
-        FrameHeader header{};
-        const DecodeResult headerResult =
-            decodeFrameHeader(headerBytes.data(), headerBytes.size(), /*maxFrameBytes=*/1ULL << 30, header);
-        if (headerResult.status != DecodeStatus::Ok) {
-            throw std::runtime_error("TestSocket: the server sent a bad frame header: " + headerResult.errorMessage);
+        uint64_t frameBytes = 0;
+        const DecodeResult prefixResult = decodeFramePrefix(prefix.data(), /*maxFrameBytes=*/1ULL << 30, frameBytes);
+        if (prefixResult.status != DecodeStatus::Ok) {
+            throw std::runtime_error("TestSocket: the server sent a bad frame prefix: " + prefixResult.errorMessage);
         }
-        std::vector<uint8_t> payload(header.payloadBytes);
-        if (!readExactly(payload.data(), payload.size(), deadline)) {
+        std::vector<uint8_t> bytes(frameBytes);
+        std::memcpy(bytes.data(), prefix.data(), prefix.size());
+        if (!readExactly(bytes.data() + prefix.size(), bytes.size() - prefix.size(), deadline)) {
             return std::nullopt;
         }
-        return std::make_pair(header, std::move(payload));
+        return makeTestFrame(bytes.data(), bytes.size());
     }
 
     // Reads between 1 and `capacity` bytes. nullopt on timeout, 0 on EOF.
@@ -288,14 +457,13 @@ inline constexpr uint64_t kTestMaxFrameBytes = kDefaultMaxFrameBytes;
 class TestConnection : public std::enable_shared_from_this<TestConnection> {
 public:
     // Called for each frame. Returns whether to keep reading from this connection.
-    using FrameHandler =
-        std::function<bool(const std::shared_ptr<TestConnection>&, const FrameHeader&, std::vector<uint8_t>&)>;
+    using FrameHandler = std::function<bool(const std::shared_ptr<TestConnection>&, const TestFrame&)>;
 
     TestConnection(asio::ip::tcp::socket socket, FrameHandler handler)
         : _socket(std::move(socket)), _handler(std::move(handler)) {}
 
     void start() {
-        readHeader();
+        readPrefix();
     }
 
     void send(std::vector<uint8_t> frame) {
@@ -303,6 +471,10 @@ public:
         if (_writeQueue.size() == 1) {
             writeNext();
         }
+    }
+
+    void send(const flatbuffers::DetachedBuffer& frame) {
+        send(toBytes(frame));
     }
 
     void close() {
@@ -328,35 +500,42 @@ private:
         });
     }
 
-    void readHeader() {
+    void readPrefix() {
         auto self = shared_from_this();
-        asio::async_read(_socket, asio::buffer(_headerBytes), [self](asio::error_code error, size_t) {
+        asio::async_read(_socket, asio::buffer(_prefixBytes), [self](asio::error_code error, size_t) {
             if (error) {
                 return;
             }
-            FrameHeader header{};
-            const DecodeResult result = decodeFrameHeader(
-                self->_headerBytes.data(), self->_headerBytes.size(), /*maxFrameBytes=*/kTestMaxFrameBytes, header);
+            uint64_t frameBytes = 0;
+            const DecodeResult result = decodeFramePrefix(self->_prefixBytes.data(), kTestMaxFrameBytes, frameBytes);
             if (result.status != DecodeStatus::Ok) {
                 return;
             }
-            self->_payload.assign(header.payloadBytes, 0);
-            asio::async_read(
-                self->_socket, asio::buffer(self->_payload), [self, header](asio::error_code error, size_t) {
-                    if (error) {
-                        return;
-                    }
-                    if (self->_handler(self, header, self->_payload)) {
-                        self->readHeader();
-                    }
-                });
+            self->_frame.assign(frameBytes, 0);
+            std::memcpy(self->_frame.data(), self->_prefixBytes.data(), kFramePrefixBytes);
+            asio::async_read(self->_socket,
+                             asio::buffer(self->_frame.data() + kFramePrefixBytes, frameBytes - kFramePrefixBytes),
+                             [self](asio::error_code error, size_t) {
+                                 if (error) {
+                                     return;
+                                 }
+                                 std::optional<TestFrame> frame;
+                                 try {
+                                     frame = makeTestFrame(self->_frame.data(), self->_frame.size());
+                                 } catch (const std::runtime_error&) {
+                                     return; // not a valid frame: stop reading
+                                 }
+                                 if (self->_handler(self, *frame)) {
+                                     self->readPrefix();
+                                 }
+                             });
         });
     }
 
     asio::ip::tcp::socket _socket;
     FrameHandler _handler;
-    std::array<uint8_t, kFrameHeaderBytes> _headerBytes{};
-    std::vector<uint8_t> _payload;
+    std::array<uint8_t, kFramePrefixBytes> _prefixBytes{};
+    std::vector<uint8_t> _frame;
     std::deque<std::shared_ptr<std::vector<uint8_t>>> _writeQueue;
 };
 
@@ -429,12 +608,10 @@ class SilentTestServer {
 public:
     SilentTestServer(bool answerHello, int32_t partitionIndex, uint64_t schemaFingerprint)
         : _server([answerHello, partitionIndex](const std::shared_ptr<test_server_detail::TestConnection>& connection,
-                                                const FrameHeader& header,
-                                                std::vector<uint8_t>&) {
-              if (answerHello &&
-                  (header.messageType == MessageType::Hello || header.messageType == MessageType::FeatureHello)) {
+                                                const TestFrame& frame) {
+              if (answerHello && (frame.type() == wire::Body::Hello || frame.type() == wire::Body::FeatureHello)) {
                   connection->send(encodeHelloAck(
-                      header.requestId,
+                      frame.requestId(),
                       HelloAckMessage{static_cast<uint32_t>(partitionIndex), test_server_detail::kTestMaxFrameBytes}));
               }
               return false; // go silent: read nothing more
@@ -489,40 +666,39 @@ private:
     }
 
     static test_server_detail::TestConnection::FrameHandler makeHandler(const std::shared_ptr<State>& state) {
-        return [state](const std::shared_ptr<test_server_detail::TestConnection>& connection,
-                       const FrameHeader& header,
-                       std::vector<uint8_t>& payload) {
-            if (header.messageType == MessageType::Hello) {
-                connection->send(encodeHelloAck(header.requestId,
+        return [state](const std::shared_ptr<test_server_detail::TestConnection>& connection, const TestFrame& frame) {
+            if (frame.type() == wire::Body::Hello) {
+                connection->send(encodeHelloAck(frame.requestId(),
                                                 HelloAckMessage{static_cast<uint32_t>(state->partitionIndex),
                                                                 test_server_detail::kTestMaxFrameBytes}));
                 return true;
             }
-            if (header.messageType != MessageType::NeighborRequest) {
+            if (frame.type() != wire::Body::NeighborRequest) {
                 return false;
             }
-            std::vector<NeighborSubRequest> subRequests;
-            if (decodeNeighborRequest(header, payload.data(), payload.size(), subRequests).status != DecodeStatus::Ok) {
+            const auto& request = *frame.root().body_as_NeighborRequest();
+            if (checkNeighborRequest(request).status != DecodeStatus::Ok) {
                 return false;
             }
-            const bool withEdgeIds = (header.flags & kFlagWithEdgeIds) != 0;
-            const std::vector<NeighborSubResponse> subResponses = answer(*state, withEdgeIds, subRequests);
-            auto frame = std::make_shared<std::vector<uint8_t>>(
-                encodeNeighborResponse(header.requestId, withEdgeIds, subResponses));
+            const std::vector<NeighborSubRequest> subRequests = toNeighborSubRequests(request);
+            const bool withEdgeIds = request.with_edge_ids();
+            const std::vector<TestNeighborSubResponse> subResponses = answer(*state, withEdgeIds, subRequests);
+            auto reply = std::make_shared<std::vector<uint8_t>>(
+                toBytes(encodeTestNeighborResponse(frame.requestId(), withEdgeIds, subResponses)));
             auto timer = std::make_shared<asio::steady_timer>(connection->executor(), state->replyDelay);
-            timer->async_wait([connection, frame, timer](asio::error_code error) {
+            timer->async_wait([connection, reply, timer](asio::error_code error) {
                 if (!error) {
-                    connection->send(*frame);
+                    connection->send(*reply);
                 }
             });
             return true;
         };
     }
 
-    static std::vector<NeighborSubResponse> answer(State& state,
-                                                   bool withEdgeIds,
-                                                   const std::vector<NeighborSubRequest>& subRequests) {
-        std::vector<NeighborSubResponse> subResponses;
+    static std::vector<TestNeighborSubResponse> answer(State& state,
+                                                       bool withEdgeIds,
+                                                       const std::vector<NeighborSubRequest>& subRequests) {
+        std::vector<TestNeighborSubResponse> subResponses;
         for (const NeighborSubRequest& subRequest : subRequests) {
             const RegisteredCsr& csr = withEdgeIds ? state.csrsWithEdgeIds.at(subRequest.edgeTypeId) :
                                                      state.csrsWithoutEdgeIds.at(subRequest.edgeTypeId);
@@ -530,7 +706,7 @@ private:
             const torch::Tensor idTensor =
                 torch::from_blob(ids.data(), {static_cast<int64_t>(ids.size())}, torch::kLong);
             auto [neighbors, counts, edgeIds] = lookupNeighbors(csr, idTensor, subRequest.requestedNeighborsPerId);
-            NeighborSubResponse response{subRequest.subRequestId, /*status=*/0, {}, {}, {}};
+            TestNeighborSubResponse response{subRequest.subRequestId, /*status=*/0, {}, {}, {}};
             const torch::Tensor countsContiguous = counts.contiguous();
             const torch::Tensor neighborsContiguous = neighbors.contiguous();
             response.counts.assign(countsContiguous.data_ptr<int64_t>(),
@@ -724,22 +900,13 @@ inline std::vector<LocalFeatureType> toLocalFeatureTypes(const std::vector<Serve
 inline std::vector<uint8_t> makeFeatureResponseFrame(uint64_t requestId,
                                                      const std::vector<ValidatedFeatureType>& types,
                                                      const std::vector<FeatureSubRequest>& subRequests) {
-    std::vector<FeatureSubResponse> entries;
-    uint64_t rowsBytes = 0;
+    std::vector<TestFeatureSubResponse> entries;
     for (const FeatureSubRequest& subRequest : subRequests) {
         const ValidatedFeatureType& type = types.at(subRequest.featureTypeId);
         const auto rowBytes = static_cast<uint64_t>(wireRowBytes(type, subRequest.storeMask));
-        entries.push_back(FeatureSubResponse{
-            subRequest.subRequestId, /*status=*/0, subRequest.storeMask, subRequest.ids.size(), rowBytes});
-        rowsBytes += subRequest.ids.size() * rowBytes;
-    }
-    const uint64_t frameBytes = featureResponseFrameBytes(entries.size(), rowsBytes);
-    std::vector<uint8_t> frame(frameBytes);
-    writeFeatureResponseHead(frame.data(), frameBytes, requestId, entries);
-    uint8_t* rows = frame.data() + featureResponseHeadBytes(entries.size());
-    for (size_t index = 0; index < subRequests.size(); ++index) {
-        const FeatureSubRequest& subRequest = subRequests[index];
-        const ValidatedFeatureType& type = types.at(subRequest.featureTypeId);
+        TestFeatureSubResponse entry{
+            subRequest.subRequestId, /*status=*/0, subRequest.storeMask, subRequest.ids.size(), rowBytes, {}};
+        entry.rows.assign(subRequest.ids.size() * rowBytes, 0);
         int64_t wireOffset = 0;
         for (int32_t storeIndex = 0; storeIndex < kFeatureStoreCount; ++storeIndex) {
             if ((subRequest.storeMask & featureStoreBit(static_cast<size_t>(storeIndex))) == 0) {
@@ -750,13 +917,13 @@ inline std::vector<uint8_t> makeFeatureResponseFrame(uint64_t requestId,
                                  subRequest.ids.data(),
                                  static_cast<int64_t>(subRequest.ids.size()),
                                  /*destinationRows=*/nullptr,
-                                 rows + wireOffset,
-                                 static_cast<int64_t>(entries[index].rowBytes));
+                                 entry.rows.data() + wireOffset,
+                                 static_cast<int64_t>(rowBytes));
             wireOffset += columns.rowBytes;
         }
-        rows += subRequest.ids.size() * entries[index].rowBytes;
+        entries.push_back(std::move(entry));
     }
-    return frame;
+    return toBytes(encodeTestFeatureResponse(requestId, entries));
 }
 
 // A correct feature server for one partition of makeTestFeaturePartition that answers FEATURE_HELLO at once and every
@@ -788,32 +955,31 @@ private:
         const std::vector<ValidatedFeatureType>* types = &_types;
         const std::shared_ptr<RequestConnections> requestConnections = _requestConnections;
         return [partitionIndex, replyDelay, types, requestConnections](
-                   const std::shared_ptr<test_server_detail::TestConnection>& connection,
-                   const FrameHeader& header,
-                   std::vector<uint8_t>& payload) {
-            if (header.messageType == MessageType::FeatureHello) {
+                   const std::shared_ptr<test_server_detail::TestConnection>& connection, const TestFrame& frame) {
+            if (frame.type() == wire::Body::FeatureHello) {
                 connection->send(encodeHelloAck(
-                    header.requestId,
+                    frame.requestId(),
                     HelloAckMessage{static_cast<uint32_t>(partitionIndex), test_server_detail::kTestMaxFrameBytes}));
                 return true;
             }
-            if (header.messageType != MessageType::FeatureRequest) {
+            if (frame.type() != wire::Body::FeatureRequest) {
                 return false;
             }
             {
                 const std::lock_guard<std::mutex> lock(requestConnections->mutex);
                 requestConnections->connections.insert(connection.get());
             }
-            std::vector<FeatureSubRequest> subRequests;
-            if (decodeFeatureRequest(header, payload.data(), payload.size(), subRequests).status != DecodeStatus::Ok) {
+            const auto& request = *frame.root().body_as_FeatureRequest();
+            if (checkFeatureRequest(request).status != DecodeStatus::Ok) {
                 return false;
             }
-            auto frame =
-                std::make_shared<std::vector<uint8_t>>(makeFeatureResponseFrame(header.requestId, *types, subRequests));
+            const std::vector<FeatureSubRequest> subRequests = toFeatureSubRequests(request);
+            auto reply = std::make_shared<std::vector<uint8_t>>(
+                makeFeatureResponseFrame(frame.requestId(), *types, subRequests));
             auto timer = std::make_shared<asio::steady_timer>(connection->executor(), replyDelay);
-            timer->async_wait([connection, frame, timer](asio::error_code error) {
+            timer->async_wait([connection, reply, timer](asio::error_code error) {
                 if (!error) {
-                    connection->send(*frame);
+                    connection->send(*reply);
                 }
             });
             return true;
@@ -831,7 +997,7 @@ private:
 // without any sleep.
 class ScriptedFeatureTestServer {
 public:
-    using Reply = std::function<std::vector<uint8_t>(const FrameHeader&, const std::vector<FeatureSubRequest>&)>;
+    using Reply = std::function<std::vector<uint8_t>(uint64_t requestId, const std::vector<FeatureSubRequest>&)>;
 
     ScriptedFeatureTestServer(int32_t partitionIndex, Reply reply, std::optional<size_t> stallAfterBytes = std::nullopt)
         : _state(std::make_shared<State>(State{partitionIndex, std::move(reply), stallAfterBytes, {}, false})),
@@ -869,23 +1035,22 @@ private:
     };
 
     static test_server_detail::TestConnection::FrameHandler makeHandler(const std::shared_ptr<State>& state) {
-        return [state](const std::shared_ptr<test_server_detail::TestConnection>& connection,
-                       const FrameHeader& header,
-                       std::vector<uint8_t>& payload) {
-            if (header.messageType == MessageType::FeatureHello) {
-                connection->send(encodeHelloAck(header.requestId,
+        return [state](const std::shared_ptr<test_server_detail::TestConnection>& connection, const TestFrame& frame) {
+            if (frame.type() == wire::Body::FeatureHello) {
+                connection->send(encodeHelloAck(frame.requestId(),
                                                 HelloAckMessage{static_cast<uint32_t>(state->partitionIndex),
                                                                 test_server_detail::kTestMaxFrameBytes}));
                 return true;
             }
-            if (header.messageType != MessageType::FeatureRequest) {
+            if (frame.type() != wire::Body::FeatureRequest) {
                 return false;
             }
-            std::vector<FeatureSubRequest> subRequests;
-            if (decodeFeatureRequest(header, payload.data(), payload.size(), subRequests).status != DecodeStatus::Ok) {
+            const auto& request = *frame.root().body_as_FeatureRequest();
+            if (checkFeatureRequest(request).status != DecodeStatus::Ok) {
                 return false;
             }
-            std::vector<uint8_t> bytes = state->reply(header, subRequests);
+            const std::vector<FeatureSubRequest> subRequests = toFeatureSubRequests(request);
+            std::vector<uint8_t> bytes = state->reply(frame.requestId(), subRequests);
             const bool stalling = state->stallAfterBytes.has_value() && !state->released;
             if (!stalling) {
                 connection->send(std::move(bytes));

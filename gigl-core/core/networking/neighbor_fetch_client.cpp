@@ -18,12 +18,9 @@ using IdsByEdgeTypeIndex = std::vector<std::pair<int32_t, torch::Tensor>>;
 constexpr double kAdaptiveWindowMicrosecondsPerFetch = 3.125;
 constexpr double kAdaptiveWindowMinimumMicroseconds = 50;
 constexpr double kAdaptiveWindowMaximumMicroseconds = 200;
-// The wire size of a request frame is the frame header, then kNeighborSubRequestEntryBytes per sub-request and 8 bytes
-// per id. The frame is packed against this size and its real size is checked after encoding.
-constexpr uint64_t kRequestFrameFixedBytes = kFrameHeaderBytes;
+// A request frame is packed against frameBytesBound (kFrameOverheadBytes, then kEntryOverheadBytes per sub-request and
+// 8 bytes per id); its real size is checked after encoding.
 constexpr uint64_t kBytesPerId = sizeof(int64_t);
-constexpr size_t kDiscardChunkBytes = 64 * 1024;
-constexpr size_t kKeptPayloadCapacityBytes = 1 << 20;
 // 2**20, the unit of the RPC path's nbr_reply_mb (base_sampler.py), so equal bytes give equal numbers on both
 // transports.
 constexpr double kBytesPerMegabyte = 1048576.0;
@@ -48,6 +45,14 @@ struct PartialRows {
     std::vector<int64_t> neighbors;
     std::vector<int64_t> edgeIds;
 };
+
+void copyInt64s(const flatbuffers::Vector<int64_t>* source, std::vector<int64_t>& destination) {
+    if (source == nullptr) {
+        destination.clear();
+        return;
+    }
+    destination.assign(source->data(), source->data() + source->size());
+}
 
 PartialRowsView makeView(const PartialRows& partial, bool withEdge) {
     const auto numIds = static_cast<int64_t>(partial.positions.size());
@@ -137,8 +142,6 @@ struct Merger {
     bool flushPending = false;
     std::unordered_map<uint64_t, PendingSubRequest> pendingSubRequests;
     std::unordered_map<uint64_t, FrameInFlight> framesInFlight;
-    std::vector<uint8_t> payload;
-    std::vector<uint8_t> discardBuffer;
 };
 // NOLINTEND(misc-non-private-member-variables-in-classes)
 
@@ -175,7 +178,7 @@ FetchClientBaseConfig baseConfigOf(const NeighborFetchClientConfig& config) {
     base.className = "NeighborFetchClient";
     base.fetchName = "neighbor fetch";
     base.counterPrefix = "tcp_";
-    base.helloType = MessageType::Hello;
+    base.featureHello = false;
     base.schemaFingerprint = schemaFingerprint(keysOf(config.edgeTypes), config.edgeDirection, config.numPartitions);
     base.partitionIndex = config.partitionIndex;
     base.numPartitions = config.numPartitions;
@@ -475,19 +478,19 @@ private:
         merger.queuedIdBytes = 0;
         const bool separateBySubmit = _config.mergeWindowMicroseconds == 0;
         std::vector<QueuedSubRequest> group;
-        uint64_t groupBytes = kRequestFrameFixedBytes;
+        uint64_t groupBytes = kFrameOverheadBytes;
         for (QueuedSubRequest& entry : queued) {
             if (entry.fetch->finished) {
                 continue; // failed while it waited; its pending entry is already gone
             }
-            const uint64_t entryBytes = kNeighborSubRequestEntryBytes + entry.request.ids.size() * kBytesPerId;
+            const uint64_t entryBytes = kEntryOverheadBytes + entry.request.ids.size() * kBytesPerId;
             const bool startsNewGroup =
                 !group.empty() && (groupBytes + entryBytes > connection.serverMaxFrameBytes ||
                                    (separateBySubmit && entry.submitSequence != group.back().submitSequence));
             if (startsNewGroup) {
                 sendRequestFrame(connection, group);
                 group.clear();
-                groupBytes = kRequestFrameFixedBytes;
+                groupBytes = kFrameOverheadBytes;
             }
             groupBytes += entryBytes;
             group.push_back(std::move(entry));
@@ -513,7 +516,7 @@ private:
             fetches.push_back(entry.fetch);
             requests.push_back(std::move(entry.request));
         }
-        std::vector<uint8_t> frame = encodeNeighborRequest(requestId, _config.withEdge, requests);
+        flatbuffers::DetachedBuffer frame = encodeNeighborRequest(requestId, _config.withEdge, requests);
         if (frame.size() > connection.serverMaxFrameBytes) {
             const std::string cause = "a request of " + std::to_string(frame.size()) +
                                       " bytes exceeds the peer's maxFrameBytes of " +
@@ -552,92 +555,57 @@ private:
 
     // ---- Replies ------------------------------------------------------------------------------------------------
 
-    void onReplyHeader(Connection& connection, const FrameHeader& header) override {
-        Merger& merger = connection.data;
-        if (header.messageType != MessageType::NeighborResponse) {
-            protocolError(connection,
-                          "unexpected message type " + std::to_string(static_cast<unsigned>(header.messageType)));
-            return;
-        }
-        if (header.payloadBytes > _config.maxFrameBytes) {
-            // An oversize reply fails its own fetches and is skipped; the peer stays usable.
-            const std::string cause =
-                "the reply has " + std::to_string(header.payloadBytes) + " payload bytes, over maxFrameBytes " +
-                std::to_string(_config.maxFrameBytes) +
-                "; raise GIGL_NATIVE_FETCH_MAX_FRAME_BYTES (it must be the same on every node) or ask for fewer " +
-                "neighbors per id";
-            failFrame(connection, header.requestId, cause);
-            discardPayload(connection, header.payloadBytes);
-            return;
-        }
-        merger.payload.assign(header.payloadBytes, 0);
-        if (header.payloadBytes == 0) {
-            onNeighborResponse(connection, header);
-            return;
-        }
-        readExactly(connection, merger.payload.data(), merger.payload.size(), [this, &connection, header] {
-            onNeighborResponse(connection, header);
-        });
-    }
-
-    // Reads and drops `remaining` payload bytes, then resumes reading frames.
-    void discardPayload(Connection& connection, uint64_t remaining) {
-        if (remaining == 0) {
-            readHeader(connection);
-            return;
-        }
-        Merger& merger = connection.data;
-        merger.discardBuffer.resize(kDiscardChunkBytes);
-        const auto chunk = static_cast<size_t>(std::min<uint64_t>(remaining, kDiscardChunkBytes));
-        readExactly(connection, merger.discardBuffer.data(), chunk, [this, &connection, remaining, chunk] {
-            discardPayload(connection, remaining - chunk);
-        });
-    }
-
-    void onNeighborResponse(Connection& connection, const FrameHeader& header) {
+    void onReply(Connection& connection, const wire::Frame& frame) override {
         Merger& merger = connection.data;
         const int32_t partitionIndex = connection.peer->address.partitionIndex;
-        std::vector<NeighborSubResponse> responses;
-        const DecodeResult result =
-            decodeNeighborResponse(header, merger.payload.data(), merger.payload.size(), responses);
+        const wire::NeighborResponse* response = frame.body_as_NeighborResponse();
+        if (response == nullptr) {
+            protocolError(connection,
+                          "unexpected message type " + std::to_string(static_cast<unsigned>(frame.body_type())));
+            return;
+        }
+        const DecodeResult result = checkNeighborResponse(*response);
         if (result.status != DecodeStatus::Ok) {
             protocolError(connection, result.errorMessage);
             return;
         }
-        if (((header.flags & kFlagWithEdgeIds) != 0) != _config.withEdge) {
+        if (response->with_edge_ids() != _config.withEdge) {
             protocolError(connection, "the reply disagrees with the request about edge ids");
             return;
         }
-        const auto frameIt = merger.framesInFlight.find(header.requestId);
+        const uint64_t requestId = frame.request_id();
+        const auto frameIt = merger.framesInFlight.find(requestId);
         if (frameIt != merger.framesInFlight.end()) { // else every fetch of the frame is done: a late reply is dropped
             const std::vector<uint64_t> frameSubRequestIds = frameIt->second.subRequestIds;
-            for (NeighborSubResponse& response : responses) {
-                const auto pendingIt = merger.pendingSubRequests.find(response.subRequestId);
-                if (pendingIt == merger.pendingSubRequests.end() ||
-                    pendingIt->second.frameRequestId != header.requestId) {
+            const size_t subResponseCount = sizeOf(response->sub_responses());
+            for (size_t index = 0; index < subResponseCount; ++index) {
+                const wire::NeighborSubResponse& subResponse = *response->sub_responses()->Get(index);
+                const auto pendingIt = merger.pendingSubRequests.find(subResponse.sub_request_id());
+                if (pendingIt == merger.pendingSubRequests.end() || pendingIt->second.frameRequestId != requestId) {
                     continue;
                 }
                 const PendingSubRequest pending = pendingIt->second;
-                if (response.status != 0) {
+                if (subResponse.status() != 0) {
                     failFetchWithCause(pending.fetch,
                                        partitionIndex,
                                        "the peer answered the sub-request with status " +
-                                           std::to_string(response.status));
+                                           std::to_string(subResponse.status()));
                     continue;
                 }
-                const bool edgeIdsDisagree = _config.withEdge && response.edgeIds.size() != response.neighbors.size();
-                if (response.counts.size() != pending.numIds || edgeIdsDisagree) {
+                // checkNeighborResponse matched the edge ids to the neighbors.
+                if (sizeOf(subResponse.counts()) != pending.numIds) {
                     protocolError(connection, "the rows of a sub-response do not match its request");
                     return;
                 }
                 FetchState& fetch = *pending.fetch;
-                fetch.replyBytes += static_cast<double>(
-                    (response.counts.size() + response.neighbors.size() + response.edgeIds.size()) * kBytesPerId);
                 PartialRows& partial = fetch.slots[pending.slotIndex].partials[pending.partialIndex];
-                partial.counts = std::move(response.counts);
-                partial.neighbors = std::move(response.neighbors);
-                partial.edgeIds = std::move(response.edgeIds);
-                forgetSubRequest(merger, response.subRequestId);
+                // Copied out: the frame's buffer is reused for the next frame, and the partial waits for the others.
+                copyInt64s(subResponse.counts(), partial.counts);
+                copyInt64s(subResponse.neighbors(), partial.neighbors);
+                copyInt64s(subResponse.edge_ids(), partial.edgeIds);
+                fetch.replyBytes += static_cast<double>(
+                    (partial.counts.size() + partial.neighbors.size() + partial.edgeIds.size()) * kBytesPerId);
+                forgetSubRequest(merger, subResponse.sub_request_id());
                 fetch.pendingPartitionAndSlot.erase({partitionIndex, pending.slotIndex});
                 if (--fetch.pendingSubRequests == 0) {
                     if (completeFetch(pending.fetch, buildCompletion(fetch))) {
@@ -652,12 +620,8 @@ private:
                     failFetchWithCause(fetch, partitionIndex, "the reply did not contain an answer to the sub-request");
                 }
             }
-            merger.framesInFlight.erase(header.requestId);
+            merger.framesInFlight.erase(requestId);
         }
-        if (merger.payload.capacity() > kKeptPayloadCapacityBytes) {
-            std::vector<uint8_t>().swap(merger.payload);
-        }
-        readHeader(connection);
     }
 
     // ---- Failure ----------------------------------------------------------------------------------------------

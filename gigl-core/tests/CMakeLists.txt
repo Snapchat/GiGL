@@ -55,7 +55,7 @@ foreach(test_source ${TEST_SOURCES})
 endforeach()
 
 # ---------------------------------------------------------------------------
-# wire_format_test: the codec alone (standard library only), built with
+# wire_format_test: the codec alone (standard library and FlatBuffers only), built with
 # AddressSanitizer and UBSan so a decoder over-read or undefined behavior fails
 # the test. It links neither gigl_core_kernels nor torch.
 # ---------------------------------------------------------------------------
@@ -72,5 +72,5 @@ target_compile_options(
 target_link_options(
   wire_format_test
   PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
-target_link_libraries(wire_format_test PRIVATE GTest::gtest_main)
+target_link_libraries(wire_format_test PRIVATE GTest::gtest_main gigl_flatbuffers)
 add_test(NAME wire_format_test COMMAND wire_format_test)

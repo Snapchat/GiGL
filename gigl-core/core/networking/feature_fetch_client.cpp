@@ -75,7 +75,6 @@ struct FrameRecord {
     int32_t partitionIndex = 0;
     int32_t connectionIndex = 0;
     std::vector<SubRequestRecord> subRequests;
-    uint64_t expectedPayloadBytes = 0; // of the reply
     int64_t idCount = 0;
     std::shared_ptr<SendBuffer> bytes;
 };
@@ -96,15 +95,6 @@ struct ReplyReader {
     explicit ReplyReader(asio::io_context& /*context*/) {}
     std::vector<std::shared_ptr<FrameRecord>> awaitingReady;           // frames waiting for HelloAck
     std::unordered_map<uint64_t, std::shared_ptr<FrameRecord>> frames; // sent or queued, not yet answered
-    std::vector<uint8_t> subResponseTable;
-    std::array<uint8_t, 8> paddingBytes{};
-    std::unique_ptr<uint8_t[]> bounce;
-    uint64_t bounceCapacity = 0;
-    FrameHeader responseHeader{};
-    uint64_t rowsPaddingBytes = 0;             // zero bytes after the rows of the reply being read, 0 to 7
-    std::shared_ptr<FrameRecord> currentFrame; // the frame whose reply is being read
-    size_t entryIndex = 0;                     // the sub-response whose rows are being read
-    uint64_t rowOffset = 0;                    // rows of that sub-response already read
 };
 // NOLINTEND(misc-non-private-member-variables-in-classes)
 
@@ -122,24 +112,16 @@ std::vector<ServedFeatureType> servedTypesOf(const std::vector<LocalFeatureType>
 // stay within maxFrameBytes (the formulas of the shared "frame limit" section). 0 when not even one fits.
 uint64_t idsThatFit(
     uint64_t subRequestCount, uint64_t idCount, uint64_t rowsBytes, uint64_t wireRowBytes, uint64_t maxFrameBytes) {
-    const uint64_t requestUsed = kFeatureSubRequestEntryBytes * (subRequestCount + 1) + kBytesPerId * idCount;
-    if (requestUsed > maxFrameBytes) {
+    const uint64_t requestUsed = frameBytesBound(subRequestCount + 1, kBytesPerId * idCount);
+    const uint64_t responseUsed = frameBytesBound(subRequestCount + 1, rowsBytes);
+    if (requestUsed > maxFrameBytes || responseUsed > maxFrameBytes) {
         return 0;
     }
     const uint64_t byRequest = (maxFrameBytes - requestUsed) / kBytesPerId;
-    const uint64_t responseFixed = kFeatureSubResponseEntryBytes * (subRequestCount + 1);
-    if (responseFixed > maxFrameBytes) {
-        return 0;
-    }
-    // The aligned row bytes must fit the rest, so the rows may take the rest rounded down to a multiple of 8.
-    const uint64_t rowsBudget = (maxFrameBytes - responseFixed) & ~static_cast<uint64_t>(7);
-    if (rowsBytes > rowsBudget) {
-        return 0;
-    }
     if (wireRowBytes == 0) {
         return byRequest;
     }
-    return std::min(byRequest, (rowsBudget - rowsBytes) / wireRowBytes);
+    return std::min(byRequest, (maxFrameBytes - responseUsed) / wireRowBytes);
 }
 
 // The store a mask bit names; the mask was checked against the type, so a missing store is an internal error.
@@ -154,10 +136,14 @@ const gigl::RegisteredFeatureColumns& storeOf(const ValidatedFeatureType& type, 
 
 // Checks the config and validates its feature types; the one place the types are validated.
 std::vector<ValidatedFeatureType> validatedTypesOf(const FeatureFetchClientConfig& config) {
-    if (config.receiveChunkBytes < 1) {
-        throw std::invalid_argument("FeatureFetchClient: receiveChunkBytes must be at least 1");
-    }
     return validateFeatureTypes(servedTypesOf(config.featureTypes));
+}
+
+// The format cannot carry a frame above kMaxFrameBytes, so a larger limit means kMaxFrameBytes (the base and the
+// server clamp the same way).
+FeatureFetchClientConfig clampedFrameLimit(FeatureFetchClientConfig config) {
+    config.maxFrameBytes = std::min(config.maxFrameBytes, kMaxFrameBytes);
+    return config;
 }
 
 FetchClientBaseConfig baseConfigOf(const FeatureFetchClientConfig& config,
@@ -166,7 +152,8 @@ FetchClientBaseConfig baseConfigOf(const FeatureFetchClientConfig& config,
     base.className = "FeatureFetchClient";
     base.fetchName = "feature fetch";
     base.counterPrefix = "tcp_feature_";
-    base.helloType = MessageType::FeatureHello;
+    base.featureHello = true;
+    base.retainedReceiveBufferBytes = config.retainReceiveBuffer ? UINT64_MAX : 0;
     base.schemaFingerprint = featureSchemaFingerprint(schemasOf(validatedTypes), config.numPartitions);
     base.partitionIndex = config.partitionIndex;
     base.numPartitions = config.numPartitions;
@@ -220,7 +207,7 @@ public:
 private:
     Impl(std::vector<ValidatedFeatureType> validatedTypes, FeatureFetchClientConfig config)
         : FetchClientBase(baseConfigOf(config, validatedTypes)),
-          _config(std::move(config)),
+          _config(clampedFrameLimit(std::move(config))),
           _validatedTypes(std::move(validatedTypes)) {
         startIoThread(); // last: nothing after this may throw
     }
@@ -388,11 +375,10 @@ private:
                 const int64_t frameNumber = frameCount++;
                 frame->connectionIndex = static_cast<int32_t>((fetch.token + static_cast<uint64_t>(frameNumber)) %
                                                               static_cast<uint64_t>(_config.connectionsPerPeer));
-                frame->expectedPayloadBytes = featureResponseFrameBytes(requests.size(), rowsBytes) - kFrameHeaderBytes;
                 frame->idCount = static_cast<int64_t>(idCount);
                 frame->subRequests = std::move(records);
-                std::vector<uint8_t> encoded = encodeFeatureRequest(frame->requestId, requests);
-                if (encoded.size() - kFrameHeaderBytes > _config.maxFrameBytes) {
+                flatbuffers::DetachedBuffer encoded = encodeFeatureRequest(frame->requestId, requests);
+                if (encoded.size() > _config.maxFrameBytes) {
                     throw std::runtime_error("internal error: a request frame exceeds maxFrameBytes");
                 }
                 frame->bytes = std::make_shared<SendBuffer>(std::move(encoded));
@@ -419,8 +405,8 @@ private:
                         if (requests.empty()) {
                             throw std::runtime_error(
                                 "a single row of " + std::to_string(item.wireRowBytes) + " bytes needs a frame of " +
-                                std::to_string(kFeatureSubResponseEntryBytes + alignEight(wireRow)) +
-                                " payload bytes, over maxFrameBytes " + std::to_string(_config.maxFrameBytes) +
+                                std::to_string(frameBytesBound(1, wireRow)) + " bytes, over maxFrameBytes " +
+                                std::to_string(_config.maxFrameBytes) +
                                 "; raise GIGL_NATIVE_FETCH_MAX_FRAME_BYTES (it must be the same on every node)");
                         }
                         flush();
@@ -553,141 +539,77 @@ private:
         failFetch(frame->fetch, describeFailure(*frame->fetch, {frame->partitionIndex}, cause));
     }
 
-    void onReplyHeader(Connection& connection, const FrameHeader& header) override {
-        if (header.messageType != MessageType::FeatureResponse) {
+    // ---- Receiving a reply ----------------------------------------------------------------------------------------
+    // The whole reply frame is in the connection's receive buffer and verified. Every sub-response is checked against
+    // the request frame it answers before any row is copied; no size, loop bound or pointer comes from the reply before
+    // its check.
+
+    void onReply(Connection& connection, const wire::Frame& reply) override {
+        const wire::FeatureResponse* response = reply.body_as_FeatureResponse();
+        if (response == nullptr) {
             protocolError(connection,
-                          "unexpected message type " + std::to_string(static_cast<unsigned>(header.messageType)));
+                          "unexpected message type " + std::to_string(static_cast<unsigned>(reply.body_type())));
             return;
         }
-        onResponseHeader(connection, header);
-    }
-
-    // ---- Receiving a reply ----------------------------------------------------------------------------------------
-    // Everything in a reply is checked against the request frame it answers before it is used: first the header's
-    // request id, entry count and payload size, then the sub-response table entry by entry, and only then
-    // are rows read, in whole-row chunks, through the bounce buffer. No size, loop bound or pointer comes from the
-    // reply before its check.
-
-    void onResponseHeader(Connection& connection, const FrameHeader& header) {
-        const auto frameIt = connection.data.frames.find(header.requestId);
-        if (frameIt == connection.data.frames.end() || connection.state != ConnectionState::Ready) {
+        const auto frameIt = connection.data.frames.find(reply.request_id());
+        if (frameIt == connection.data.frames.end()) {
             protocolError(connection,
-                          "a reply to request " + std::to_string(header.requestId) + " that is not pending");
+                          "a reply to request " + std::to_string(reply.request_id()) + " that is not pending");
             return;
         }
         const std::shared_ptr<FrameRecord> frame = frameIt->second;
-        if (header.payloadBytes != frame->expectedPayloadBytes) {
-            protocolError(connection,
-                          "the reply has " + std::to_string(header.payloadBytes) +
-                              " payload bytes, the request needs " + std::to_string(frame->expectedPayloadBytes));
-            return;
-        }
-        connection.data.currentFrame = frame;
-        connection.data.responseHeader = header;
-        // The payload size is the expected reply's, which holds one 32-byte entry per sub-request, so the table fits in
-        // it.
-        if (header.entryCount != frame->subRequests.size()) {
-            protocolError(connection, "the reply answers a different number of sub-requests");
-            return;
-        }
-        frame->fetch->replyBytes += static_cast<double>(header.payloadBytes);
-        connection.data.subResponseTable.resize(kFeatureSubResponseEntryBytes * frame->subRequests.size());
-        readExactly(connection,
-                    connection.data.subResponseTable.data(),
-                    connection.data.subResponseTable.size(),
-                    [this, &connection] { onSubResponseTable(connection); });
-    }
-
-    void onSubResponseTable(Connection& connection) {
-        const FrameRecord& frame = *connection.data.currentFrame;
-        std::vector<FeatureSubResponse> entries;
-        uint64_t rowsBytes = 0;
-        const DecodeResult result = decodeFeatureSubResponseTable(connection.data.responseHeader,
-                                                                  connection.data.subResponseTable.data(),
-                                                                  connection.data.subResponseTable.size(),
-                                                                  entries,
-                                                                  rowsBytes);
+        const DecodeResult result = checkFeatureResponse(*response);
         if (result.status != DecodeStatus::Ok) {
             protocolError(connection, result.errorMessage);
             return;
         }
-        for (size_t index = 0; index < entries.size(); ++index) {
-            const FeatureSubResponse& entry = entries[index];
-            const SubRequestRecord& record = frame.subRequests[index];
-            if (entry.subRequestId != record.subRequestId || entry.status != 0 || entry.storeMask != record.storeMask ||
-                entry.rowCount != record.positions.size() ||
-                entry.rowBytes != static_cast<uint64_t>(record.wireRowBytes)) {
+        if (sizeOf(response->sub_responses()) != frame->subRequests.size()) {
+            protocolError(connection, "the reply answers a different number of sub-requests");
+            return;
+        }
+        for (size_t index = 0; index < frame->subRequests.size(); ++index) {
+            const wire::FeatureSubResponse& entry = *response->sub_responses()->Get(index);
+            const SubRequestRecord& record = frame->subRequests[index];
+            if (entry.sub_request_id() != record.subRequestId || entry.status() != 0 ||
+                entry.store_mask() != record.storeMask || entry.row_count() != record.positions.size() ||
+                entry.row_bytes() != static_cast<uint64_t>(record.wireRowBytes)) {
                 protocolError(connection,
                               "sub-response " + std::to_string(index) + " does not match its sub-request " +
                                   std::to_string(record.subRequestId));
                 return;
             }
         }
-        FetchState& fetch = *frame.fetch;
-        if (!fetch.finished) {
-            fetch.receivedRemoteBytes = true;
-            fetch.lastRemoteByteTime = SteadyClock::now();
+        FetchState& fetch = *frame->fetch;
+        connection.data.frames.erase(frameIt);
+        if (fetch.finished) {
+            return; // a fetch that already failed has its reply dropped; its outputs are gone
         }
-        connection.data.rowsPaddingBytes =
-            connection.data.responseHeader.payloadBytes - connection.data.subResponseTable.size() - rowsBytes;
-        connection.data.entryIndex = 0;
-        connection.data.rowOffset = 0;
-        readNextRows(connection);
-    }
-
-    // Reads the next whole-row chunk of the next sub-response with rows, or the padding when all rows are in.
-    void readNextRows(Connection& connection) {
-        const FrameRecord& frame = *connection.data.currentFrame;
-        while (connection.data.entryIndex < frame.subRequests.size()) {
-            const SubRequestRecord& record = frame.subRequests[connection.data.entryIndex];
-            if (record.wireRowBytes != 0 && connection.data.rowOffset < record.positions.size()) {
-                break;
-            }
-            ++connection.data.entryIndex;
-            connection.data.rowOffset = 0;
-        }
-        if (connection.data.entryIndex == frame.subRequests.size()) {
-            readPadding(connection);
-            return;
-        }
-        const SubRequestRecord& record = frame.subRequests[connection.data.entryIndex];
-        const auto rowBytes = static_cast<uint64_t>(record.wireRowBytes);
-        const uint64_t chunkRows = std::max<uint64_t>(1, _config.receiveChunkBytes / rowBytes);
-        const uint64_t rows = std::min<uint64_t>(record.positions.size() - connection.data.rowOffset, chunkRows);
-        ensureBounce(connection, std::max(_config.receiveChunkBytes, rowBytes));
-        readExactly(connection, connection.data.bounce.get(), rows * rowBytes, [this, &connection, rows] {
-            onRowsChunk(connection, rows);
-        });
-    }
-
-    static void ensureBounce(Connection& connection, uint64_t capacity) {
-        if (connection.data.bounceCapacity < capacity) {
-            connection.data.bounce = std::make_unique<uint8_t[]>(capacity);
-            connection.data.bounceCapacity = capacity;
-        }
-    }
-
-    void onRowsChunk(Connection& connection, uint64_t rows) {
-        const FrameRecord& frame = *connection.data.currentFrame;
-        FetchState& fetch = *frame.fetch;
-        if (!fetch.finished) {
-            // A fetch that is already failed has its rows read and dropped; it is never written to.
-            if (!copyRows(connection, frame, fetch, rows)) {
+        fetch.replyBytes += static_cast<double>(connection.frameBytes);
+        fetch.receivedRemoteBytes = true;
+        fetch.lastRemoteByteTime = SteadyClock::now();
+        for (size_t index = 0; index < frame->subRequests.size(); ++index) {
+            const flatbuffers::Vector<uint8_t>* rows = response->sub_responses()->Get(index)->rows();
+            // Zero-width rows have nothing to copy (and their outputs may have no memory).
+            const bool hasBytes = rows != nullptr && rows->size() > 0;
+            if (hasBytes && !copyRows(connection, frame->subRequests[index], fetch, rows->data())) {
                 return;
             }
-            fetch.lastRemoteByteTime = SteadyClock::now();
         }
-        connection.data.rowOffset += rows;
-        readNextRows(connection);
+        const auto pendingIt = fetch.pendingFramesByPartition.find(frame->partitionIndex);
+        if (pendingIt != fetch.pendingFramesByPartition.end() && --pendingIt->second == 0) {
+            fetch.pendingFramesByPartition.erase(pendingIt);
+        }
+        if (--fetch.pendingFrames == 0) {
+            completeFetch(frame->fetch, buildCompletion(fetch));
+        }
     }
 
-    // Copies `rows` rows of the bounce buffer, starting at the current row of the current sub-response, to the stores'
-    // outputs at the rows' input positions. Every position was checked against the output when the frame was planned
-    // (routeGatherAndPlan: positions come from routeByPartition, in [0, idCount)); it is checked again here, so that
-    // no write can leave an output, and the strides were set from the stores' row widths, whose sum is the validated
-    // wire row width of the reply.
-    bool copyRows(Connection& connection, const FrameRecord& frame, FetchState& fetch, uint64_t rows) {
-        const SubRequestRecord& record = frame.subRequests[connection.data.entryIndex];
+    // Copies the rows of one sub-response (record.positions.size() rows of record.wireRowBytes bytes, checked against
+    // the reply) to the stores' outputs at the rows' input positions. Every position was checked against the output
+    // when the frame was planned (routeGatherAndPlan: positions come from routeByPartition, in [0, idCount)); it is
+    // checked again here, so that no write can leave an output, and the strides were set from the stores' row widths,
+    // whose sum is the validated wire row width of the reply.
+    bool copyRows(Connection& connection, const SubRequestRecord& record, FetchState& fetch, const uint8_t* source) {
         const ItemState& item = fetch.items[static_cast<size_t>(record.itemIndex)];
         struct Piece {
             uint8_t* output;
@@ -703,7 +625,9 @@ private:
                 continue;
             }
             const auto stride = static_cast<uint64_t>(item.rowStrideBytes[slot]);
-            pieces[pieceCount++] = Piece{item.outputData[slot], stride, wireOffset};
+            if (stride > 0) { // a zero-width store has nothing to copy and its output may have no memory
+                pieces[pieceCount++] = Piece{item.outputData[slot], stride, wireOffset};
+            }
             wireOffset += stride;
         }
         if (wireOffset != static_cast<uint64_t>(record.wireRowBytes)) {
@@ -711,10 +635,9 @@ private:
             return false;
         }
         const auto idCount = static_cast<uint64_t>(item.idCount);
-        const uint8_t* source = connection.data.bounce.get();
         const auto start = SteadyClock::now();
-        for (uint64_t row = 0; row < rows; ++row) {
-            const int64_t position = record.positions[connection.data.rowOffset + row];
+        for (size_t row = 0; row < record.positions.size(); ++row) {
+            const int64_t position = record.positions[row];
             if (position < 0 || static_cast<uint64_t>(position) >= idCount) {
                 protocolError(connection, "internal error: an output row is out of range");
                 return false;
@@ -730,44 +653,6 @@ private:
         return true;
     }
 
-    void readPadding(Connection& connection) {
-        const uint64_t paddingBytes = connection.data.rowsPaddingBytes;
-        if (paddingBytes == 0) {
-            finishFrame(connection);
-            return;
-        }
-        readExactly(connection, connection.data.paddingBytes.data(), paddingBytes, [this, &connection, paddingBytes] {
-            for (uint64_t index = 0; index < paddingBytes; ++index) {
-                if (connection.data.paddingBytes[index] != 0) {
-                    protocolError(connection, "alignment padding is not zero");
-                    return;
-                }
-            }
-            finishFrame(connection);
-        });
-    }
-
-    void finishFrame(Connection& connection) {
-        const std::shared_ptr<FrameRecord> frame = std::move(connection.data.currentFrame);
-        connection.data.currentFrame.reset();
-        connection.data.frames.erase(frame->requestId);
-        if (connection.data.bounceCapacity > _config.receiveChunkBytes) {
-            connection.data.bounce.reset(); // a row wider than the chunk size grew it; do not keep that
-            connection.data.bounceCapacity = 0;
-        }
-        const std::shared_ptr<FetchState>& fetch = frame->fetch;
-        if (!fetch->finished) {
-            const auto pendingIt = fetch->pendingFramesByPartition.find(frame->partitionIndex);
-            if (pendingIt != fetch->pendingFramesByPartition.end() && --pendingIt->second == 0) {
-                fetch->pendingFramesByPartition.erase(pendingIt);
-            }
-            if (--fetch->pendingFrames == 0) {
-                completeFetch(fetch, buildCompletion(*fetch));
-            }
-        }
-        readHeader(connection);
-    }
-
     // ---- Failure ----------------------------------------------------------------------------------------------
 
     void onPeerFailed(Peer& peer, const std::string& reason) override {
@@ -778,7 +663,6 @@ private:
             }
             connection->data.frames.clear();
             connection->data.awaitingReady.clear();
-            connection->data.currentFrame.reset();
         }
         for (const std::shared_ptr<FetchState>& fetch : affected) {
             failFetch(fetch, describeFailure(*fetch, {peer.address.partitionIndex}, reason));
