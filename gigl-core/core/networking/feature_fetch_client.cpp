@@ -139,6 +139,13 @@ std::vector<ValidatedFeatureType> validatedTypesOf(const FeatureFetchClientConfi
     return validateFeatureTypes(servedTypesOf(config.featureTypes));
 }
 
+// The format cannot carry a frame above kMaxFrameBytes, so a larger limit means kMaxFrameBytes (the base and the
+// server clamp the same way).
+FeatureFetchClientConfig clampedFrameLimit(FeatureFetchClientConfig config) {
+    config.maxFrameBytes = std::min(config.maxFrameBytes, kMaxFrameBytes);
+    return config;
+}
+
 FetchClientBaseConfig baseConfigOf(const FeatureFetchClientConfig& config,
                                    const std::vector<ValidatedFeatureType>& validatedTypes) {
     FetchClientBaseConfig base;
@@ -200,7 +207,7 @@ public:
 private:
     Impl(std::vector<ValidatedFeatureType> validatedTypes, FeatureFetchClientConfig config)
         : FetchClientBase(baseConfigOf(config, validatedTypes)),
-          _config(std::move(config)),
+          _config(clampedFrameLimit(std::move(config))),
           _validatedTypes(std::move(validatedTypes)) {
         startIoThread(); // last: nothing after this may throw
     }

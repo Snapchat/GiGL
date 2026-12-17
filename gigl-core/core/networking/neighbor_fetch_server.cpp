@@ -659,9 +659,9 @@ private:
             return;
         }
         _kind = isFeatureHello ? ConnectionKind::Feature : ConnectionKind::Neighbor;
-        enqueueFrame(encodeHelloAck(
-            frame.request_id(),
-            HelloAckMessage{static_cast<uint32_t>(_core.config.partitionIndex), _core.config.maxFrameBytes}));
+        enqueueFrame(encodeHelloAck(frame.request_id(),
+                                    HelloAckMessage{static_cast<uint32_t>(_core.config.partitionIndex),
+                                                    std::min(_core.config.maxFrameBytes, kMaxFrameBytes)}));
     }
 
     void handleNeighborRequest(const wire::Frame& frame) {
