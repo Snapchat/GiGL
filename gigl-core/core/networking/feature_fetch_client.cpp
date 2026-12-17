@@ -589,7 +589,9 @@ private:
         fetch.lastRemoteByteTime = SteadyClock::now();
         for (size_t index = 0; index < frame->subRequests.size(); ++index) {
             const flatbuffers::Vector<uint8_t>* rows = response->sub_responses()->Get(index)->rows();
-            if (rows != nullptr && !copyRows(connection, frame->subRequests[index], fetch, rows->data())) {
+            // Zero-width rows have nothing to copy (and their outputs may have no memory).
+            const bool hasBytes = rows != nullptr && rows->size() > 0;
+            if (hasBytes && !copyRows(connection, frame->subRequests[index], fetch, rows->data())) {
                 return;
             }
         }
@@ -623,7 +625,9 @@ private:
                 continue;
             }
             const auto stride = static_cast<uint64_t>(item.rowStrideBytes[slot]);
-            pieces[pieceCount++] = Piece{item.outputData[slot], stride, wireOffset};
+            if (stride > 0) { // a zero-width store has nothing to copy and its output may have no memory
+                pieces[pieceCount++] = Piece{item.outputData[slot], stride, wireOffset};
+            }
             wireOffset += stride;
         }
         if (wireOffset != static_cast<uint64_t>(record.wireRowBytes)) {
