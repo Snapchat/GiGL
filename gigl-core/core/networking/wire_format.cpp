@@ -37,6 +37,14 @@ uint64_t saturatingMultiply(uint64_t left, uint64_t right) {
     return __builtin_mul_overflow(left, right, &product) ? UINT64_MAX : product;
 }
 
+// FlatBuffers 2.0.8's Verifier checks the alignment of a vector's 4-byte length, not of its 8-byte elements, so a
+// hostile frame can place an int64 vector at 4 mod 8. Reading it in place would be undefined behavior. An empty
+// vector has nothing to read (and the builder itself may leave it at 4 mod 8).
+bool isAligned(const flatbuffers::Vector<int64_t>* vector) {
+    return vector == nullptr || vector->size() == 0 ||
+           reinterpret_cast<uintptr_t>(vector->data()) % alignof(int64_t) == 0;
+}
+
 flatbuffers::Offset<flatbuffers::Vector<int64_t>> createIds(flatbuffers::FlatBufferBuilder& builder,
                                                             const std::vector<int64_t>& ids) {
     return builder.CreateVector(ids.data(), ids.size());
@@ -206,6 +214,9 @@ DecodeResult checkNeighborRequest(const wire::NeighborRequest& request) {
         if (subRequest == nullptr) {
             return protocolError("a neighbor request has an absent sub-request");
         }
+        if (!isAligned(subRequest->ids())) {
+            return protocolError("a misaligned id vector");
+        }
     }
     return ok();
 }
@@ -217,6 +228,10 @@ DecodeResult checkNeighborResponse(const wire::NeighborResponse& response) {
     for (const wire::NeighborSubResponse* subResponse : *response.sub_responses()) {
         if (subResponse == nullptr) {
             return protocolError("a neighbor response has an absent sub-response");
+        }
+        if (!isAligned(subResponse->counts()) || !isAligned(subResponse->neighbors()) ||
+            !isAligned(subResponse->edge_ids())) {
+            return protocolError("a misaligned int64 vector");
         }
         const size_t neighborCount = sizeOf(subResponse->neighbors());
         const size_t edgeIdCount = sizeOf(subResponse->edge_ids());
@@ -256,6 +271,9 @@ DecodeResult checkFeatureRequest(const wire::FeatureRequest& request) {
     for (const wire::FeatureSubRequest* subRequest : *request.sub_requests()) {
         if (subRequest == nullptr) {
             return protocolError("a feature request has an absent sub-request");
+        }
+        if (!isAligned(subRequest->ids())) {
+            return protocolError("a misaligned id vector");
         }
         if (!isValidFeatureStoreMask(subRequest->store_mask())) {
             return protocolError("a feature sub-request has an invalid store mask");

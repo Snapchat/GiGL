@@ -141,7 +141,8 @@ DecodeResult decodeFramePrefix(const uint8_t* prefix, uint64_t maxFrameBytes, ui
 // nullptr with `error` set. A frame whose body is absent or of an unknown type is rejected.
 const wire::Frame* verifyFrame(const uint8_t* frame, size_t frameBytes, std::string& error);
 
-// Semantic checks of a verified body.
+// Semantic checks of a verified body. Each also rejects an int64 vector that is not 8-byte aligned, which the
+// FlatBuffers 2.0.8 Verifier lets through; callers must run the check before reading any int64 vector.
 // Every sub-request is present.
 DecodeResult checkNeighborRequest(const wire::NeighborRequest& request);
 // Counts are non-negative and sum to the neighbors; edge ids are present exactly when with_edge_ids, one per neighbor;
