@@ -185,7 +185,9 @@ class CompressLosslessColumnsTest(TestCase):
         with self.assertRaises(ValueError):
             _compress(
                 features[:, 1:],
-                FeatureCodec(("int8",)).encode(features[:, :1]),
+                torch.zeros(
+                    _NUM_ROWS, FeatureCodec(("int8",)).row_bytes, dtype=torch.uint8
+                ),
                 existing,
             )
         quantized_metadata = FeatureQuantizationMetadata(
@@ -289,6 +291,53 @@ class CompressLoadedFeaturesAcrossRanksTest(TestCase):
         self.assertEqual(packed0, (_NUM_ROWS, metadata0.packed_feature_dim))
         self.assertIsNone(raw1)
         self.assertEqual(packed1, (0, metadata0.packed_feature_dim))
+
+
+class CompressLoadedFeaturesScanErrorTest(TestCase):
+    def test_a_scan_error_on_another_rank_raises_on_this_rank_after_the_gather(
+        self,
+    ) -> None:
+        features = _features(5, {i: (0, 100) for i in range(5)})
+
+        def gather_with_a_failed_peer(local_payload: object) -> dict[str, object]:
+            return {"rank_0": local_payload, "rank_1": ({}, "user: bad layout")}
+
+        with mock.patch.dict(os.environ, {FEATURE_COMPRESSION_ENV: "on"}):
+            with mock.patch(
+                "gigl.common.utils.feature_quantization.lossless_compression.all_gather",
+                side_effect=gather_with_a_failed_peer,
+            ) as mock_all_gather:
+                with self.assertRaises(ValueError):
+                    compress_loaded_features(
+                        features=features,
+                        quantized_features=None,
+                        metadata=None,
+                        is_homogeneous=True,
+                        default_key=DEFAULT_HOMOGENEOUS_NODE_TYPE,
+                    )
+
+        mock_all_gather.assert_called_once()
+
+    def test_a_local_scan_error_still_joins_the_gather_before_it_raises(
+        self,
+    ) -> None:
+        features = _features(5, {i: (0, 100) for i in range(5)}).double()
+
+        with mock.patch.dict(os.environ, {FEATURE_COMPRESSION_ENV: "on"}):
+            with mock.patch(
+                "gigl.common.utils.feature_quantization.lossless_compression.all_gather",
+                side_effect=lambda local_payload: {"rank_0": local_payload},
+            ) as mock_all_gather:
+                with self.assertRaises(ValueError):
+                    compress_loaded_features(
+                        features=features,
+                        quantized_features=None,
+                        metadata=None,
+                        is_homogeneous=True,
+                        default_key=DEFAULT_HOMOGENEOUS_NODE_TYPE,
+                    )
+
+        mock_all_gather.assert_called_once()
 
 
 class FeatureQuantizationMetadataLayoutTest(TestCase):

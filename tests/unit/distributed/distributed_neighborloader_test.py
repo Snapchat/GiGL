@@ -3,6 +3,7 @@ from collections.abc import Mapping, MutableMapping
 import torch
 import torch.multiprocessing as mp
 from absl.testing import absltest
+from gigl_core import lossless_codec as native_lossless_codec
 from graphlearn_torch.distributed import shutdown_rpc
 from graphlearn_torch.utils import reverse_edge_type
 from parameterized import param, parameterized
@@ -831,13 +832,22 @@ class DistributedNeighborLoaderTest(TestCase):
         # The two-bit region (codes [0, 3] and [2, 1], see the test above) is padded to the
         # start of the lossless region, which holds the id columns as narrow integers.
         quantized_region = torch.tensor([[48], [144]], dtype=torch.uint8)
+        lossless_packed = torch.empty(
+            lossless_columns.shape[0], lossless_codec.row_bytes, dtype=torch.uint8
+        )
+        native_lossless_codec.encode(
+            lossless_columns,
+            lossless_packed,
+            0,
+            lossless_codec.native_encoding_groups(range(lossless_codec.num_columns)),
+        )
         packed = torch.cat(
             [
                 torch.nn.functional.pad(
                     quantized_region,
                     (0, metadata.lossless_byte_offset - quantized_region.shape[1]),
                 ),
-                lossless_codec.encode(lossless_columns),
+                lossless_packed,
             ],
             dim=1,
         )
