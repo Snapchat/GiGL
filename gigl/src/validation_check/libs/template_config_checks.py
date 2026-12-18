@@ -94,6 +94,21 @@ def check_data_preprocessor_output_format_supported_by_backend(
         )
 
 
+def check_data_preprocessor_hashed_node_enumeration_flag_valid(
+    gbml_config_wrapper: GbmlConfigPbWrapper,
+) -> None:
+    """
+    Check that the ``data_preprocessor_hashed_node_enumeration`` feature flag, when set, is a boolean spelling that ``str_to_bool`` accepts (for example ``true`` or ``false``).
+
+    Args:
+        gbml_config_wrapper: The task config to check.
+
+    Raises:
+        ValueError: If ``str_to_bool`` rejects the value of the flag.
+    """
+    gbml_config_wrapper.should_use_hashed_node_enumeration
+
+
 def check_if_runtime_args_all_str(args_name: str, runtime_args: dict[str, Any]) -> None:
     """
     Check if all values of the given runtime arguements are string.

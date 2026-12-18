@@ -8,6 +8,7 @@ from gigl.common import LocalUri
 from gigl.common.utils.proto_utils import ProtoUtils
 from gigl.src.common.types.pb_wrappers.gbml_config import GbmlConfigPbWrapper
 from gigl.src.validation_check.libs.template_config_checks import (
+    check_data_preprocessor_hashed_node_enumeration_flag_valid,
     check_data_preprocessor_output_format_supported_by_backend,
     check_if_preprocessed_metadata_valid,
 )
@@ -30,6 +31,33 @@ def _create_gbml_config(
     return GbmlConfigPbWrapper(
         gbml_config_pb=gbml_config_pb2.GbmlConfig(feature_flags=feature_flags)
     )
+
+
+class DataPreprocessorHashedNodeEnumerationFlagCheckTest(TestCase):
+    def test_accepts_absent_true_and_false(self) -> None:
+        for flags in [
+            {},
+            {"data_preprocessor_hashed_node_enumeration": "true"},
+            {"data_preprocessor_hashed_node_enumeration": "false"},
+        ]:
+            with self.subTest(flags=flags):
+                check_data_preprocessor_hashed_node_enumeration_flag_valid(
+                    gbml_config_wrapper=GbmlConfigPbWrapper(
+                        gbml_config_pb=gbml_config_pb2.GbmlConfig(feature_flags=flags)
+                    )
+                )
+
+    def test_rejects_invalid_value(self) -> None:
+        with self.assertRaises(ValueError):
+            check_data_preprocessor_hashed_node_enumeration_flag_valid(
+                gbml_config_wrapper=GbmlConfigPbWrapper(
+                    gbml_config_pb=gbml_config_pb2.GbmlConfig(
+                        feature_flags={
+                            "data_preprocessor_hashed_node_enumeration": "maybe"
+                        }
+                    )
+                )
+            )
 
 
 class DataPreprocessorOutputFormatCheckTest(TestCase):
