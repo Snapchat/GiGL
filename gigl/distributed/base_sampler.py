@@ -320,6 +320,9 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         ride in the same request as the node features. The lookups are stored in GLT's ``dist_node_feature`` and
         ``dist_edge_feature`` attributes.
 
+        With ``collect_features`` and a dataset that has cached node features, the node lookup serves the remote ids
+        among them from those rows instead of asking their owners.
+
         GLT's constructor runs as :meth:`_init_glt_sampler`, a copy that builds ``self.sampler`` as a
         ``_GlobalIdNeighborSampler``.
 
@@ -362,6 +365,14 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                 self.device,
                 node_labels=data.node_labels,
             )
+        # Without collect_features the fused row holds labels only and does not match the cached rows.
+        if (
+            collect_features
+            and data is not None
+            and self.dist_node_feature is not None
+            and data.cached_node_features is not None
+        ):
+            self.dist_node_feature.attach_cached_rows(data.cached_node_features)
         if collect_features and data is not None:
             if self.with_edge:
                 self.dist_edge_feature = build_fused_dist_feature(

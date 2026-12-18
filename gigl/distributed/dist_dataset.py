@@ -16,6 +16,7 @@ from graphlearn_torch.utils import id2idx
 from gigl.common.logger import Logger
 from gigl.distributed.constants import resolve_rank_local_csr_rows
 from gigl.distributed.utils.degree import compute_and_broadcast_degree_tensor
+from gigl.distributed.utils.fused_feature import CachedFeatureRows
 from gigl.distributed.utils.partition_book import get_ids_on_rank, get_total_ids
 from gigl.src.common.types.graph_data import (  # TODO (mkolodner-sc): Change to use torch_geometric.typing
     EdgeType,
@@ -132,6 +133,9 @@ class DistDataset(glt.distributed.DistDataset):
         edge_weights: Optional[
             Union[torch.Tensor, dict[EdgeType, torch.Tensor]]
         ] = None,
+        cached_node_features: Optional[
+            Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]
+        ] = None,
     ) -> None:
         """
         Initializes the fields of the DistDataset class. This function is called upon each serialization of the DistDataset instance.
@@ -164,6 +168,9 @@ class DistDataset(glt.distributed.DistDataset):
                 labels to materialize per anchor node for ABLP label fetching.
             edge_weights: Per-edge sampling weights for this rank's partition.
                 Automatically set during ``build()``; do not pass this manually. (default: ``None``)
+            cached_node_features: Node feature rows that this machine keeps a copy of though other machines own
+                them, shaped like the node features. Set by ``build_dataset`` from ``num_cached_node_feature_rows``.
+                Carried by the IPC handle in shared memory. (default: ``None``)
         """
         self._rank: int = rank
         self._world_size: int = world_size
@@ -211,6 +218,9 @@ class DistDataset(glt.distributed.DistDataset):
         self._edge_weights: Optional[
             Union[torch.Tensor, dict[EdgeType, torch.Tensor]]
         ] = edge_weights
+        self._cached_node_features: Optional[
+            Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]
+        ] = cached_node_features
 
     # TODO (mkolodner-sc): Modify so that we don't need to rely on GLT's base variable naming (i.e. partition_idx, num_partitions) in favor of more clear
     # naming (i.e. rank, world_size).
@@ -455,6 +465,26 @@ class DistDataset(glt.distributed.DistDataset):
         can index into weights by edge ID without going through the C++ layer.
         """
         return self._edge_weights
+
+    @property
+    def cached_node_features(
+        self,
+    ) -> Optional[Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]]:
+        """Node feature rows kept on this machine though other machines own them, or ``None``.
+
+        Shaped like the node features: one ``CachedFeatureRows`` for homogeneous data, or one per node type.
+        The tensors live in shared memory, so every process that receives the dataset maps the same pages.
+        """
+        return self._cached_node_features
+
+    @cached_node_features.setter
+    def cached_node_features(
+        self,
+        new_cached_node_features: Optional[
+            Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]
+        ],
+    ) -> None:
+        self._cached_node_features = new_cached_node_features
 
     @property
     def max_labels_per_anchor_node(self) -> Optional[int]:
@@ -1312,6 +1342,7 @@ class DistDataset(glt.distributed.DistDataset):
         Optional[Union[torch.Tensor, dict[NodeType, torch.Tensor]]],
         Optional[int],
         Optional[Union[torch.Tensor, dict[EdgeType, torch.Tensor]]],
+        Optional[Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]],
     ]:
         """
         Serializes the member variables of the DistDatasetClass
@@ -1340,6 +1371,7 @@ class DistDataset(glt.distributed.DistDataset):
             Optional[Union[torch.Tensor, dict[NodeType, torch.Tensor]]]: Degree tensors
             Optional[int]: Optional per-anchor label cap for ABLP label fetching
             Optional[Union[torch.Tensor, dict[EdgeType, torch.Tensor]]]: Per-edge sampling weights for this rank's partition
+            Optional[Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]]: Cached node feature rows
         """
         # TODO (mkolodner-sc): Investigate moving share_memory calls to the build() function
 
@@ -1375,6 +1407,7 @@ class DistDataset(glt.distributed.DistDataset):
             self._degree_tensor,  # Additional field unique to DistDataset class
             self._max_labels_per_anchor_node,  # Additional field unique to DistDataset class
             self._edge_weights,  # Additional field unique to DistDataset class
+            self._cached_node_features,  # Additional field unique to DistDataset class
         )
         return ipc_handle
 
@@ -1712,6 +1745,9 @@ def _rebuild_distributed_dataset(
         Optional[Union[torch.Tensor, dict[NodeType, torch.Tensor]]],  # Degree tensors
         Optional[int],  # Optional per-anchor label cap for ABLP label fetching
         Optional[Union[torch.Tensor, dict[EdgeType, torch.Tensor]]],  # edge_weights
+        Optional[
+            Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]
+        ],  # Cached node feature rows
     ],
 ):
     dataset = DistDataset.from_ipc_handle(ipc_handle)

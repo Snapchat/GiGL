@@ -39,11 +39,12 @@ from gigl.distributed.utils import (
     get_internal_ip_from_master_node,
     get_process_group_name,
 )
+from gigl.distributed.utils.feature_cache import build_cached_node_features
 from gigl.distributed.utils.rpc_init import init_rpc_from_env
 from gigl.distributed.utils.serialized_graph_metadata_translator import (
     convert_pb_to_serialized_graph_metadata,
 )
-from gigl.src.common.types.graph_data import EdgeType
+from gigl.src.common.types.graph_data import EdgeType, NodeType
 from gigl.src.common.types.pb_wrappers.gbml_config import GbmlConfigPbWrapper
 from gigl.src.common.types.pb_wrappers.task_metadata import TaskMetadataType
 from gigl.utils.data_splitters import (
@@ -368,6 +369,7 @@ def _build_dataset_process(
     weight_edge_feat_name: Optional[Union[str, dict[EdgeType, str]]] = None,
     retain_edge_ids: bool = False,
     process_group_timeout: Optional[datetime.timedelta] = None,
+    num_cached_node_feature_rows: Optional[Union[int, dict[NodeType, int]]] = None,
 ) -> None:
     """
     This function is spawned by a single process per machine and is responsible for:
@@ -407,7 +409,9 @@ def _build_dataset_process(
         _ssl_positive_label_percentage (Optional[float]): Percentage of edges to select as self-supervised labels. Must be None if supervised edge labels are provided in advance.
             Slotted for refactor once this functionality is available in the transductive `splitter` directly
         process_group_timeout (Optional[datetime.timedelta]): Timeout for the gloo process group the distributed
-            splitter uses. ``None`` keeps torch's default.
+            splitter and the cached node features use. ``None`` keeps torch's default.
+        num_cached_node_feature_rows (Optional[Union[int, dict[NodeType, int]]]): Nodes whose feature rows every
+            machine keeps a copy of; see ``build_dataset``. ``None`` caches nothing.
     """
 
     # Sets up the worker group and rpc connection. We need to ensure we cleanup by calling shutdown_rpc() after we no longer need the rpc connection.
@@ -433,8 +437,11 @@ def _build_dataset_process(
 
     # TODO (mkolodner-sc): Address this code smell to better determine whether we have a distributed splitter without referencing
     # the protocol derivatives directly.
-    if isinstance(splitter, DistNodeAnchorLinkSplitter) or isinstance(
-        splitter, DistNodeSplitter
+    # The cached node features need the group too.
+    if (
+        isinstance(splitter, DistNodeAnchorLinkSplitter)
+        or isinstance(splitter, DistNodeSplitter)
+        or num_cached_node_feature_rows is not None
     ):
         should_teardown_process_group = True
         torch.distributed.init_process_group(
@@ -458,6 +465,11 @@ def _build_dataset_process(
         retain_edge_ids=retain_edge_ids,
     )
 
+    if num_cached_node_feature_rows is not None:
+        output_dataset.cached_node_features = build_cached_node_features(
+            output_dataset, num_cached_node_feature_rows
+        )
+
     output_dict["dataset"] = output_dataset
 
     # We add a barrier here so that all processes end and exit this function at the same time. Without this, we may have some machines call shutdown_rpc() while other
@@ -466,6 +478,41 @@ def _build_dataset_process(
     shutdown_rpc()
     if should_teardown_process_group and torch.distributed.is_initialized():
         torch.distributed.destroy_process_group()
+
+
+def _check_num_cached_node_feature_rows(
+    serialized_graph_metadata: SerializedGraphMetadata,
+    num_rows: Union[int, dict[NodeType, int]],
+) -> None:
+    """Raises ``ValueError`` before the build if ``num_rows`` does not fit the node types of the dataset."""
+    node_infos = serialized_graph_metadata.node_entity_info
+    requested: dict[str, tuple[int, SerializedTFRecordInfo]] = {}
+    if isinstance(node_infos, SerializedTFRecordInfo):
+        if not isinstance(num_rows, int):
+            raise ValueError(
+                "num_cached_node_feature_rows must be an int for a homogeneous dataset."
+            )
+        requested["homogeneous"] = (num_rows, node_infos)
+    else:
+        if not isinstance(num_rows, dict):
+            raise ValueError(
+                "num_cached_node_feature_rows must be a dict of node type to count for a heterogeneous dataset."
+            )
+        for node_type, count in num_rows.items():
+            if node_type not in node_infos:
+                raise ValueError(
+                    f"num_cached_node_feature_rows names {node_type}, which is not a node type of the dataset."
+                )
+            requested[node_type] = (count, node_infos[node_type])
+    for name, (count, info) in requested.items():
+        if count < 1 and count != -1:
+            raise ValueError(
+                f"num_cached_node_feature_rows for {name} must be at least 1, or -1 for every node, got {count}."
+            )
+        if not info.feature_keys and not info.packed_feature_key:
+            raise ValueError(
+                f"num_cached_node_feature_rows names {name}, which has no node features."
+            )
 
 
 def build_dataset(
@@ -485,6 +532,7 @@ def build_dataset(
     retain_edge_ids: bool = False,
     excluded_edge_types: Optional[Sequence[EdgeType]] = None,
     process_group_timeout: Optional[datetime.timedelta] = None,
+    num_cached_node_feature_rows: Optional[Union[int, dict[NodeType, int]]] = None,
 ) -> DistDataset:
     """
     Launches a spawned process for building and returning a DistDataset instance provided some
@@ -548,6 +596,26 @@ def build_dataset(
             A process group the caller already initialized keeps its own timeout.
 
             RPC timeouts, such as those of the partitioner, are unaffected.
+        num_cached_node_feature_rows (Optional[Union[int, dict[NodeType, int]]]): How many nodes, per node
+            type, every machine keeps a copy of the feature rows of: an int for a homogeneous dataset, or a
+            dict of node type to count. A count of -1 keeps every node of the type. The kept nodes are
+            those that the most stored edges pull in as a sampled neighbor (ties go to the lower node id),
+            which other machines' batches ask for most often; samplers built with node features then read
+            these rows from local memory instead of asking their owners. Batches are unchanged.
+
+            Cache the nodes that batches traverse most often. Cached rows lower the load on the machines
+            that serve features, which raises the throughput of the cluster. We recommend the cache for a
+            node type with few nodes, which batches visit often, so that -1 fits; or for a node type with a
+            small set of very hot nodes, with a count that covers them. The build log gives, per type, the
+            neighbor counts of the kept nodes and the share of edges that they cover.
+
+            Costs, per machine, up to ``count x (8 + bytes per served row)`` of shared memory (spilled to
+            disk if memory is short); a machine does not keep its own rows. While the nodes are chosen, it
+            costs about 24 bytes per node of the type. With -1 the cache holds the rows of every other
+            machine, so use it only for node types that fit in memory on each machine.
+
+            A failure on one machine stops the others at ``process_group_timeout``. ``None`` (the default)
+            caches nothing.
 
     Node and edge feature columns are losslessly compressed unless the ``GIGL_FEATURE_COMPRESSION`` environment variable is
     ``off`` (case-insensitive). ``on`` compresses: every column that is integral on all ranks (for example
@@ -564,7 +632,9 @@ def build_dataset(
 
     Raises:
         ValueError: If ``excluded_edge_types`` is set on a homogeneous graph, names an edge type that is
-            not in the graph or a supervision or label edge type, or would exclude every edge type.
+            not in the graph or a supervision or label edge type, or would exclude every edge type; or if
+            ``num_cached_node_feature_rows`` names a node type without node features, has a count below 1,
+            or does not match the shape of the dataset.
     """
     serialized_graph_metadata, weight_edge_feat_name = _exclude_edge_types(
         serialized_graph_metadata=serialized_graph_metadata,
@@ -589,6 +659,11 @@ def build_dataset(
     ):
         raise ValueError(
             f"process_group_timeout must be positive, got {process_group_timeout}"
+        )
+
+    if num_cached_node_feature_rows is not None:
+        _check_num_cached_node_feature_rows(
+            serialized_graph_metadata, num_cached_node_feature_rows
         )
 
     if splitter is not None:
@@ -675,6 +750,7 @@ def build_dataset(
             weight_edge_feat_name,
             retain_edge_ids,
             process_group_timeout,
+            num_cached_node_feature_rows,
         ),
     )
 

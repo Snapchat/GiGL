@@ -5,7 +5,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from absl.testing import absltest
-from graphlearn_torch.data import Topology
+from graphlearn_torch.data import Graph, Topology
 from parameterized import param, parameterized
 
 from gigl.distributed.utils.degree import (
@@ -16,6 +16,7 @@ from gigl.distributed.utils.degree import (
     _get_degree_reduce_context,
     _pad_to_size,
     compute_and_broadcast_degree_tensor,
+    compute_global_neighbor_occurrences,
 )
 from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
 from gigl.utils.csr import CompactTopology
@@ -754,6 +755,100 @@ class TestHelperFunctions(TestCase):
         result = _compute_degrees_from_topology(topology)
         self.assert_tensor_equality(result, expected)
         self.assertEqual(result.numel(), 0)
+
+
+USER_FOLLOWS_USER: EdgeType = EdgeType(USER, Relation("follows"), USER)
+USER_TO_STORY_POSITIVE_LABEL: EdgeType = EdgeType(
+    USER, Relation("to_gigl_positive"), STORY
+)
+# Users 0-5 and stories 0-3. User 5 and story 3 each appear only as a far end.
+_IN_DEGREE_EDGE_INDICES: dict[EdgeType, torch.Tensor] = {
+    USER_TO_STORY: torch.tensor([[0, 1, 2, 3, 4, 0, 1, 2], [0, 0, 0, 1, 2, 2, 3, 0]]),
+    STORY_TO_USER: torch.tensor([[0, 1, 2, 3, 1, 0], [5, 5, 1, 1, 0, 0]]),
+    USER_FOLLOWS_USER: torch.tensor([[0, 1, 2, 3, 4], [1, 1, 1, 0, 5]]),
+}
+_IN_DEGREE_NUM_NODES: dict[NodeType, int] = {USER: 6, STORY: 4}
+
+
+def _brute_force_in_degree(
+    edge_indices: dict[EdgeType, torch.Tensor],
+    node_type: NodeType,
+    num_nodes: int,
+    edge_dir: str,
+) -> torch.Tensor:
+    """Counts, one edge at a time, the edges whose far end in the sampling direction is each node of ``node_type``."""
+    expected = torch.zeros(num_nodes, dtype=torch.int32)
+    for edge_type, edge_index in edge_indices.items():
+        far_type = edge_type[0] if edge_dir == "in" else edge_type[-1]
+        if far_type != node_type:
+            continue
+        far_ids = edge_index[0] if edge_dir == "in" else edge_index[1]
+        for node in far_ids.tolist():
+            expected[node] += 1
+    return expected
+
+
+class TestGlobalInDegree(TestCase):
+    """The in-degree on one rank; the sum over ranks is ``_all_reduce_single_degree_tensor``, tested above."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        create_test_process_group()
+
+    def tearDown(self) -> None:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        super().tearDown()
+
+    @parameterized.expand([param("out"), param("in")])
+    def test_heterogeneous_in_degree_matches_brute_force(self, edge_dir):
+        edge_indices = dict(_IN_DEGREE_EDGE_INDICES)
+        # Label edges are not counted.
+        edge_indices[USER_TO_STORY_POSITIVE_LABEL] = torch.tensor([[0, 1], [3, 3]])
+        dataset = create_heterogeneous_dataset(
+            edge_indices=edge_indices, edge_dir=edge_dir
+        )
+        assert isinstance(dataset.graph, dict)
+        result = compute_global_neighbor_occurrences(
+            dataset.graph, edge_dir, _IN_DEGREE_NUM_NODES
+        )
+        self.assertEqual(set(result), {USER, STORY})
+        for node_type, num_nodes in _IN_DEGREE_NUM_NODES.items():
+            expected = _brute_force_in_degree(
+                _IN_DEGREE_EDGE_INDICES, node_type, num_nodes, edge_dir
+            )
+            self.assertEqual(result[node_type].dtype, torch.int32)
+            assert_tensor_equality(result[node_type], expected)
+
+    def test_only_requested_types_are_computed(self):
+        dataset = create_heterogeneous_dataset(edge_indices=_IN_DEGREE_EDGE_INDICES)
+        assert isinstance(dataset.graph, dict)
+        result = compute_global_neighbor_occurrences(dataset.graph, "out", {STORY: 4})
+        self.assertEqual(set(result), {STORY})
+
+    @parameterized.expand([param("out"), param("in")])
+    def test_homogeneous_in_degree_matches_brute_force(self, edge_dir):
+        edge_index = torch.tensor([[0, 1, 2, 3, 0, 4, 1], [1, 2, 1, 1, 3, 1, 0]])
+        dataset = create_homogeneous_dataset(edge_index=edge_index, edge_dir=edge_dir)
+        assert isinstance(dataset.graph, Graph)
+        result = compute_global_neighbor_occurrences(dataset.graph, edge_dir, 5)
+        # "out" counts the destinations of the edges, "in" their sources.
+        far_ids = edge_index[1 if edge_dir == "out" else 0]
+        expected = torch.bincount(far_ids, minlength=5).to(torch.int32)
+        assert_tensor_equality(result, expected)
+
+    def test_many_chunks_match_one_chunk(self):
+        dataset = create_heterogeneous_dataset(edge_indices=_IN_DEGREE_EDGE_INDICES)
+        assert isinstance(dataset.graph, dict)
+        one_chunk = compute_global_neighbor_occurrences(
+            dataset.graph, "out", _IN_DEGREE_NUM_NODES
+        )
+        with mock.patch("gigl.distributed.utils.degree._IN_DEGREE_CHUNK", 3):
+            many_chunks = compute_global_neighbor_occurrences(
+                dataset.graph, "out", _IN_DEGREE_NUM_NODES
+            )
+        for node_type, tensor in many_chunks.items():
+            assert_tensor_equality(tensor, one_chunk[node_type])
 
 
 if __name__ == "__main__":

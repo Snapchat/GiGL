@@ -34,9 +34,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   defaults to `false`, which keeps the sorted order of the original ids. Enumerated ids differ between the two orders:
   retrain models with one learned embedding per node (for example `LightGCN`) when you turn the flag on by
   @kmontemayor2-sc
+- Add `num_cached_node_feature_rows` to `build_dataset` and `build_storage_dataset` (an int for homogeneous data, or a
+  dict of node type to count), which makes every machine keep a copy of the feature rows of the most-sampled nodes that
+  other machines own, so samplers read them from local shared memory instead of requesting them from the machine that
+  owns them. Batches are identical with and without it; the rows are on `DistDataset.cached_node_features` by
+  @kmontemayor2-sc
 
 ### Changed
 
+- **Breaking:** the `should_run_glt_backend` feature flag defaults to `"True"`, so task configs that leave it unset run
+  the in-memory (GLT) trainer, inferencer and post-processing. Tabularized pipelines (Subgraph Sampler, Split Generator,
+  V1 trainer and inferencer) must set `should_run_glt_backend: "False"` explicitly by @kmontemayor2-sc
 - The CPU and CUDA images use jemalloc (`LD_PRELOAD` of the distro `libjemalloc2`, `MALLOC_CONF=background_thread:true`)
   instead of glibc malloc, so GLT sampler worker processes return freed memory to the OS rather than growing for the
   whole job. Set `LD_PRELOAD=` (empty) in the container environment to go back to glibc malloc. The Dataflow image is

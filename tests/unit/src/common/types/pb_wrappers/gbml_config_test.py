@@ -39,3 +39,14 @@ class ShouldUseHashedNodeEnumerationTest(TestCase):
                 )
                 with self.assertRaises(ValueError):
                     wrapper.should_use_hashed_node_enumeration
+
+
+class ShouldUseGltBackendTest(TestCase):
+    def test_defaults_to_on_when_flag_absent(self) -> None:
+        self.assertTrue(_wrapper_with_feature_flags({}).should_use_glt_backend)
+
+    def test_explicit_value_overrides_default(self) -> None:
+        for value, expected in [("True", True), ("False", False)]:
+            with self.subTest(value=value):
+                wrapper = _wrapper_with_feature_flags({"should_run_glt_backend": value})
+                self.assertEqual(wrapper.should_use_glt_backend, expected)
