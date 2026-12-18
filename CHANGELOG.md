@@ -37,6 +37,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **Breaking:** the `should_run_glt_backend` feature flag defaults to `"True"`, so task configs that leave it unset run
+  the in-memory (GLT) trainer, inferencer and post-processing. Tabularized pipelines (Subgraph Sampler, Split Generator,
+  V1 trainer and inferencer) must set `should_run_glt_backend: "False"` explicitly by @kmontemayor2-sc
 - The CPU and CUDA images use jemalloc (`LD_PRELOAD` of the distro `libjemalloc2`, `MALLOC_CONF=background_thread:true`)
   instead of glibc malloc, so GLT sampler worker processes return freed memory to the OS rather than growing for the
   whole job. Set `LD_PRELOAD=` (empty) in the container environment to go back to glibc malloc. The Dataflow image is

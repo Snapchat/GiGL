@@ -237,9 +237,12 @@ class DatasetAssetMocker:
         graph_metadata_pb = (
             self._mocked_dataset_info.graph_metadata_pb_wrapper.graph_metadata_pb
         )
+        # Mocked assets are tabularized (flattened graph metadata, split dataset metadata), which the config
+        # populator only fills in when the GLT backend is off.
         template_gbml_config_pb = gbml_config_pb2.GbmlConfig(
             task_metadata=task_metadata_pb,
             graph_metadata=graph_metadata_pb,
+            feature_flags={"should_run_glt_backend": "False"},
         )
 
         config_populator = ConfigPopulator()
