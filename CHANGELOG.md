@@ -34,6 +34,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   defaults to `false`, which keeps the sorted order of the original ids. Enumerated ids differ between the two orders:
   retrain models with one learned embedding per node (for example `LightGCN`) when you turn the flag on by
   @kmontemayor2-sc
+- Add `num_cached_node_feature_rows` to `build_dataset` and `build_storage_dataset` (an int for homogeneous data, or a
+  dict of node type to count), which makes every machine keep a copy of the feature rows of the most-sampled nodes that
+  other machines own, so samplers read them from local shared memory instead of requesting them from the machine that
+  owns them. Batches are identical with and without it; the rows are on `DistDataset.cached_node_features` by
+  @kmontemayor2-sc
 
 ### Changed
 

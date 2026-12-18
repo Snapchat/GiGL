@@ -1,11 +1,11 @@
 """Neighbor and anchor-based link prediction loaders on two ranks, each holding one partition of a real dataset.
 
-Each rank builds its partition, then iterates a ``DistNeighborLoader`` and a ``DistABLPLoader`` in turns, like a
+Each rank builds its partition with ``num_cached_node_feature_rows``, then iterates a ``DistNeighborLoader`` and a ``DistABLPLoader`` in turns, like a
 training script with a train and a validation loader.
 
 Every rank records a digest of each node's feature row in every batch.
-At the end, every node must have the same row on every rank and in every loader, whether it was read locally or from
-its owner over RPC.
+At the end, every node must have the same row on every rank and in every loader, whether it was read locally, from the
+cache, or from its owner over RPC.
 """
 
 import datetime
@@ -23,10 +23,12 @@ from graphlearn_torch.distributed import shutdown_rpc
 from parameterized import param, parameterized
 from torch_geometric.data import Data, HeteroData
 
+from gigl.common.data.loader_types import SerializedTFRecordInfo
 from gigl.distributed.dataset_factory import build_dataset
 from gigl.distributed.dist_ablp_neighborloader import DistABLPLoader
 from gigl.distributed.distributed_neighborloader import DistNeighborLoader
 from gigl.distributed.utils import get_free_port
+from gigl.distributed.utils.fused_feature import CachedFeatureRows
 from gigl.distributed.utils.serialized_graph_metadata_translator import (
     convert_pb_to_serialized_graph_metadata,
 )
@@ -48,6 +50,7 @@ from tests.test_assets.test_case import TestCase
 
 _WORLD_SIZE: Final[int] = 2
 _BATCH_SIZE: Final[int] = 16
+_NUM_CACHED_ROWS: Final[int] = 500
 # A collective that waits longer than this fails, so a rank that dies does not hang the other.
 _PROCESS_GROUP_TIMEOUT: Final[datetime.timedelta] = datetime.timedelta(minutes=2)
 # Bounds the whole test, because a hang in RPC or in the sampling workers is outside the process group's timeout.
@@ -101,13 +104,20 @@ def _run_loaders(
         graph_metadata_pb_wrapper=gbml_config_pb_wrapper.graph_metadata_pb_wrapper,
         tfrecord_uri_pattern=".*.tfrecord(.gz)?$",
     )
-    is_heterogeneous = isinstance(serialized_graph_metadata.node_entity_info, dict)
+    node_entity_info = serialized_graph_metadata.node_entity_info
+    is_heterogeneous = not isinstance(node_entity_info, SerializedTFRecordInfo)
     supervision_edge_types = (
         gbml_config_pb_wrapper.task_metadata_pb_wrapper.get_supervision_edge_types()
     )
     ssl_positive_label_percentage: Optional[float] = None
+    num_cached_rows: Union[int, dict[NodeType, int]] = _NUM_CACHED_ROWS
     if is_heterogeneous:
         ssl_positive_label_percentage = 0.1
+        assert not isinstance(node_entity_info, SerializedTFRecordInfo)
+        num_cached_rows = {}
+        for node_type, info in node_entity_info.items():
+            if info.feature_keys or info.packed_feature_key:
+                num_cached_rows[node_type] = _NUM_CACHED_ROWS
     splitter = DistNodeAnchorLinkSplitter(
         sampling_direction="in",
         supervision_edge_types=supervision_edge_types if is_heterogeneous else None,
@@ -118,7 +128,11 @@ def _run_loaders(
         sample_edge_direction="in",
         splitter=splitter,
         _ssl_positive_label_percentage=ssl_positive_label_percentage,
+        num_cached_node_feature_rows=num_cached_rows,
     )
+    cached_node_features = dataset.cached_node_features
+    assert cached_node_features is not None
+    assert not isinstance(cached_node_features, CachedFeatureRows)
     assert isinstance(dataset.graph, dict)
     train_node_ids = dataset.train_node_ids
     assert train_node_ids is not None
@@ -191,19 +205,27 @@ def _run_loaders(
             assert ablp_datum.y_positive.keys() == ablp_datum.y_negative.keys()
 
     # Count the nodes seen that the other rank owns, so the test cannot pass without reading over RPC.
+    # Count the ones that the cache holds too, so it cannot pass with the cache unused.
     remote_nodes_seen = 0
+    cached_remote_nodes_seen = 0
     for node_type, rows in digests.items():
         partition_book = dataset.node_feat_pb
         if isinstance(partition_book, dict):
             partition_book = partition_book[NodeType(node_type)]
-        owners = partition_book[torch.tensor(list(rows.keys()), dtype=torch.int64)]
-        remote_nodes_seen += int((owners != rank).sum())
+        seen_ids = torch.tensor(list(rows.keys()), dtype=torch.int64)
+        is_remote = partition_book[seen_ids] != rank
+        remote_nodes_seen += int(is_remote.sum())
+        if NodeType(node_type) in cached_node_features:
+            cached = cached_node_features[NodeType(node_type)]
+            is_cached = torch.isin(seen_ids, cached.keys % cached.num_nodes)
+            cached_remote_nodes_seen += int((is_remote & is_cached).sum())
     results[rank] = {
         "neighbor_batch_count": neighbor_batch_count,
         "ablp_batch_count": ablp_batch_count,
         "expected_batches": -(-anchors.numel() // _BATCH_SIZE),
         "digests": digests,
         "remote_nodes_seen": remote_nodes_seen,
+        "cached_remote_nodes_seen": cached_remote_nodes_seen,
     }
     # The other rank may still sample from this one.
     dist.barrier()
@@ -249,6 +271,7 @@ class LoaderIntegrationTest(TestCase):
             )
             self.assertEqual(outcome["ablp_batch_count"], outcome["expected_batches"])
             self.assertGreater(outcome["remote_nodes_seen"], 0)
+            self.assertGreater(outcome["cached_remote_nodes_seen"], 0)
         # A node read by both ranks has the same feature row on both.
         first, second = outcomes[0]["digests"], outcomes[1]["digests"]
         shared_nodes = 0
