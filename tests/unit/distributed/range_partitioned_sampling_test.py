@@ -307,6 +307,24 @@ class GlobalIdNeighborSamplerTest(TestCase):
         with self.assertRaises(ValueError):
             self._sampler(topology, is_range_partitioned_compact=True).subgraph_op
 
+    def test_negative_sampling_raises_on_int32_row_pointers(self) -> None:
+        topology = CompactTopology(
+            torch.tensor([[0, 1], [0, 1]]), layout="CSR", compressed_id_offset=0
+        )
+        self.assertEqual(topology.indptr.dtype, torch.int32)
+        with self.assertRaisesRegex(ValueError, "int32 row pointers"):
+            self._sampler(
+                topology, is_range_partitioned_compact=False, with_neg=True
+            ).lazy_init_neg_sampler()
+
+    def test_subgraph_extraction_raises_on_int32_row_pointers(self) -> None:
+        topology = CompactTopology(
+            torch.tensor([[0, 1], [0, 1]]), layout="CSR", compressed_id_offset=0
+        )
+        self.assertEqual(topology.indptr.dtype, torch.int32)
+        with self.assertRaisesRegex(ValueError, "int32 row pointers"):
+            self._sampler(topology, is_range_partitioned_compact=False).subgraph_op
+
     @parameterized.expand(
         [
             param("range_rank_0", rank=0, range_partitioned=True, expected=True),

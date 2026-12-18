@@ -66,6 +66,8 @@ class TestGcsUtils(TestCase):
         mock_file1 = MagicMock(spec=Blob)
         mock_file2 = MagicMock(spec=Blob)
         mock_file3 = MagicMock(spec=Blob)
+        for index, mock_file in enumerate([mock_file1, mock_file2, mock_file3]):
+            mock_file.name = f"test-path/file{index}.txt"
         mock_blobs = [
             mock_file1,
             mock_file2,
