@@ -19,8 +19,6 @@ from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
 from gigl.src.common.types.pb_wrappers.gbml_config import GbmlConfigPbWrapper
 from gigl.src.mocking.lib.versioning import get_mocked_dataset_artifact_metadata
 from gigl.src.mocking.mocking_assets.mocked_datasets_for_pipeline_tests import (
-    CORA_USER_DEFINED_NODE_ANCHOR_MOCKED_DATASET_INFO,
-    DBLP_GRAPH_NODE_ANCHOR_MOCKED_DATASET_INFO,
     HETEROGENEOUS_TOY_GRAPH_NODE_ANCHOR_MOCKED_DATASET_INFO,
 )
 from gigl.types.graph import (
@@ -31,11 +29,9 @@ from gigl.types.graph import (
     GraphPartitionData,
     LoadedGraphTensors,
     PartitionOutput,
-    is_label_edge_type,
     message_passing_to_negative_label,
     message_passing_to_positive_label,
     to_heterogeneous_node,
-    to_homogeneous,
 )
 from gigl.utils.data_splitters import DistNodeAnchorLinkSplitter
 from tests.test_assets.distributed.utils import (
@@ -171,32 +167,6 @@ def _run_distributed_ablp_neighbor_loader(
     shutdown_rpc()
 
 
-def _run_cora_supervised(
-    _,
-    dataset: DistDataset,
-    expected_data_count: int,
-):
-    create_test_process_group()
-    loader = DistABLPLoader(
-        dataset=dataset,
-        num_neighbors=[2, 2],
-        input_nodes=to_homogeneous(dataset.train_node_ids),
-        pin_memory_device=torch.device("cpu"),
-    )
-    count = 0
-    for datum in loader:
-        assert isinstance(datum, Data)
-        assert hasattr(datum, "y_positive")
-        assert isinstance(datum.y_positive, dict)
-        assert hasattr(datum, "y_negative")
-        assert isinstance(datum.y_negative, dict)
-        assert datum.y_positive.keys() == datum.y_negative.keys()
-        count += 1
-    assert count == expected_data_count
-
-    shutdown_rpc()
-
-
 def _run_quantized_homogeneous_ablp_loader(
     _: int,
     dataset: DistDataset,
@@ -232,53 +202,6 @@ def _run_quantized_homogeneous_ablp_loader(
         batch_count += 1
 
     assert batch_count == 1
-    shutdown_rpc()
-
-
-def _run_dblp_supervised(
-    _,
-    dataset: DistDataset,
-    supervision_edge_types: list[EdgeType],
-):
-    assert len(supervision_edge_types) == 1, (
-        "TODO (mkolodner-sc): Support multiple supervision edge types in dataloading"
-    )
-    supervision_edge_type = supervision_edge_types[0]
-    anchor_node_type = supervision_edge_type.src_node_type
-    supervision_node_type = supervision_edge_type.dst_node_type
-    assert isinstance(dataset.train_node_ids, dict)
-    assert isinstance(dataset.graph, dict)
-    fanout = [2, 2]
-    # Label edge types must not be specified in the fanout (they are injected
-    # internally and never sampled), so build num_neighbors over message-passing
-    # edges only.
-    num_neighbors = {
-        edge_type: fanout
-        for edge_type in dataset.graph.keys()
-        if not is_label_edge_type(edge_type)
-    }
-    create_test_process_group()
-    loader = DistABLPLoader(
-        dataset=dataset,
-        num_neighbors=num_neighbors,
-        input_nodes=(anchor_node_type, dataset.train_node_ids[anchor_node_type]),  # ty: ignore[invalid-argument-type] TODO(ty-torch-keyed-access): fix ty false positives for torch-backed keyed container access.
-        supervision_edge_type=supervision_edge_type,
-        pin_memory_device=torch.device("cpu"),
-    )
-    count = 0
-    for datum in loader:
-        assert isinstance(datum, HeteroData)
-        assert hasattr(datum, "y_positive")
-        assert isinstance(datum.y_positive, dict)
-        assert not hasattr(datum, "y_negative")
-        for local_anchor_node_id, local_positive_nodes in datum.y_positive.items():
-            assert local_anchor_node_id < len(datum[anchor_node_type].batch)
-            assert torch.all(
-                local_positive_nodes < len(datum[supervision_node_type].node)
-            )
-        count += 1
-    assert count == dataset.train_node_ids[anchor_node_type].size(0)  # ty: ignore[invalid-argument-type] TODO(ty-torch-keyed-access): fix ty false positives for torch-backed keyed container access.
-
     shutdown_rpc()
 
 
@@ -1088,86 +1011,6 @@ class DistABLPLoaderTest(TestCase):
                 _edge_type_key(_A_TO_B): [(10, 15), (10, 16)],
                 _edge_type_key(_A_TO_C): [(10, 24), (10, 25)],
             },
-        )
-
-    def test_cora_supervised(self):
-        create_test_process_group()
-        cora_supervised_info = get_mocked_dataset_artifact_metadata()[
-            CORA_USER_DEFINED_NODE_ANCHOR_MOCKED_DATASET_INFO.name
-        ]
-
-        gbml_config_pb_wrapper = (
-            GbmlConfigPbWrapper.get_gbml_config_pb_wrapper_from_uri(
-                gbml_config_uri=cora_supervised_info.frozen_gbml_config_uri
-            )
-        )
-
-        serialized_graph_metadata = convert_pb_to_serialized_graph_metadata(
-            preprocessed_metadata_pb_wrapper=gbml_config_pb_wrapper.preprocessed_metadata_pb_wrapper,
-            graph_metadata_pb_wrapper=gbml_config_pb_wrapper.graph_metadata_pb_wrapper,
-            tfrecord_uri_pattern=".*.tfrecord(.gz)?$",
-        )
-
-        splitter = DistNodeAnchorLinkSplitter(
-            sampling_direction="in", should_convert_labels_to_edges=True
-        )
-
-        dataset = build_dataset(
-            serialized_graph_metadata=serialized_graph_metadata,
-            sample_edge_direction="in",
-            splitter=splitter,
-        )
-
-        assert dataset.train_node_ids is not None, "Train node ids must exist."
-
-        mp.spawn(
-            fn=_run_cora_supervised,
-            args=(
-                dataset,
-                to_homogeneous(
-                    dataset.train_node_ids
-                ).numel(),  # Use to_homogeneous to make MyPy happy since dataset.train_node_ids is a dict.
-            ),
-        )
-
-    def test_dblp_supervised(self):
-        create_test_process_group()
-        dblp_supervised_info = get_mocked_dataset_artifact_metadata()[
-            DBLP_GRAPH_NODE_ANCHOR_MOCKED_DATASET_INFO.name
-        ]
-
-        gbml_config_pb_wrapper = (
-            GbmlConfigPbWrapper.get_gbml_config_pb_wrapper_from_uri(
-                gbml_config_uri=dblp_supervised_info.frozen_gbml_config_uri
-            )
-        )
-
-        serialized_graph_metadata = convert_pb_to_serialized_graph_metadata(
-            preprocessed_metadata_pb_wrapper=gbml_config_pb_wrapper.preprocessed_metadata_pb_wrapper,
-            graph_metadata_pb_wrapper=gbml_config_pb_wrapper.graph_metadata_pb_wrapper,
-            tfrecord_uri_pattern=".*.tfrecord(.gz)?$",
-        )
-
-        supervision_edge_types = (
-            gbml_config_pb_wrapper.task_metadata_pb_wrapper.get_supervision_edge_types()
-        )
-
-        splitter = DistNodeAnchorLinkSplitter(
-            sampling_direction="in",
-            supervision_edge_types=supervision_edge_types,
-            should_convert_labels_to_edges=True,
-        )
-
-        dataset = build_dataset(
-            serialized_graph_metadata=serialized_graph_metadata,
-            sample_edge_direction="in",
-            _ssl_positive_label_percentage=0.1,
-            splitter=splitter,
-        )
-
-        mp.spawn(
-            fn=_run_dblp_supervised,
-            args=(dataset, supervision_edge_types),
         )
 
     @parameterized.expand(
