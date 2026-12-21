@@ -246,18 +246,39 @@ be null or a `bool` with an out parameter. C++17 has no `std::optional<T&>`; ret
 optional view, instead. Keep raw pointers for buffers and their views, and keep a null `std::shared_ptr` where shared
 ownership is the point.
 
+The same rule covers containers and parameters. When "absent" and "empty" mean different things, wrap the container:
+`std::optional<std::vector<T>>`, not a pointer to a vector and not an empty vector that stands for "absent". An optional
+input is a `std::optional<T>` parameter (or `const std::optional<T>&` for a large `T`), not a pointer that may be null.
+
 ```cpp
 std::optional<MessageTypeRules> rulesOf(MessageType type);  // good: empty for an unknown type
 const MessageTypeRules* rulesOf(MessageType type);          // bad: null for an unknown type
+
+std::optional<std::vector<Entry>> takeEntries(size_t count);  // good: empty optional means the read failed
+const std::vector<Entry>* takeEntries(size_t count);          // bad: null means the read failed
+```
+
+### Pass primitives by value
+
+Pass arithmetic types, `bool`, enums, raw pointers and small views (`std::string_view`) by value, not by const
+reference. A const reference to a primitive adds an indirection, lets the value alias other memory, and saves no copy.
+Use `const T&` for types that are costly to copy (containers, `std::string`, tensors), and for `T` in generic code where
+the size is unknown.
+
+```cpp
+void setLimit(int64_t maxBytes, bool enforce);                // good
+void setLimit(const int64_t& maxBytes, const bool& enforce);  // bad
 ```
 
 ### Label positional literal arguments
 
-Name literals that are passed by position, and match the parameter name. `bugprone-argument-comment` checks that the
-name matches whenever the comment is present; it does not require the comment.
+Name literals that are passed by position (`true`, `false`, numbers, `nullptr`, `std::nullopt`, `{}`), and match the
+parameter name exactly. `bugprone-argument-comment` checks that the name matches whenever the comment is present; it
+does not require the comment, so a missing label is a review finding. A named constant or a variable needs no label.
 
 ```cpp
 sampler.sample(seeds, /*edgeWeights=*/std::nullopt);  // good
+server.start(/*numIoThreads=*/4, /*enableMetrics=*/false);  // good
 sampler.sample(seeds, std::nullopt);                  // bad: what is nullopt?
 ```
 
