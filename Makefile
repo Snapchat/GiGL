@@ -433,10 +433,11 @@ clean_build_files: clean_build_files_py clean_build_files_scala clean_build_file
 # Call to generate new proto definitions if any of the .proto files have been changed.
 # We intentionally rebuild *all* protos with one commmand as they should all be in sync.
 # Run `make install_dev_deps` to setup the correct protoc versions.
+# protoc comes from the `protobuf-protoc-bin` dev dependency in pyproject.toml.
 compile_protos:
 
 	PROTOC_GEN_MYPY_PATH=$$(uv run which protoc-gen-mypy); \
-	tools/python_protoc/bin/protoc \
+	uv run protoc \
 	--proto_path=proto \
 	--python_out=. \
 	--mypy_out=. \

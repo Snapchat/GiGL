@@ -185,6 +185,10 @@ lint = [
   "dprint-py==0.56.0.0", # Ships the dprint CLI used for markdown/toml/dockerfile/cmake formatting (see dprint.json).
   "ty==0.0.31",
   "mypy-protobuf==3.3.0", # Used for protobuf stub generation (protoc-gen-mypy), not type checking
+  # Ships the official protoc binary for `make compile_protos`, plus the well-known types in .venv/include.
+  # protoc must not be newer than the lowest protobuf runtime users can get (6.31.1, from tensorflow~=2.21),
+  # because generated code fails to import on an older runtime. protoc v34+ needs protobuf 7.
+  "protobuf-protoc-bin==31.1",
 ]
 
 # =============================== PyTorch Indexes =============================
