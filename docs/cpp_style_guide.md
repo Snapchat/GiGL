@@ -189,8 +189,8 @@ socket).
 
 ### Comment every field of a struct that defines a binary layout
 
-This covers wire formats, shared-memory records and packed files. Say what each field means and its unit. For
-padding or reserved fields, say that they must be zero and that they exist for alignment. Back the layout with
+This covers wire formats, shared-memory records and packed files. Say what each field means and its unit. For padding or
+reserved fields, say that they must be zero and that they exist for alignment. Back the layout with
 `static_assert(sizeof(...))`.
 
 ```cpp
@@ -227,6 +227,29 @@ Do not write history in comments ("as before", "unchanged", "not supported yet")
 ### Versioned formats
 
 A versioned format starts at version 1. Change the version only when a format that is already on `main` changes.
+
+### Output parameters come last
+
+A parameter that the function writes through (a non-const reference, or a pointer to a destination buffer) comes after
+every input. An in/out parameter, such as a cursor that the function reads and advances, counts as an output. A buffer
+and its size or stride stay next to each other, as one parameter.
+
+```cpp
+DecodeResult decodeHello(const FrameHeader& header, const uint8_t* payload, size_t size, HelloMessage& out);  // good
+void writeHead(uint8_t* frame, uint64_t frameBytes, uint64_t requestId);  // bad: the destination comes first
+```
+
+### Return a value or `std::optional` rather than a nullable pointer
+
+When a function may have no result, return `std::optional<T>` for a small value or a view, instead of a pointer that may
+be null or a `bool` with an out parameter. C++17 has no `std::optional<T&>`; return a copy of a small struct, or an
+optional view, instead. Keep raw pointers for buffers and their views, and keep a null `std::shared_ptr` where shared
+ownership is the point.
+
+```cpp
+std::optional<MessageTypeRules> rulesOf(MessageType type);  // good: empty for an unknown type
+const MessageTypeRules* rulesOf(MessageType type);          // bad: null for an unknown type
+```
 
 ### Label positional literal arguments
 
