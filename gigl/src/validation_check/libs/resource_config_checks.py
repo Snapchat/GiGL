@@ -1,3 +1,4 @@
+import re
 from typing import Final, Union
 
 from google.cloud.aiplatform_v1.types.accelerator_type import AcceleratorType
@@ -181,6 +182,9 @@ def check_if_inferencer_resource_config_valid(
     _validate_machine_config(config=inferencer_config)
 
 
+_ENV_VAR_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
 def _validate_vertex_ai_resource_config(
     vertex_ai_resource_config_pb: gigl_resource_config_pb2.VertexAiResourceConfig,
 ) -> None:
@@ -190,6 +194,11 @@ def _validate_vertex_ai_resource_config(
     assert_proto_field_value_is_truthy(
         proto=vertex_ai_resource_config_pb, field_name="machine_type"
     )
+    for name in vertex_ai_resource_config_pb.environment_variables:
+        assert _ENV_VAR_NAME_PATTERN.fullmatch(name), (
+            f"Invalid environment_variables key {name!r}. "
+            f"Expected a name that matches {_ENV_VAR_NAME_PATTERN.pattern}."
+        )
 
 
 def _validate_reservation_affinity(
