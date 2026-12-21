@@ -1196,7 +1196,6 @@ glt-build-backend = [
 lint = [
     { name = "dprint-py" },
     { name = "mypy-protobuf" },
-    { name = "protobuf-protoc-bin" },
     { name = "ruff" },
     { name = "ty" },
 ]
@@ -1344,7 +1343,6 @@ glt-build-backend = [
 lint = [
     { name = "dprint-py", specifier = "==0.56.0.0" },
     { name = "mypy-protobuf", specifier = "==3.3.0" },
-    { name = "protobuf-protoc-bin", specifier = "==31.1" },
     { name = "ruff", specifier = "==0.15.10" },
     { name = "ty", specifier = "==0.0.31" },
 ]
