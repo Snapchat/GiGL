@@ -110,6 +110,7 @@ class Enumerator:
         bq_source_table_name: str,
         bq_source_table_node_id_col_name: str,
         node_type: NodeType,
+        hashed_node_enumeration: bool,
     ) -> tuple[str, int]:
         num_nodes_in_source_table = self.__bq_utils.count_number_of_rows_in_bq_table(
             bq_table=bq_source_table_name, labels=get_resource_labels()
@@ -126,11 +127,12 @@ class Enumerator:
             f"Will write enumerated node ids to: {bq_enumerated_node_id_map_table_name}"
         )
 
-        unique_node_enumeration_query = enumeration_queries.UNIQUE_NODE_ENUMERATION_QUERY.format(
-            bq_source_table_name=bq_source_table_name,
-            bq_source_table_node_id_col_name=bq_source_table_node_id_col_name,
-            original_node_id_field=enumeration_queries.DEFAULT_ORIGINAL_NODE_ID_FIELD,
-            enumerated_int_id_field=enumeration_queries.DEFAULT_ENUMERATED_NODE_ID_FIELD,
+        unique_node_enumeration_query = (
+            enumeration_queries.format_unique_node_enumeration_query(
+                bq_source_table_name=bq_source_table_name,
+                bq_source_table_node_id_col_name=bq_source_table_node_id_col_name,
+                hashed=hashed_node_enumeration,
+            )
         )
 
         self.__bq_utils.run_query(
@@ -198,6 +200,7 @@ class Enumerator:
     def __enumerate_node_reference(
         self,
         node_data_ref: NodeDataReference,
+        hashed_node_enumeration: bool,
     ) -> EnumeratorNodeTypeMetadata:
         if not isinstance(node_data_ref, BigqueryNodeDataReference):
             raise NotImplementedError(
@@ -221,6 +224,7 @@ class Enumerator:
             bq_source_table_name=bq_source_table_name,
             bq_source_table_node_id_col_name=node_data_ref.identifier,
             node_type=node_data_ref.node_type,
+            hashed_node_enumeration=hashed_node_enumeration,
         )
         bq_destination_enumerated_node_features_table_name: str = self.__generate_enumerated_node_feat_table_using_node_id_map_table(
             bq_source_table_name=bq_source_table_name,
@@ -244,6 +248,7 @@ class Enumerator:
     def __enumerate_all_node_references(
         self,
         node_data_references: Sequence[NodeDataReference],
+        hashed_node_enumeration: bool,
     ) -> list[EnumeratorNodeTypeMetadata]:
         results: list[EnumeratorNodeTypeMetadata] = []
 
@@ -258,6 +263,7 @@ class Enumerator:
                 future = executor.submit(
                     self.__enumerate_node_reference,
                     node_data_ref=node_data_ref,
+                    hashed_node_enumeration=hashed_node_enumeration,
                 )
                 futures.append(future)
 
@@ -443,13 +449,15 @@ class Enumerator:
         node_data_references: Sequence[NodeDataReference],
         edge_data_references: Sequence[EdgeDataReference],
         gcp_project: str,
+        hashed_node_enumeration: bool,
     ) -> tuple[list[EnumeratorNodeTypeMetadata], list[EnumeratorEdgeTypeMetadata]]:
         self.__bq_utils = BqUtils(project=gcp_project)
         self.__applied_task_identifier = applied_task_identifier
 
         enumerated_node_metadata: list[EnumeratorNodeTypeMetadata] = (
             self.__enumerate_all_node_references(
-                node_data_references=node_data_references
+                node_data_references=node_data_references,
+                hashed_node_enumeration=hashed_node_enumeration,
             )
         )
         map_enumerator_node_type_metadata: dict[
@@ -481,6 +489,7 @@ class Enumerator:
         node_data_references: Sequence[NodeDataReference],
         edge_data_references: Sequence[EdgeDataReference],
         gcp_project: str,
+        hashed_node_enumeration: bool,
     ) -> tuple[list[EnumeratorNodeTypeMetadata], list[EnumeratorEdgeTypeMetadata]]:
         try:
             return self.__run(
@@ -488,6 +497,7 @@ class Enumerator:
                 node_data_references=node_data_references,
                 edge_data_references=edge_data_references,
                 gcp_project=gcp_project,
+                hashed_node_enumeration=hashed_node_enumeration,
             )
         except Exception as e:
             logger.error(

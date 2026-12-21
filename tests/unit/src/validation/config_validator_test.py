@@ -128,7 +128,7 @@ def _create_test_trainer_resource_config() -> (
 
 
 def _create_valid_offline_subgraph_sampling_task_config() -> gbml_config_pb2.GbmlConfig:
-    """Create a task config proto for offline subgraph sampling (without live SGS backend flag)."""
+    """Create a task config proto for offline subgraph sampling (GLT backend explicitly off)."""
     # Dataset config
     dataset_config = gbml_config_pb2.GbmlConfig.DatasetConfig(
         data_preprocessor_config=_create_data_preprocessor_config(),
@@ -166,7 +166,10 @@ def _create_valid_offline_subgraph_sampling_task_config() -> gbml_config_pb2.Gbm
         trainer_config=trainer_config,
         inferencer_config=inferencer_config,
         # The subgraph sampler reads only TFRecords.
-        feature_flags={"data_preprocessor_output_format": "tfrecord"},
+        feature_flags={
+            "should_run_glt_backend": "False",
+            "data_preprocessor_output_format": "tfrecord",
+        },
     )
 
 

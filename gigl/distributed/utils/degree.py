@@ -36,7 +36,7 @@ are clamped before casting to avoid wraparound.
 """
 
 from collections import Counter
-from typing import Final, Union, overload
+from typing import Final, Literal, Union, overload
 
 import torch
 from graphlearn_torch.data import Graph, Topology
@@ -359,3 +359,81 @@ def _all_reduce_degrees(
             local_degrees[node_type], local_world_size, device
         )
     return result
+
+
+# Neighbor ids scattered per step when counting neighbor occurrences; bounds the int32 ones buffer and the int64 index copy.
+_IN_DEGREE_CHUNK: Final[int] = 1_000_000
+
+
+@overload
+def compute_global_neighbor_occurrences(
+    graph: Graph, edge_dir: Literal["in", "out"], num_nodes: int
+) -> torch.Tensor: ...
+
+
+@overload
+def compute_global_neighbor_occurrences(
+    graph: dict[EdgeType, Graph],
+    edge_dir: Literal["in", "out"],
+    num_nodes: dict[NodeType, int],
+) -> dict[NodeType, torch.Tensor]: ...
+
+
+def compute_global_neighbor_occurrences(
+    graph: Union[Graph, dict[EdgeType, Graph]],
+    edge_dir: Literal["in", "out"],
+    num_nodes: Union[int, dict[NodeType, int]],
+) -> Union[torch.Tensor, dict[NodeType, torch.Tensor]]:
+    """Counts, for every node, the stored edges that would pull it in as a sampled neighbor, summed over all ranks.
+
+    ``occurrences[v]`` is the number of entries equal to ``v`` in the neighbor-id arrays of the sampling topology, over
+    all non-label edge types whose neighbor end (the far end in the sampling direction) is of ``v``'s type.
+
+    That is the in-degree for ``edge_dir="out"`` and the out-degree for ``edge_dir="in"``.
+
+    It is the counterpart of ``compute_and_broadcast_degree_tensor``, which counts the neighbors of each anchor.
+
+    Every rank of the default process group must hold a different partition and call this with the same ``num_nodes``,
+    as the ranks of ``build_dataset`` do.
+
+    The sum is not divided by the number of ranks on a machine (``local_world_size=1``), so ranks that share one
+    partition would count it more than once.
+
+    Args:
+        graph: A Graph (homogeneous) or dict[EdgeType, Graph] (heterogeneous); label edge types are skipped.
+        edge_dir: Sampling direction.
+        num_nodes: The total number of nodes over all ranks: one count for a homogeneous graph, or one per node type
+            to compute for a heterogeneous graph.
+
+    Returns:
+        int32 counts, one tensor for a homogeneous graph, or one per requested node type, saturated at the int32
+        maximum.
+    """
+    device = get_device_from_process_group()
+    if isinstance(graph, Graph):
+        assert isinstance(num_nodes, int)
+        assert graph.topo is not None and graph.topo.indices is not None
+        counts = torch.zeros(num_nodes, dtype=torch.int32)
+        _add_neighbor_counts(counts, graph.topo.indices)
+        return _all_reduce_single_degree_tensor(counts, 1, device)
+    assert isinstance(num_nodes, dict)
+    result: dict[NodeType, torch.Tensor] = {}
+    # Sorted, so every rank issues its collectives in the same order.
+    for node_type in sorted(num_nodes):
+        counts = torch.zeros(num_nodes[node_type], dtype=torch.int32)
+        for edge_type, edge_graph in graph.items():
+            neighbor_type = edge_type[0] if edge_dir == "in" else edge_type[-1]
+            if is_label_edge_type(edge_type) or neighbor_type != node_type:
+                continue
+            assert edge_graph.topo is not None and edge_graph.topo.indices is not None
+            _add_neighbor_counts(counts, edge_graph.topo.indices)
+        result[node_type] = _all_reduce_single_degree_tensor(counts, 1, device)
+    return result
+
+
+def _add_neighbor_counts(counts: torch.Tensor, neighbor_ids: torch.Tensor) -> None:
+    """Adds one to ``counts[id]`` for every id in ``neighbor_ids``, a chunk at a time, in place."""
+    ones = torch.ones(min(_IN_DEGREE_CHUNK, neighbor_ids.numel()), dtype=torch.int32)
+    for start in range(0, neighbor_ids.numel(), _IN_DEGREE_CHUNK):
+        chunk = neighbor_ids[start : start + _IN_DEGREE_CHUNK].to(torch.int64)
+        counts.scatter_add_(0, chunk, ones[: chunk.numel()])

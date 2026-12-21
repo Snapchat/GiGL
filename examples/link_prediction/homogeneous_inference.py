@@ -190,7 +190,9 @@ def _inference_process(
     # if running manually, you will need to clean this directory so that retries don't end up with stale files.
     gcs_utils = GcsUtils()
     gcs_base_uri = GcsUri.join(args.embedding_gcs_path, embedding_filename)
-    num_files_at_gcs_path = gcs_utils.count_blobs_in_gcs_path(gcs_base_uri)
+    num_files_at_gcs_path = gcs_utils.count_blobs_in_gcs_path(
+        GcsUri(f"{gcs_base_uri.uri}/")
+    )
     if num_files_at_gcs_path > 0:
         logger.warning(
             f"{num_files_at_gcs_path} files already detected at base gcs path. Cleaning up files at path ... "

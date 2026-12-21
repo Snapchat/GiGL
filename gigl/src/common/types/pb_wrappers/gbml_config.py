@@ -24,7 +24,10 @@ from gigl.src.common.types.pb_wrappers.trained_model_metadata import (
     TrainedModelMetadataPbWrapper,
 )
 from gigl.src.common.utils.file_loader import FileLoader
-from gigl.src.data_preprocessor.lib.types import FeatureSchema
+from gigl.src.data_preprocessor.lib.types import (
+    DATA_PREPROCESSOR_HASHED_NODE_ENUMERATION_FLAG,
+    FeatureSchema,
+)
 from snapchat.research.gbml import (
     dataset_metadata_pb2,
     flattened_graph_metadata_pb2,
@@ -522,7 +525,10 @@ class GbmlConfigPbWrapper:
     @property
     def should_use_glt_backend(self) -> bool:
         """
-        Allows access to should_use_glt_backend under GbmlConfig
+        Whether this run uses the in-memory (GLT) backend, read from the ``should_run_glt_backend`` feature flag.
+
+        The flag defaults to ``"True"`` when unset. Tabularized pipelines (Subgraph Sampler, Split Generator, V1
+        trainer and inferencer) must set ``should_run_glt_backend: "False"``.
 
         Returns:
             bool: Whether to use GLT as a backend for current run
@@ -530,7 +536,7 @@ class GbmlConfigPbWrapper:
 
         return str_to_bool(
             dict(self.gbml_config_pb.feature_flags).get(
-                "should_run_glt_backend", "False"
+                "should_run_glt_backend", "True"
             )
         )
 
@@ -568,5 +574,25 @@ class GbmlConfigPbWrapper:
         return str_to_bool(
             dict(self.gbml_config_pb.feature_flags).get(
                 "should_populate_embeddings_path", "True"
+            )
+        )
+
+    @property
+    def should_use_hashed_node_enumeration(self) -> bool:
+        """Whether the data preprocessor enumerates node ids in the order of a hash of the original id.
+
+        Reads the ``data_preprocessor_hashed_node_enumeration`` feature flag.
+
+        The flag defaults to False, so node ids are enumerated in the sorted order of the original ids.
+
+        Returns:
+            bool: True if the flag is true, False if the flag is absent or false. Case is ignored.
+
+        Raises:
+            ValueError: If the flag is not a boolean spelling that ``str_to_bool`` accepts.
+        """
+        return str_to_bool(
+            dict(self.gbml_config_pb.feature_flags).get(
+                DATA_PREPROCESSOR_HASHED_NODE_ENUMERATION_FLAG, "False"
             )
         )

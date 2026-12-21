@@ -31,6 +31,7 @@ from gigl.distributed.utils.serialized_graph_metadata_translator import (
     convert_pb_to_serialized_graph_metadata,
 )
 from gigl.env.distributed import GraphStoreInfo
+from gigl.src.common.types.graph_data import NodeType
 from gigl.src.common.types.pb_wrappers.gbml_config import GbmlConfigPbWrapper
 from gigl.utils.data_splitters import (
     DistNodeAnchorLinkSplitter,
@@ -49,6 +50,7 @@ def build_storage_dataset(
     should_load_tensors_in_parallel: bool = True,
     ssl_positive_label_percentage: Optional[float] = None,
     max_labels_per_anchor_node: Optional[int] = None,
+    num_cached_node_feature_rows: Optional[Union[int, dict[NodeType, int]]] = None,
 ) -> DistDataset:
     """Build a :class:`DistDataset` for a storage node from a task config.
 
@@ -82,6 +84,10 @@ def build_storage_dataset(
         max_labels_per_anchor_node: Optional cap for how many labels to
             materialize per anchor node when the storage server serves ABLP
             input.
+        num_cached_node_feature_rows: Nodes per node type whose feature
+            rows every storage node keeps a copy of, so its samplers read
+            them locally (see
+            :func:`~gigl.distributed.dataset_factory.build_dataset`).
 
     Returns:
         A partitioned :class:`DistDataset` ready to be served.
@@ -102,6 +108,7 @@ def build_storage_dataset(
         partitioner_class=DistPartitioner,
         splitter=splitter,
         _ssl_positive_label_percentage=ssl_positive_label_percentage,
+        num_cached_node_feature_rows=num_cached_node_feature_rows,
     )
     dataset.max_labels_per_anchor_node = max_labels_per_anchor_node
     return dataset

@@ -88,6 +88,13 @@ _NEGATIVE_EDGE_FEATURE_RECORDS = [
     for (src, dst) in _NEGATIVE_EDGES
 ]
 
+# The order of _PERSON_NODES by FARM_FINGERPRINT(TO_JSON_STRING(node)), which is the hashed enumeration order.
+# It differs from the sorted order of _PERSON_NODES.
+_PERSON_NODES_IN_HASHED_ORDER = ["Bob", "Charlie", "Alice"]
+
+# INT64 node ids, including one above 2**53 (not exactly representable as a float64).
+_INT64_NODE_IDS = [-5, 0, 1, 2**53 + 1, 2**62]
+
 _NODE_NUM_SHARDS = 2
 _EDGE_NUM_SHARDS = 3
 
@@ -275,6 +282,9 @@ class EnumeratorTest(TestCase):
             int_to_orig_node_id_map[node_int_id] = node_original_id
             self.assertLess(node_int_id, len(_PERSON_NODES))
         self.assertEqual(num_rows, len(_PERSON_NODES))
+        # Enumerated ids are exactly 0..N-1, and the map is a bijection.
+        self.assertEqual(set(int_to_orig_node_id_map), set(range(len(_PERSON_NODES))))
+        self.assertEqual(set(int_to_orig_node_id_map.values()), set(_PERSON_NODES))
 
         return int_to_orig_node_id_map
 
@@ -462,12 +472,16 @@ class EnumeratorTest(TestCase):
         applied_task_identifier: str,
         node_data_references: list[BigqueryNodeDataReference],
         edge_data_references: list[BigqueryEdgeDataReference],
-    ) -> None:
+        hashed_node_enumeration: bool = False,
+    ) -> dict[int, str]:
         """Helper method to run enumeration test and validate results.
         Args:
             applied_task_identifier (str): Applied task identifier for the current test
             node_data_references (list[BigqueryNodeDataReference]): List of node data references
             edge_data_references (list[BigqueryEdgeDataReference]): List of edge data references
+            hashed_node_enumeration (bool): Whether the nodes are enumerated in hashed or sorted order
+        Returns:
+            dict[int, str]: The enumerated id to original id map, after validating it.
         """
         enumerator = Enumerator()
         list_enumerator_node_type_metadata: list[EnumeratorNodeTypeMetadata]
@@ -482,6 +496,7 @@ class EnumeratorTest(TestCase):
             node_data_references=node_data_references,
             edge_data_references=edge_data_references,
             gcp_project=get_resource_config().project,
+            hashed_node_enumeration=hashed_node_enumeration,
         )
 
         # Add the created tables to cleanup list
@@ -543,13 +558,120 @@ class EnumeratorTest(TestCase):
             int_to_orig_node_id_map=int_to_orig_node_id_map,
             map_enum_edge_type_metadata=map_enum_edge_type_metadata,
         )
+        return int_to_orig_node_id_map
 
     def test_full_enumeration(self):
-        """Test that full table enumeration works correctly for both node and edge data."""
-        self._run_enumeration_test_and_validate(
+        """Test that hashed full table enumeration works correctly for both node and edge data."""
+        int_to_orig_node_id_map = self._run_enumeration_test_and_validate(
             applied_task_identifier=f"{self.__applied_task_identifier}_full_table_enumeration",
             node_data_references=self.node_data_references,
             edge_data_references=self.edge_data_references,
+            hashed_node_enumeration=True,
+        )
+        self.assertEqual(
+            [int_to_orig_node_id_map[i] for i in range(len(_PERSON_NODES))],
+            _PERSON_NODES_IN_HASHED_ORDER,
+        )
+        self.assertNotEqual(_PERSON_NODES_IN_HASHED_ORDER, sorted(_PERSON_NODES))
+
+    def test_full_enumeration_sorted(self):
+        """Test that the default, unhashed enumeration enumerates nodes in the sorted order of their original ids."""
+        int_to_orig_node_id_map = self._run_enumeration_test_and_validate(
+            applied_task_identifier=f"{self.__applied_task_identifier}_sorted_enumeration",
+            node_data_references=self.node_data_references,
+            edge_data_references=self.edge_data_references,
+            hashed_node_enumeration=False,
+        )
+        self.assertEqual(
+            [int_to_orig_node_id_map[i] for i in range(len(_PERSON_NODES))],
+            sorted(_PERSON_NODES),
+        )
+
+    def test_int64_node_ids_enumeration(self):
+        """Test that hashed enumeration of INT64 node ids (including one above 2**53) is a bijection onto 0..N-1."""
+        project = get_resource_config().project
+        temp_bq_dataset = get_resource_config().temp_assets_bq_dataset_name
+        int64_node_reference = BigqueryNodeDataReference(
+            reference_uri=BqUtils.join_path(
+                project,
+                temp_bq_dataset,
+                f"int64_nodes_{self.__applied_task_identifier}",
+            ),
+            node_type=_PERSON_NODE_TYPE,
+            identifier=_PERSON_NODE_IDENTIFIER_FIELD,
+        )
+        int64_edge_reference = BigqueryEdgeDataReference(
+            reference_uri=BqUtils.join_path(
+                project,
+                temp_bq_dataset,
+                f"int64_edges_{self.__applied_task_identifier}",
+            ),
+            edge_type=_MESSAGES_EDGE_TYPE,
+            edge_usage_type=EdgeUsageType.MAIN,
+            src_identifier=_MESSAGES_EDGE_SRC_IDENTIFIER_FIELD,
+            dst_identifier=_MESSAGES_EDGE_DST_IDENTIFIER_FIELD,
+        )
+        self.__bq_tables_to_cleanup_on_teardown.extend(
+            [int64_node_reference.reference_uri, int64_edge_reference.reference_uri]
+        )
+        self.__upload_records_to_bq(
+            data_reference=int64_node_reference,
+            records=[
+                {_PERSON_NODE_IDENTIFIER_FIELD: i, "height": 1.0}
+                for i in _INT64_NODE_IDS
+            ],
+        )
+        self.__upload_records_to_bq(
+            data_reference=int64_edge_reference,
+            records=[
+                {
+                    _MESSAGES_EDGE_SRC_IDENTIFIER_FIELD: src,
+                    _MESSAGES_EDGE_DST_IDENTIFIER_FIELD: dst,
+                }
+                for src, dst in zip(_INT64_NODE_IDS, _INT64_NODE_IDS[1:])
+            ],
+        )
+
+        node_metadata, edge_metadata = Enumerator().run(
+            applied_task_identifier=AppliedTaskIdentifier(
+                f"{self.__applied_task_identifier}_int64"
+            ),
+            node_data_references=[int64_node_reference],
+            edge_data_references=[int64_edge_reference],
+            gcp_project=project,
+            hashed_node_enumeration=True,
+        )
+        for metadata in node_metadata:
+            self.__bq_tables_to_cleanup_on_teardown.append(
+                metadata.enumerated_node_data_reference.reference_uri
+            )
+            self.__bq_tables_to_cleanup_on_teardown.append(
+                metadata.bq_unique_node_ids_enumerated_table_name
+            )
+        for metadata in edge_metadata:
+            self.__bq_tables_to_cleanup_on_teardown.append(
+                metadata.enumerated_edge_data_reference.reference_uri
+            )
+
+        rows = self.__bq_utils.run_query(
+            query=(
+                f"SELECT {enumeration_queries.DEFAULT_ORIGINAL_NODE_ID_FIELD}, "
+                f"{enumeration_queries.DEFAULT_ENUMERATED_NODE_ID_FIELD} FROM "
+                f"`{node_metadata[0].bq_unique_node_ids_enumerated_table_name}`"
+            ),
+            labels=get_resource_config().get_resource_labels(),
+        )
+        int_to_orig = {
+            row[enumeration_queries.DEFAULT_ENUMERATED_NODE_ID_FIELD]: row[
+                enumeration_queries.DEFAULT_ORIGINAL_NODE_ID_FIELD
+            ]
+            for row in rows
+        }
+        self.assertEqual(sorted(int_to_orig), list(range(len(_INT64_NODE_IDS))))
+        self.assertCountEqual(int_to_orig.values(), _INT64_NODE_IDS)
+        self.assertNotEqual(
+            [int_to_orig[i] for i in range(len(_INT64_NODE_IDS))],
+            sorted(_INT64_NODE_IDS),
         )
 
     def test_sharded_enumeration(self):

@@ -82,8 +82,13 @@ We create the dataset that we will be using. In this example we use `dataPreproc
 preprocess the data. See the [Preprocessor Guide](../overview/components/data_preprocessor.md).
 
 For current in-memory subgraph sampling pipelines, the Data Preprocessor output is consumed directly by Trainer and
-Inferencer, which sample neighborhoods online when the in-memory sampling flag (`featureFlags.should_run_glt_backend`)
-is enabled.
+Inferencer, which sample neighborhoods online. In-memory sampling is controlled by
+`featureFlags.should_run_glt_backend`, which defaults to `"True"`.
+
+By default, the Data Preprocessor enumerates node ids in the sorted order of the original ids. Set
+`featureFlags.data_preprocessor_hashed_node_enumeration: "true"` to enumerate in the order of a hash of the original id,
+so each partition holds a pseudo-random sample of the nodes. Enumerated ids differ between the two modes, so retrain
+models with one learned embedding per node (for example `LightGCN`) when you change the mode.
 
 If you are maintaining the older tabularized pipeline, the next stages are the legacy
 [Subgraph Sampler](../overview/deprecated_tabularized/subgraph_sampler.md) and

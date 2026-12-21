@@ -11,6 +11,7 @@ of bytes (the node label columns, the float columns reinterpreted as bytes, then
 All stores are CPU stores: GiGL builds every ``Feature`` with ``with_gpu=False``.
 """
 
+from dataclasses import dataclass
 from typing import Final, Iterator, Optional, Union
 
 import torch
@@ -37,6 +38,53 @@ from gigl.distributed.utils.native_feature_lookup import (
 from gigl.distributed.utils.partition_routing import group_by_partition
 
 _NODE_LABEL_DTYPE: Final = torch.int64
+
+
+@dataclass(frozen=True)
+class CachedFeatureRows:
+    """Feature rows of one entity type that a machine keeps a local copy of, though other machines own them.
+
+    The rows are grouped by owner, and by id within an owner, so each owner's rows are one contiguous block.
+
+    Attributes:
+        keys: ``owner * num_nodes + id`` of each row, sorted ascending.
+        rows: Row ``i`` is the served row (``FusedFeatureStore.cpu_get``) of the id in ``keys[i]``.
+        num_nodes: The number of entities of the type, over all partitions.
+    """
+
+    keys: Int64[torch.Tensor, "num_cached"]
+    rows: UInt8[torch.Tensor, "num_cached row_bytes"]
+    num_nodes: int
+
+
+def _find_cached_rows(
+    cached: CachedFeatureRows,
+    ids: torch.Tensor,
+    partition_ids: torch.Tensor,
+    is_candidate: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Positions in ``ids`` of the candidate ids that are cached, and the row of each in ``cached``.
+
+    Example:
+        >>> cached = CachedFeatureRows(
+        ...     keys=torch.tensor([2, 11, 15]), rows=torch.zeros(3, 1, dtype=torch.uint8), num_nodes=10
+        ... )
+        >>> positions, rows = _find_cached_rows(
+        ...     cached, torch.tensor([5, 2, 1]), torch.tensor([1, 0, 1]), torch.tensor([True, True, True])
+        ... )
+        >>> positions.tolist(), rows.tolist()
+        ([0, 1, 2], [2, 0, 1])
+    """
+    candidate_positions = torch.nonzero(is_candidate).flatten()
+    candidate_keys = (
+        partition_ids[candidate_positions].to(torch.int64) * cached.num_nodes
+        + ids[candidate_positions]
+    )
+    row_index = torch.searchsorted(cached.keys, candidate_keys).clamp_(
+        max=cached.keys.numel() - 1
+    )
+    is_hit = cached.keys[row_index] == candidate_keys
+    return candidate_positions[is_hit], row_index[is_hit]
 
 
 class FusedFeatureStore:
@@ -327,6 +375,38 @@ class FusedDistFeature(DistFeature):
         # Whether remote requests are native feature requests (``native_feature_lookup.py``) rather than requests to
         # GLT's Python callee. Set by the sampler once every rank registered this lookup (``register_native_lookup``).
         self.native_lookup = False
+        # Rows served from local memory instead of asking their owners, keyed like ``_stores_by_type``.
+        self._cached_rows: dict[Optional[NodeType], CachedFeatureRows] = {}
+
+    def attach_cached_rows(
+        self, cached_rows: Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]
+    ) -> None:
+        """Serves the remote ids in ``cached_rows`` from those rows instead of asking their owners.
+
+        Args:
+            cached_rows: The rows, shaped like the dataset's node features: one ``CachedFeatureRows`` for homogeneous
+                data, or one per node type.
+
+        Raises:
+            ValueError: If a type has no local store, or its cached rows are not as wide as the rows it serves.
+        """
+        if isinstance(cached_rows, CachedFeatureRows):
+            rows_by_type: dict[Optional[NodeType], CachedFeatureRows] = {
+                None: cached_rows
+            }
+        else:
+            rows_by_type = dict(cached_rows)
+        stores = self._stores_by_type()
+        for entity_type, rows in rows_by_type.items():
+            if entity_type not in stores:
+                raise ValueError(f"Cached rows of {entity_type} have no local store.")
+            _, row_bytes = stores[entity_type].served_columns()
+            if rows.rows.shape[1] != row_bytes:
+                raise ValueError(
+                    f"Cached rows of {entity_type} are {rows.rows.shape[1]} bytes wide, but the store serves "
+                    f"{row_bytes} bytes."
+                )
+        self._cached_rows = rows_by_type
 
     def _stores_by_type(
         self,
@@ -409,6 +489,8 @@ class FusedDistFeature(DistFeature):
         This is ``DistFeature._remote_selecting_get`` with the per-partition mask loop replaced by
         ``group_by_partition``.
 
+        Cached ids are served from the attached rows; only the others are sent.
+
         Lines marked ``# GiGL:`` differ from GLT 0.2.4; everything else is copied.
 
         Args:
@@ -425,6 +507,25 @@ class FusedDistFeature(DistFeature):
         _, pb = self._get_local_store(input_type)
         ids = ids.to(pb.device)
         partition_ids: Integer[torch.Tensor, "num_ids"] = pb[ids].cpu()
+        # GiGL: remote ids whose rows are cached locally are routed as local, so they are not requested, and are
+        # answered from the cached rows.
+        cached_reply: Optional[
+            tuple[
+                UInt8[torch.Tensor, "_num_selected row_bytes"],
+                Int64[torch.Tensor, "_num_selected"],
+            ]
+        ] = None
+        cached_rows = self._cached_rows.get(input_type)
+        if cached_rows is not None and cached_rows.keys.numel() > 0:
+            hit_positions, cached_index = _find_cached_rows(
+                cached_rows,
+                ids.cpu(),
+                partition_ids,
+                partition_ids != self.partition_idx,
+            )
+            if hit_positions.numel() > 0:
+                partition_ids[hit_positions] = self.partition_idx
+                cached_reply = (cached_rows.rows[cached_index], hit_positions)
         futs: list[
             torch.futures.Future[UInt8[torch.Tensor, "_num_selected row_bytes"]]
         ] = []
@@ -462,6 +563,9 @@ class FusedDistFeature(DistFeature):
                 result = [
                     (fut.wait(), indexes[i]) for i, fut in enumerate(collect_fut.wait())
                 ]
+                # GiGL: the cached rows are one more reply, stitched like any remote one.
+                if cached_reply is not None:
+                    result.append(cached_reply)
             except Exception as e:
                 # torch types set_exception as taking the result type, not an exception.
                 res_fut.set_exception(e)  # ty: ignore[invalid-argument-type]

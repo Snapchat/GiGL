@@ -14,9 +14,9 @@ optionally execute user-defined post-processing logic.
 The Post Processor undertakes the following actions:
 
 - Reads the frozen `GbmlConfig`.
-- When the in-memory subgraph sampling path is enabled (`featureFlags.should_run_glt_backend`), automatically
-  unenumerates inference outputs by joining the enumerated embedding or prediction tables with the enumeration mapping
-  tables written by the Data Preprocessor.
+- When the in-memory subgraph sampling path is enabled (`featureFlags.should_run_glt_backend`, on by default),
+  automatically unenumerates inference outputs by joining the enumerated embedding or prediction tables with the
+  enumeration mapping tables written by the Data Preprocessor.
 - Instantiates the user-defined post processor class from `postProcessorConfig.postProcessorClsPath`, if one is
   configured.
 - Writes any returned evaluation metrics to the configured post-processor metrics path.

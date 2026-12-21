@@ -213,6 +213,8 @@ class _GlobalIdNeighborSampler(NeighborSampler):
 
     Negative sampling and subgraph extraction read ``indptr`` without ``sample_one_hop``, so they
     raise when the topologies store only the owned rows.
+    They also raise when any topology stores int32 row pointers, which GLT's negative sampler and
+    subgraph operator do not read (see :func:`gigl.utils.csr.select_indptr_dtype`).
 
     Args:
         *args: Positional arguments of GLT's ``NeighborSampler``.
@@ -250,15 +252,32 @@ class _GlobalIdNeighborSampler(NeighborSampler):
         )
         return super().sample_one_hop(local_seeds, req_num, etype)
 
+    def _has_int32_row_pointers(self) -> bool:
+        """Whether any topology of the sampled graph stores int32 row pointers."""
+        graphs: list[Graph]
+        if isinstance(self.graph, dict):
+            graphs = list(self.graph.values())
+        else:
+            graphs = [self.graph]
+        for graph in graphs:
+            if graph.topo.indptr.dtype == torch.int32:
+                return True
+        return False
+
     def lazy_init_neg_sampler(self) -> None:
         """Build GLT's negative sampler when negative sampling is on.
 
         Raises:
-            ValueError: If negative sampling is on and the topologies store only the owned rows.
+            ValueError: If negative sampling is on and the topologies store only the owned rows
+                or int32 row pointers.
         """
         if self.with_neg and self._is_range_partitioned_compact:
             raise ValueError(
                 "Negative sampling is not supported on a range-partitioned compact topology"
+            )
+        if self.with_neg and self._has_int32_row_pointers():
+            raise ValueError(
+                "Negative sampling is not supported on a topology with int32 row pointers"
             )
         super().lazy_init_neg_sampler()
 
@@ -266,11 +285,15 @@ class _GlobalIdNeighborSampler(NeighborSampler):
         """Build GLT's subgraph operator.
 
         Raises:
-            ValueError: If the topologies store only the owned rows.
+            ValueError: If the topologies store only the owned rows or int32 row pointers.
         """
         if self._is_range_partitioned_compact:
             raise ValueError(
                 "Subgraph extraction is not supported on a range-partitioned compact topology"
+            )
+        if self._has_int32_row_pointers():
+            raise ValueError(
+                "Subgraph extraction is not supported on a topology with int32 row pointers"
             )
         super().lazy_init_subgraph_op()
 
@@ -296,6 +319,9 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         fetched through one ``FusedDistFeature`` per entity kind, with one request per partition per type. Node labels
         ride in the same request as the node features. The lookups are stored in GLT's ``dist_node_feature`` and
         ``dist_edge_feature`` attributes.
+
+        With ``collect_features`` and a dataset that has cached node features, the node lookup serves the remote ids
+        among them from those rows instead of asking their owners.
 
         GLT's constructor runs as :meth:`_init_glt_sampler`, a copy that builds ``self.sampler`` as a
         ``_GlobalIdNeighborSampler``.
@@ -339,6 +365,14 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                 self.device,
                 node_labels=data.node_labels,
             )
+        # Without collect_features the fused row holds labels only and does not match the cached rows.
+        if (
+            collect_features
+            and data is not None
+            and self.dist_node_feature is not None
+            and data.cached_node_features is not None
+        ):
+            self.dist_node_feature.attach_cached_rows(data.cached_node_features)
         if collect_features and data is not None:
             if self.with_edge:
                 self.dist_edge_feature = build_fused_dist_feature(

@@ -29,9 +29,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `GIGL_NATIVE_NEIGHBOR_LOOKUP=off` it is a Python callee that delegates to GLT's. Single-edge-type hops (k-hop
   sampling, and PPR with merging off) send the same request with one edge type, so every remote one-hop lookup uses one
   code path by @mkolodner-sc
+- Add the `data_preprocessor_hashed_node_enumeration` feature flag. When it is `true`, the data preprocessor enumerates
+  node ids in the order of a hash of the original id, so each partition holds a pseudo-random sample of the nodes. It
+  defaults to `false`, which keeps the sorted order of the original ids. Enumerated ids differ between the two orders:
+  retrain models with one learned embedding per node (for example `LightGCN`) when you turn the flag on by
+  @kmontemayor2-sc
+- Add `num_cached_node_feature_rows` to `build_dataset` and `build_storage_dataset` (an int for homogeneous data, or a
+  dict of node type to count), which makes every machine keep a copy of the feature rows of the most-sampled nodes that
+  other machines own, so samplers read them from local shared memory instead of requesting them from the machine that
+  owns them. Batches are identical with and without it; the rows are on `DistDataset.cached_node_features` by
+  @kmontemayor2-sc
 
 ### Changed
 
+- **Breaking:** the `should_run_glt_backend` feature flag defaults to `"True"`, so task configs that leave it unset run
+  the in-memory (GLT) trainer, inferencer and post-processing. Tabularized pipelines (Subgraph Sampler, Split Generator,
+  V1 trainer and inferencer) must set `should_run_glt_backend: "False"` explicitly by @kmontemayor2-sc
 - Building gigl-core from source needs the standalone Asio headers: `libasio-dev` on Ubuntu or Debian, `asio` on
   Homebrew. `gigl-core/requirements/install_cpp_deps.sh` (run by `make install_dev_deps`) and every image install it;
   CMake fails at configure time, naming the package, when the headers are missing by @kmontemayor2-sc
@@ -39,6 +52,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   instead of glibc malloc, so GLT sampler worker processes return freed memory to the OS rather than growing for the
   whole job. Set `LD_PRELOAD=` (empty) in the container environment to go back to glibc malloc. The Dataflow image is
   unchanged by @kmontemayor2-sc
+- Store the compact CSR row pointers (`indptr`) as int32 when the partition's edge count for an edge type fits, in both
+  the rank-local and the full-range row layout, halving the one array sized by the node-id range. Add
+  `0003-glt-int32-indptr.patch` so the GLT build reads it; samplers it does not cover reject int32 rows with an error.
+  Anything that reads `Topology.indptr` must not assume int64. GiGL's samplers raise `ValueError` when negative sampling
+  or subgraph extraction is requested on int32 row pointers by @mkolodner-sc
 
 ### Fixed
 
@@ -53,6 +71,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Computing degree tensors no longer builds full-size int64 copies of the degrees on the host, and the degree all-reduce
   holds one int64 slice on the process-group device at a time, which lowers peak memory per rank on large graphs.
   Results are unchanged by @mkolodner-sc
+- PPR graph transformer sequences break exact PPR-weight ties by destination node type instead of the batch's edge type
+  insertion order. Within a node type, ties keep the PPR kernel's order (global node id), which was already
+  batch-independent. Forward push splits residual equally, so a seed's hop-1 neighbors of different node types often
+  tie; a seed sampled in an ABLP batch (with its co-seeded positive) and in a node-only batch (as a random negative, or
+  at inference) could get its tied tokens in different slots, which positional encoding then exposes. Sequences without
+  cross-type ties are unchanged. Retrain PPR graph transformer models trained before this change, since their tied
+  tokens move to different slots. (by @mkolodner-sc)
 
 ## [0.4.0] - Nov 19, 2026
 
