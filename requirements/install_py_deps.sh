@@ -3,11 +3,7 @@ set -e
 set -x
 
 DEV=0  # Flag to install dev dependencies.
-# Flag to skip installing GiGL lib dependencies, i.e. only uv will be installed.
-SKIP_GIGL_LIB_DEPS_INSTALL=0
-# Flag to skip GLT post install. Note: if SKIP_GIGL_LIB_DEPS_INSTALL=1,
-# GLT will never be installed (i.e. SKIP_GLT_POST_INSTALL flag will be treated as set to 1)
-SKIP_GLT_POST_INSTALL=0
+SKIP_GLT_POST_INSTALL=0  # Flag to skip GLT post install.
 
 
 for arg in "$@"
@@ -15,10 +11,6 @@ do
     case $arg in
     --dev)
         DEV=1
-        shift
-        ;;
-    --skip-gigl-lib-deps-install)
-        SKIP_GIGL_LIB_DEPS_INSTALL=1
         shift
         ;;
     --skip-glt-post-install)
@@ -135,11 +127,7 @@ install_gigl_lib_deps() {
 ### Main Script ###
 main() {
     install_uv
-
-    if [[ $SKIP_GIGL_LIB_DEPS_INSTALL -eq 0 ]]
-    then
-        install_gigl_lib_deps
-    fi
+    install_gigl_lib_deps
 }
 
 main
