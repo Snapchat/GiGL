@@ -222,6 +222,13 @@ struct Header {
 static_assert(sizeof(Header) == 8);
 ```
 
+Use a `switch` to dispatch on an enum. With no `default`, the compiler (`-Wall`) warns when a `case` for an enumerator
+is missing; an `if`/`else if` chain gets no such warning. The two forms compile to the same code for a few cases, so
+speed does not decide.
+
+Use `if` when there are one or two values to test, or when the condition is not one value compared against constants: a
+range, a string, or several variables. A `switch` matches integer and enum constants only.
+
 ### Constants
 
 Constants in headers are `inline constexpr`. A plain namespace-scope `constexpr` has internal linkage, so every
@@ -236,18 +243,9 @@ inline constexpr int64_t kMaxBatchSize = 1024;  // header
 enum class MessageKind : uint8_t { Request, Response };
 ```
 
-### Name an algorithm by what it is and say where it is used
-
-A class such as a hash or a codec gets a comment naming the published algorithm, why it was chosen over the
-standard-library alternative, and whether it is on a hot path.
-
 ### Comments describe the code as it stands
 
 Do not write history in comments ("as before", "unchanged", "not supported yet"). That belongs in the commit message.
-
-### Versioned formats
-
-A versioned format starts at version 1. Change the version only when a format that is already on `main` changes.
 
 ### Output parameters come last
 
@@ -304,8 +302,7 @@ const std::vector<Entry>* takeEntries(size_t count);          // bad: null means
 
 ### Pass primitives by value
 
-Pass arithmetic types, `bool`, enums, raw pointers and small views (`std::string_view`) by value, not by const
-reference. A const reference to a primitive adds an indirection, lets the value alias other memory, and saves no copy.
+Pass arithmetic types, `bool`, enums and raw pointers by value, not by const reference. A const reference to a primitive adds an indirection, lets the value alias other memory, and saves no copy.
 Use `const T&` for types that are costly to copy (containers, `std::string`, tensors), and for `T` in generic code where
 the size is unknown.
 
