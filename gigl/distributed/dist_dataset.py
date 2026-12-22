@@ -1,6 +1,7 @@
 # Originally taken from https://github.com/alibaba/graphlearn-for-pytorch/blob/main/graphlearn_torch/python/distributed/dist_dataset.py
 
 import gc
+import threading
 import time
 from collections.abc import Mapping, MutableMapping
 from multiprocessing.reduction import ForkingPickler
@@ -231,6 +232,7 @@ class DistDataset(glt.distributed.DistDataset):
         self._native_neighbor_server: Optional["neighbor_fetch.NeighborFetchServer"] = (
             None
         )
+        self._native_neighbor_server_stop_event: Optional[threading.Event] = None
         self._cached_node_features: Optional[
             Union[CachedFeatureRows, dict[NodeType, CachedFeatureRows]]
         ] = cached_node_features

@@ -45,6 +45,7 @@ from gigl.distributed.sampler_options import (
 from gigl.distributed.utils import native_feature_fetch
 from gigl.distributed.utils.fused_feature import CachedFeatureRows
 from gigl.distributed.utils.native_neighbor_fetch import resolve_peer_addresses
+from gigl.distributed.utils.sampling_stats import SamplingStats
 from tests.test_assets.distributed.feature_fetch_sampler import (
     bare_sampler,
     build_fused_features,
@@ -303,6 +304,7 @@ class NativeFeatureFetchSamplerTest(TestCase):
             self._client_dataset, client, index_by_key, features_of_client
         )
         server.take_counters()
+        tcp_sampler._stats = SamplingStats("TEST", every_n_batches=100, scope="test")
         tcp_values = loop.run_until_complete(tcp_sampler._fetch_features(requests))
         # Only users 7 and 8 and tags 1 and 3 reach the peer.
         self.assertEqual(server.take_counters()["feature_rows"], 4)
@@ -318,6 +320,32 @@ class NativeFeatureFetchSamplerTest(TestCase):
         self.assert_tensor_equality(
             tcp_values[0][0][:, 0], torch.tensor([0.0, 5, 7, 6, 2, 8])
         )
+        counters = tcp_sampler._stats._values
+        for key, expected in {
+            "feat_remote_rows.user": 2,
+            "feat_hot_rows.user": 2,
+            "feat_remote_rows.item": 0,
+            "feat_hot_rows.item": 3,
+            "feat_remote_rows.tag": 2,
+            "feat_hot_rows.tag": 0,
+        }.items():
+            self.assertEqual(counters[key], expected, key)
+
+        # Without the cached copy every non-local row is remote and none is hot.
+        uncached_features = build_fused_features(
+            self._client_dataset, collect_features=True, with_edge=False
+        )
+        uncached_sampler = bare_sampler(
+            self._client_dataset, client, index_by_key, uncached_features
+        )
+        uncached_sampler._stats = SamplingStats(
+            "TEST", every_n_batches=100, scope="test"
+        )
+        loop.run_until_complete(uncached_sampler._fetch_features(requests))
+        uncached_counters = uncached_sampler._stats._values
+        self.assertEqual(uncached_counters["feat_hot_rows.user"], 0)
+        self.assertEqual(uncached_counters["feat_remote_rows.user"], 4)
+        self.assertEqual(uncached_counters["feat_remote_rows.item"], 3)
 
 
 _STALLED_PEER_REQUEST_TIMEOUT_SECONDS: Final[str] = "30"
