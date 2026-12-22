@@ -208,6 +208,13 @@ switch (kind) {
 }
 ```
 
+Use a `switch` to dispatch on an enum. With no `default`, the compiler (`-Wall`) warns when a `case` for an enumerator
+is missing; an `if`/`else if` chain gets no such warning. The two forms compile to the same code for a few cases, so
+speed does not decide.
+
+Use `if` when there are one or two values to test, or when the condition is not one value compared against constants: a
+range, a string, or several variables. A `switch` matches integer and enum constants only.
+
 ### Comment every field of a struct that defines a binary layout
 
 This covers wire formats, shared-memory records and packed files. Say what each field means and its unit. For padding or
@@ -221,13 +228,6 @@ struct Header {
 };
 static_assert(sizeof(Header) == 8);
 ```
-
-Use a `switch` to dispatch on an enum. With no `default`, the compiler (`-Wall`) warns when a `case` for an enumerator
-is missing; an `if`/`else if` chain gets no such warning. The two forms compile to the same code for a few cases, so
-speed does not decide.
-
-Use `if` when there are one or two values to test, or when the condition is not one value compared against constants: a
-range, a string, or several variables. A `switch` matches integer and enum constants only.
 
 ### Constants
 
