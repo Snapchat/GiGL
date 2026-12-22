@@ -90,6 +90,22 @@ def _partition_book_view(
     )
 
 
+def _check_node_partition_books(node_partition_book: object) -> None:
+    """Raises unless every node type's partition book is a ``RangePartitionBook``.
+
+    Args:
+        node_partition_book (object): The book of homogeneous data, or a dict of one book per node type.
+
+    Raises:
+        ValueError: As ``_partition_book_view``.
+    """
+    books = [node_partition_book]
+    if isinstance(node_partition_book, dict):
+        books = list(node_partition_book.values())
+    for book in books:
+        _partition_book_view(cast(Union[torch.Tensor, RangePartitionBook], book))
+
+
 def _stores_by_type(
     stores: Optional[Union[Feature, dict[NodeType, Feature], dict[EdgeType, Feature]]],
 ) -> dict[Optional[Union[NodeType, EdgeType]], Feature]:
