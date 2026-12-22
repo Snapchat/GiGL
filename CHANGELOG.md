@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Add `GIGL_FEATURE_TRANSPORT=tcp`, which makes the samplers fetch remote node and edge features over GiGL's native TCP
+  servers instead of torch RPC (the default). It needs range partitioning, which is what GiGL's partitioner builds, and
+  raises `ValueError` on a tensor partition book by @kmontemayor2-sc
 - Add `GIGL_PPR_NEIGHBOR_TRANSPORT=tcp`, which makes PPR sampling fetch remote neighbors over GiGL's native TCP servers
   instead of torch RPC (the default). It needs range partitioning, which is what GiGL's partitioner builds, and raises
   `ValueError` on a tensor partition book by @kmontemayor2-sc
