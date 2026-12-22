@@ -302,13 +302,29 @@ const std::vector<Entry>* takeEntries(size_t count);          // bad: null means
 
 ### Pass primitives by value
 
-Pass arithmetic types, `bool`, enums and raw pointers by value, not by const reference. A const reference to a primitive adds an indirection, lets the value alias other memory, and saves no copy.
+Pass arithmetic types, `bool`, enums, raw pointers and small views (`std::string_view`) by value, not by const
+reference. A const reference to a primitive adds an indirection, lets the value alias other memory, and saves no copy.
 Use `const T&` for types that are costly to copy (containers, `std::string`, tensors), and for `T` in generic code where
 the size is unknown.
 
 ```cpp
 void setLimit(int64_t maxBytes, bool enforce);                // good
 void setLimit(const int64_t& maxBytes, const bool& enforce);  // bad
+```
+
+### Take read-only strings as `std::string_view`
+
+A parameter that only reads a string is a `std::string_view`, passed by value. It accepts a `std::string`, a literal and
+a part of a larger buffer with no allocation and no copy.
+
+Keep `const std::string&` when the function passes the text to an API that needs a terminating null (`c_str()`), because
+a view has none. Take a `std::string` by value when the function keeps the text; do not store a view in a member or
+return a view of a local, since a view does not own its characters.
+
+```cpp
+bool isKnownTransport(std::string_view name);         // good: reads only
+bool isKnownTransport(const std::string& name);       // bad: a literal argument allocates a temporary string
+void setName(std::string name) { _name = std::move(name); }  // good: the function keeps the text
 ```
 
 ### Label positional literal arguments

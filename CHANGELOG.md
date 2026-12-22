@@ -43,7 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   or subgraph extraction is requested on int32 row pointers by @mkolodner-sc
 - Add a "Conventions the Tools Do Not Enforce" section to `docs/cpp_style_guide.md` (switch bodies, binary-layout
   comments, header constants, comment style, output parameters last, optionals over nullable pointers, primitives by
-  value, argument comments) and point `CLAUDE.md` at the guide by @kmontemayor2-sc
+  value, `std::string_view` parameters, argument comments) and point `CLAUDE.md` at the guide by @kmontemayor2-sc
 
 ### Fixed
 
