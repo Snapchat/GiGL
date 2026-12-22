@@ -107,6 +107,9 @@ sequenceDiagram
 The client checks `serverPartitionIndex` against the partition it dialed, and checks that its request frames fit in
 `maxFrameBytes`. Both ends of a connection are the same build; the schema fingerprint and the protocol version check it.
 
+The server answers any other first frame with an `Error` (errorCode `Protocol`), and closes the connection after the
+`Error` of a refused handshake.
+
 ## Neighbor request and response
 
 ```mermaid
