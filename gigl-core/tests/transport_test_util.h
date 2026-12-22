@@ -36,6 +36,7 @@
 #include <utility>
 #include <vector>
 
+#include "networking/feature_fetch_client.h"
 #include "networking/neighbor_fetch_client.h"
 #include "networking/neighbor_fetch_server.h"
 #include "networking/partition_routing.h"
@@ -681,6 +682,212 @@ inline std::vector<ServedFeatureType> makeLargeTestFeaturePartition(int32_t part
 inline uint64_t testFeatureFingerprint(const std::vector<ServedFeatureType>& types, int32_t numPartitions) {
     return featureSchemaFingerprint(schemasOf(validateFeatureTypes(types)), numPartitions);
 }
+
+// The range books of a feature fixture: partition p owns testIdRange(idCount, p, numPartitions), where idCount is
+// kTestFeatureEdgeCount for "edge/" types and nodeIdCount for the others.
+inline std::vector<LocalFeatureType> toLocalFeatureTypes(const std::vector<ServedFeatureType>& served,
+                                                         int32_t numPartitions,
+                                                         int64_t nodeIdCount = kTestFeatureNodeCount) {
+    std::vector<LocalFeatureType> local;
+    for (const ServedFeatureType& type : served) {
+        const int64_t idCount = type.key.rfind("edge/", 0) == 0 ? kTestFeatureEdgeCount : nodeIdCount;
+        std::vector<int64_t> upperBounds;
+        for (int32_t partition = 0; partition < numPartitions; ++partition) {
+            upperBounds.push_back(testIdRange(idCount, partition, numPartitions).end);
+        }
+        local.push_back(LocalFeatureType{type, PartitionBookView(torch::tensor(upperBounds, torch::kLong))});
+    }
+    return local;
+}
+
+// The correct FeatureResponse frame for `subRequests` over `types`: each sub-response carries the requested stores of
+// every id, in the order of the ids, gathered with the same kernel as the server (and the client's local rows).
+inline std::vector<uint8_t> makeFeatureResponseFrame(uint64_t requestId,
+                                                     const std::vector<ValidatedFeatureType>& types,
+                                                     const std::vector<FeatureSubRequest>& subRequests) {
+    std::vector<FeatureSubResponse> entries;
+    uint64_t rowsBytes = 0;
+    for (const FeatureSubRequest& subRequest : subRequests) {
+        const ValidatedFeatureType& type = types.at(subRequest.featureTypeId);
+        const auto rowBytes = static_cast<uint64_t>(wireRowBytes(type, subRequest.storeMask));
+        entries.push_back(FeatureSubResponse{
+            subRequest.subRequestId, /*status=*/0, subRequest.storeMask, subRequest.ids.size(), rowBytes});
+        rowsBytes += subRequest.ids.size() * rowBytes;
+    }
+    const uint64_t frameBytes = featureResponseFrameBytes(entries.size(), rowsBytes);
+    std::vector<uint8_t> frame(frameBytes);
+    writeFeatureResponseHead(requestId, entries, frameBytes, frame.data());
+    uint8_t* rows = frame.data() + featureResponseHeadBytes(entries.size());
+    for (size_t index = 0; index < subRequests.size(); ++index) {
+        const FeatureSubRequest& subRequest = subRequests[index];
+        const ValidatedFeatureType& type = types.at(subRequest.featureTypeId);
+        int64_t wireOffset = 0;
+        for (const FeatureStore featureStore : kFeatureStores) {
+            if (!hasStore(subRequest.storeMask, storeMaskOf(featureStore))) {
+                continue;
+            }
+            const gigl::RegisteredFeatureColumns& columns = *type.stores[storeIndex(featureStore)];
+            gatherFeatureColumns(columns,
+                                 subRequest.ids.data(),
+                                 static_cast<int64_t>(subRequest.ids.size()),
+                                 /*destinationRows=*/std::nullopt,
+                                 rows + wireOffset,
+                                 static_cast<int64_t>(entries[index].rowBytes));
+            wireOffset += columns.rowBytes;
+        }
+        rows += subRequest.ids.size() * entries[index].rowBytes;
+    }
+    return frame;
+}
+
+// A correct feature server for one partition of makeTestFeaturePartition that answers the HANDSHAKE at once and every
+// FEATURE_REQUEST after `replyDelay`, with its own Asio thread and no NeighborFetchServer code.
+class DelayedFeatureTestServer {
+public:
+    DelayedFeatureTestServer(int32_t partitionIndex, int32_t numPartitions, std::chrono::milliseconds replyDelay)
+        : _types(validateFeatureTypes(makeTestFeaturePartition(partitionIndex, numPartitions))),
+          _server(makeHandler(partitionIndex, replyDelay)) {}
+
+    uint16_t port() const {
+        return _server.port();
+    }
+
+    // How many different connections have carried a FEATURE_REQUEST so far.
+    size_t connectionsThatCarriedRequests() const {
+        const std::lock_guard<std::mutex> lock(_requestConnections->mutex);
+        return _requestConnections->connections.size();
+    }
+
+private:
+    struct RequestConnections {
+        std::mutex mutex;
+        std::set<const void*> connections;
+    };
+
+    test_server_detail::TestConnection::FrameHandler makeHandler(int32_t partitionIndex,
+                                                                 std::chrono::milliseconds replyDelay) {
+        const std::vector<ValidatedFeatureType>* types = &_types;
+        const std::shared_ptr<RequestConnections> requestConnections = _requestConnections;
+        return [partitionIndex, replyDelay, types, requestConnections](
+                   const std::shared_ptr<test_server_detail::TestConnection>& connection,
+                   const FrameHeader& header,
+                   std::vector<uint8_t>& payload) {
+            if (header.messageType == MessageType::Handshake) {
+                connection->send(encodeHandshakeAck(header.requestId,
+                                                    HandshakeAckMessage{static_cast<uint32_t>(partitionIndex),
+                                                                        test_server_detail::kTestMaxFrameBytes}));
+                return true;
+            }
+            if (header.messageType != MessageType::FeatureRequest) {
+                return false;
+            }
+            {
+                const std::lock_guard<std::mutex> lock(requestConnections->mutex);
+                requestConnections->connections.insert(connection.get());
+            }
+            std::vector<FeatureSubRequest> subRequests;
+            if (decodeFeatureRequest(header, payload.data(), payload.size(), subRequests).status != DecodeStatus::Ok) {
+                return false;
+            }
+            auto frame =
+                std::make_shared<std::vector<uint8_t>>(makeFeatureResponseFrame(header.requestId, *types, subRequests));
+            auto timer = std::make_shared<asio::steady_timer>(connection->executor(), replyDelay);
+            timer->async_wait([connection, frame, timer](asio::error_code error) {
+                if (!error) {
+                    connection->send(*frame);
+                }
+            });
+            return true;
+        };
+    }
+
+    std::vector<ValidatedFeatureType> _types;
+    std::shared_ptr<RequestConnections> _requestConnections = std::make_shared<RequestConnections>();
+    test_server_detail::TestFrameServer _server;
+};
+
+// Answers a HANDSHAKE with HANDSHAKE_ACK(partitionIndex), then every FEATURE_REQUEST with the bytes `reply` returns.
+// With stallAfterBytes set, it writes only the first stallAfterBytes bytes of the first reply and holds the rest, and
+// every later reply whole, until release() is called (or the server is destroyed), so a test can freeze a reply
+// half-sent without any sleep.
+class ScriptedFeatureTestServer {
+public:
+    using Reply = std::function<std::vector<uint8_t>(const FrameHeader&, const std::vector<FeatureSubRequest>&)>;
+
+    ScriptedFeatureTestServer(int32_t partitionIndex, Reply reply, std::optional<size_t> stallAfterBytes = std::nullopt)
+        : _state(std::make_shared<State>(State{partitionIndex, std::move(reply), stallAfterBytes, {}, false})),
+          _server(makeHandler(_state)) {}
+
+    uint16_t port() const {
+        return _server.port();
+    }
+
+    // Sends the held bytes. Idempotent.
+    void release() {
+        const std::shared_ptr<State> state = _state;
+        _server.post([state] {
+            state->released = true;
+            for (const Held& held : state->held) {
+                held.connection->send(held.bytes);
+            }
+            state->held.clear();
+        });
+    }
+
+private:
+    struct Held {
+        std::shared_ptr<test_server_detail::TestConnection> connection;
+        std::vector<uint8_t> bytes;
+    };
+
+    // Touched by the server's IO thread only.
+    struct State {
+        int32_t partitionIndex;
+        Reply reply;
+        std::optional<size_t> stallAfterBytes;
+        std::deque<Held> held;
+        bool released;
+    };
+
+    static test_server_detail::TestConnection::FrameHandler makeHandler(const std::shared_ptr<State>& state) {
+        return [state](const std::shared_ptr<test_server_detail::TestConnection>& connection,
+                       const FrameHeader& header,
+                       std::vector<uint8_t>& payload) {
+            if (header.messageType == MessageType::Handshake) {
+                connection->send(encodeHandshakeAck(header.requestId,
+                                                    HandshakeAckMessage{static_cast<uint32_t>(state->partitionIndex),
+                                                                        test_server_detail::kTestMaxFrameBytes}));
+                return true;
+            }
+            if (header.messageType != MessageType::FeatureRequest) {
+                return false;
+            }
+            std::vector<FeatureSubRequest> subRequests;
+            if (decodeFeatureRequest(header, payload.data(), payload.size(), subRequests).status != DecodeStatus::Ok) {
+                return false;
+            }
+            std::vector<uint8_t> bytes = state->reply(header, subRequests);
+            const bool stalling = state->stallAfterBytes.has_value() && !state->released;
+            if (!stalling) {
+                connection->send(std::move(bytes));
+            } else if (!state->held.empty()) {
+                state->held.push_back(Held{connection, std::move(bytes)});
+            } else {
+                const size_t prefixBytes = std::min(*state->stallAfterBytes, bytes.size());
+                if (prefixBytes > 0) {
+                    connection->send(
+                        std::vector<uint8_t>(bytes.begin(), bytes.begin() + static_cast<int64_t>(prefixBytes)));
+                }
+                state->held.push_back(Held{
+                    connection, std::vector<uint8_t>(bytes.begin() + static_cast<int64_t>(prefixBytes), bytes.end())});
+            }
+            return true;
+        };
+    }
+
+    std::shared_ptr<State> _state;
+    test_server_detail::TestFrameServer _server;
+};
 
 // A TCP relay between a client under test and a real server. Bytes from the client reach the server at once. The
 // server's bytes reach the client shaped as `Shape` says, so a test can make the client see a reply in two reads at any
