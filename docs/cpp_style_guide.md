@@ -184,8 +184,29 @@ Do not stack several `case` labels on one body. When several values share behavi
 or a small predicate instead. `bugprone-branch-clone` rejects repeated identical branches, so a table is the form that
 passes lint.
 
-Handle every enumerator explicitly. Use `default` only for values that come from outside the program (e.g. bytes off a
-socket).
+Handle every enumerator explicitly, so that the compiler reports a new enumerator that no `case` covers. Use `default`
+only for values that come from outside the program (e.g. bytes off a socket).
+
+```cpp
+// good: one label per body, every enumerator named, no default
+switch (kind) {
+    case MessageKind::Request:
+        return handleRequest(frame);
+    case MessageKind::Response:
+        return handleResponse(frame);
+    case MessageKind::Error:
+        return handleError(frame);
+}
+
+// bad: stacked labels, and default hides an enumerator that is added later
+switch (kind) {
+    case MessageKind::Request:
+    case MessageKind::Response:
+        return handleFrame(frame);
+    default:
+        return handleError(frame);
+}
+```
 
 ### Comment every field of a struct that defines a binary layout
 
@@ -249,6 +270,29 @@ ownership is the point.
 The same rule covers containers and parameters. When "absent" and "empty" mean different things, wrap the container:
 `std::optional<std::vector<T>>`, not a pointer to a vector and not an empty vector that stands for "absent". An optional
 input is a `std::optional<T>` parameter (or `const std::optional<T>&` for a large `T`), not a pointer that may be null.
+
+An optional reference to a container that must not be copied is
+`std::optional<std::reference_wrapper<const std::vector<T>>>`, because `std::optional<std::vector<T>&>` does not compile
+in C++17. Return `std::cref(member)` or `std::nullopt`, and read the vector with `->get()`. The referenced container
+must outlive the optional, as with any reference. Prefer `std::optional<std::vector<T>>` when the callee creates the
+vector, since the move is free.
+
+```cpp
+// good: a view of a member that may not exist, with no copy
+std::optional<std::reference_wrapper<const std::vector<int64_t>>> neighborsOf(int64_t nodeId) const {
+    auto found = _neighbors.find(nodeId);
+    if (found == _neighbors.end()) {
+        return std::nullopt;
+    }
+    return std::cref(found->second);
+}
+
+if (auto neighbors = graph.neighborsOf(nodeId)) {
+    for (int64_t neighbor : neighbors->get()) { ... }
+}
+
+const std::vector<int64_t>* neighborsOf(int64_t nodeId) const;  // bad: null for an unknown node
+```
 
 ```cpp
 std::optional<MessageTypeRules> rulesOf(MessageType type);  // good: empty for an unknown type
