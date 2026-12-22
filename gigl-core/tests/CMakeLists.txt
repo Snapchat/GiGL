@@ -24,30 +24,6 @@ fetchcontent_makeavailable(googletest)
 enable_testing()
 
 # ---------------------------------------------------------------------------
-# Torch + kernel library (required by tests that use C++ kernels)
-# ---------------------------------------------------------------------------
-foreach(_prefix IN LISTS CMAKE_PREFIX_PATH)
-  if(NOT TORCH_CMAKE_PREFIX AND EXISTS "${_prefix}/torch/share/cmake")
-    set(TORCH_CMAKE_PREFIX "${_prefix}/torch/share/cmake")
-  endif()
-endforeach()
-find_package(Torch REQUIRED PATHS "${TORCH_CMAKE_PREFIX}")
-
-# Auto-discover all kernel sources under core/. python_*.cpp are pybind11
-# extension entry points that belong to the wheel, not to the test library.
-if(CMAKE_CUDA_COMPILER)
-  file(GLOB_RECURSE _KERNEL_SRCS "${CMAKE_SOURCE_DIR}/core/*.cpp"
-       "${CMAKE_SOURCE_DIR}/core/*.cu")
-else()
-  file(GLOB_RECURSE _KERNEL_SRCS "${CMAKE_SOURCE_DIR}/core/*.cpp")
-endif()
-list(FILTER _KERNEL_SRCS EXCLUDE REGEX ".*/python_[^/]*$")
-
-add_library(gigl_core_kernels STATIC ${_KERNEL_SRCS})
-target_include_directories(gigl_core_kernels PUBLIC "${CMAKE_SOURCE_DIR}/core")
-target_link_libraries(gigl_core_kernels PUBLIC "${TORCH_LIBRARIES}")
-
-# ---------------------------------------------------------------------------
 # Auto-discover test targets
 # ---------------------------------------------------------------------------
 # Any file named *_test.cpp in this directory (or subdirectories) is
@@ -59,6 +35,10 @@ if(CMAKE_CUDA_COMPILER)
 else()
   file(GLOB_RECURSE TEST_SOURCES "*_test.cpp")
 endif()
+
+# wire_format_test is built below with only the torch-free codec, under
+# AddressSanitizer and UBSan; keep it out of the generic loop.
+list(FILTER TEST_SOURCES EXCLUDE REGEX ".*/wire_format_test\\.cpp$")
 
 foreach(test_source ${TEST_SOURCES})
   # Derive a unique binary name from the path relative to this directory, e.g.:
@@ -73,3 +53,24 @@ foreach(test_source ${TEST_SOURCES})
   # CTest entry; GoogleTest itself reports individual TEST() results inside it.
   add_test(NAME ${test_name} COMMAND ${test_name})
 endforeach()
+
+# ---------------------------------------------------------------------------
+# wire_format_test: the codec alone (standard library only), built with
+# AddressSanitizer and UBSan so a decoder over-read or undefined behavior fails
+# the test. It links neither gigl_core_kernels nor torch.
+# ---------------------------------------------------------------------------
+add_executable(wire_format_test wire_format_test.cpp
+               ../core/networking/wire_format.cpp)
+target_include_directories(
+  wire_format_test
+  PRIVATE "${CMAKE_SOURCE_DIR}/core" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(
+  wire_format_test
+  PRIVATE
+    -fsanitize=address,undefined -fno-omit-frame-pointer
+    -fno-sanitize-recover=undefined)
+target_link_options(
+  wire_format_test
+  PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+target_link_libraries(wire_format_test PRIVATE GTest::gtest_main)
+add_test(NAME wire_format_test COMMAND wire_format_test)
