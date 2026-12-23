@@ -12,6 +12,7 @@ How the client finds the servers:
     the client connects to the address of every partition other than its own
 """
 
+import time
 from typing import Any, Final, Optional
 
 import torch
@@ -245,6 +246,30 @@ class NativeFetchDistPPRNeighborSampler(DistPPRNeighborSampler):
     ) -> dict[int, NeighborFetchTensors]:
         """Fetches the neighbors of nodes grouped by integer edge type ID, with one native fetch.
 
+        With sampling statistics on, it reports the keys of the RPC path that have a TCP equivalent (``nbr_rounds``,
+        ``nbr_rpc_count``, ``nbr_issue_ms``, ``nbr_local_ms``, ``nbr_stitch_ms``, ``nbr_reply_mb`` and ``nbr_wait_ms``)
+        and the client's ``tcp_*`` counters.
+
+        ``nbr_wait_ms`` on the TCP path is measured from submit to the result.
+        It includes the merge-window delay, the local reads and the stitch.
+        It is not the same quantity as the RPC path's ``nbr_wait_ms``, which is the wait for remote replies only.
+        Compare the fetch total across transports: ``ppr_neighbor_fetch_ms``, or on the RPC path issue + local + wait +
+        stitch.
+
+        ``nbr_issue_ms`` on the TCP path covers routing and the local reads (so it contains ``nbr_local_ms``) and ends
+        before the requests are handed to the IO thread; on the RPC path it ends before the local reads and includes
+        creating the RPC requests.
+
+        The ``tcp_*`` counters are deltas since the previous successful fetch on this client.
+        With several fetches in flight they are meaningful per stats window, not per fetch.
+        The counters of a failed fetch land on the next successful one.
+
+        The RPC path reports ``nbr_rpc_count``, ``nbr_local_ms``, ``nbr_stitch_ms`` and ``nbr_reply_mb`` only with
+        ``GIGL_SAMPLING_RPC_STATS=1``; the TCP path reports them always.
+
+        There is no ``nbr_req_mb`` (the client does not measure it) and no frontier histogram records: the ids per
+        remote request and the local ids per round are not visible in Python.
+
         Each node's neighbor list is capped at ``self._num_neighbors_per_hop``.
         The result equals ``DistPPRNeighborSampler``'s when no node has more neighbors than that limit; above it the
         sample has the same size but different random draws (see the class docstring).
@@ -268,9 +293,17 @@ class NativeFetchDistPPRNeighborSampler(DistPPRNeighborSampler):
             index = self._fetch_index_by_edge_type_id[edge_type_id]
             ids_by_edge_type_index.append((index, nodes))
             edge_type_id_by_index[index] = edge_type_id
+        stats = self._stats
+        submit_time = time.perf_counter()
         completion = await self._fetch_client.fetch(
             ids_by_edge_type_index, self._num_neighbors_per_hop
         )
+        if stats is not None:
+            stats.add("nbr_wait_ms", (time.perf_counter() - submit_time) * 1e3)
+            for key, value in completion.stats.items():
+                stats.add(key, value)
+            for key, count in self._fetch_client.client.take_counters().items():
+                stats.add(key, count)
         fetched: dict[int, NeighborFetchTensors] = {}
         for index, (neighbors, counts, edge_ids) in completion.rows_by_edge_type_index:
             edge_type_id = edge_type_id_by_index[index]

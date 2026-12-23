@@ -1,5 +1,8 @@
 import asyncio
+import os
 import queue
+import socket
+import time
 import traceback
 from collections import defaultdict
 from dataclasses import dataclass
@@ -19,6 +22,7 @@ from graphlearn_torch.channel import ChannelBase, SampleMessage
 from graphlearn_torch.data import Feature, Graph
 from graphlearn_torch.distributed import DistDataset
 from graphlearn_torch.distributed import DistNeighborSampler as GLTDistNeighborSampler
+from graphlearn_torch.distributed.dist_context import get_context
 from graphlearn_torch.distributed.dist_feature import DistFeature
 from graphlearn_torch.distributed.dist_graph import DistGraph
 from graphlearn_torch.distributed.dist_neighbor_sampler import (
@@ -69,6 +73,7 @@ from gigl.distributed.sampler import (
     POSITIVE_LABEL_METADATA_KEY,
     ABLPNodeSamplerInput,
 )
+from gigl.distributed.utils.feature_fetch_timings import FeatureFetchTimings
 from gigl.distributed.utils.fused_feature import (
     FusedDistFeature,
     FusedFeatureStore,
@@ -81,9 +86,21 @@ from gigl.distributed.utils.native_neighbor_lookup import (
     register_partition_csr,
 )
 from gigl.distributed.utils.partition_routing import group_by_partition
+from gigl.distributed.utils.rpc_stats import (
+    EventLoopLagProbe,
+    payload_bytes,
+    sampling_rpc_stats_enabled,
+)
 from gigl.distributed.utils.sampling_errors import (
     SAMPLING_ERROR_KEY,
     encode_sampling_error,
+)
+from gigl.distributed.utils.sampling_stats import (
+    FrontierStats,
+    SamplingStats,
+    sampling_frontier_stats_enabled,
+    sampling_stats_every_n_batches,
+    tensor_map_bytes,
 )
 from gigl.utils.csr import (
     CompactTopology,
@@ -454,6 +471,26 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         if self._native_neighbor_lookup:
             self._enable_native_feature_lookup_on_all_ranks(feature_transport)
 
+        # Opt-in sampling statistics (``GIGL_SAMPLING_STATS_EVERY_N_BATCHES``). ``None`` keeps every hook on its untimed
+        # path. Why the statistics exist and what they report: gigl/distributed/utils/sampling_stats.py.
+        self._stats: Optional[SamplingStats] = None
+        self._frontier_stats: Optional[FrontierStats] = None
+        self._loop_lag_probe: Optional[EventLoopLagProbe] = None
+        # Whether the RPC statistics of gigl/distributed/utils/rpc_stats.py are on; only ever True with ``_stats`` set.
+        self._rpc_stats_enabled = False
+        every_n_batches = sampling_stats_every_n_batches()
+        if every_n_batches > 0:
+            self._stats = SamplingStats(
+                "GLT_SAMPLING_STATS",
+                every_n_batches=every_n_batches,
+                scope=f"worker={get_context().rank} pid={os.getpid()} host={socket.gethostname()}",
+            )
+            if sampling_frontier_stats_enabled():
+                self._frontier_stats = FrontierStats(self._stats)
+            if sampling_rpc_stats_enabled():
+                self._rpc_stats_enabled = True
+                self._loop_lag_probe = EventLoopLagProbe(self._stats)
+
     def _build_fused_feature_lookups(
         self, data: DistDataset, collect_features: bool
     ) -> tuple[Optional[FusedDistFeature], Optional[FusedDistFeature]]:
@@ -676,12 +713,20 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         ConcurrentEventLoop.__init__(self, self.concurrency)
         self._loop.call_soon_threadsafe(ensure_device, self.device)
 
+    def start_loop(self) -> None:
+        """Starts the event-loop thread and, when RPC statistics are on, the loop-lag probe on it."""
+        super().start_loop()
+        if self._loop_lag_probe is not None:
+            self._loop_lag_probe.start(self._loop)
+
     def shutdown_loop(self) -> None:
-        """Waits for pending tasks and stops the event loop.
+        """Stops the loop-lag probe, then waits for pending tasks and stops the event loop.
 
         With the tcp feature transport, the feature client is shut down first, so a fetch in flight fails and cannot
         hold up the wait for pending tasks, and closed after the loop has stopped.
         """
+        if self._loop_lag_probe is not None:
+            self._loop_lag_probe.stop()
         if self._feature_fetch_client is not None:
             self._feature_fetch_client.client.shutdown()
         super().shutdown_loop()
@@ -820,11 +865,21 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
 
         Lines marked ``# GiGL:`` differ from GLT 0.2.4; everything else is copied.
         """
+        stats = self._stats
+        batch_start = 0.0
+        if stats is not None:
+            batch_start = time.perf_counter()
         # GiGL: the try/except surfaces failures instead of hanging the loader. GLT has no error handling here.
         try:
             sampler_output = await async_func(*args, **kwargs)
             # GiGL: GLT calls the misspelled _colloate_fn here.
-            res = await self._collate_fn(sampler_output)
+            if stats is None:
+                res = await self._collate_fn(sampler_output)
+            else:
+                sample_done = time.perf_counter()
+                res = await self._collate_fn(sampler_output)
+                stats.add("sample_ms", (sample_done - batch_start) * 1e3)
+                stats.add("collate_ms", (time.perf_counter() - sample_done) * 1e3)
         except Exception:
             logger.exception(
                 "Sampling coroutine failed; forwarding error to the loader."
@@ -847,7 +902,14 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             raise  # channel-less mode: propagates via run_task / torch RPC
         if self.channel is None:
             return res
-        self.channel.send(res)
+        if stats is None:
+            self.channel.send(res)
+            return None
+        with stats.timer("send_ms"):
+            self.channel.send(res)
+        stats.add("msg_mb", tensor_map_bytes(res) / 2**20)
+        stats.add("batch_ms", (time.perf_counter() - batch_start) * 1e3)
+        stats.batch_done()
         return None
 
     def _fused_store(self, request: FeatureRequest) -> FusedFeatureStore:
@@ -878,6 +940,7 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         With the tcp feature transport, one native fetch serves every request, and the rows of other partitions come
         from their native servers.
         Otherwise this starts every lookup on the fused feature stores before awaiting any, then awaits them together.
+        Either way the await is timed as ``collate_wait_ms`` when sampling statistics are on.
 
         Args:
             requests: The lookups of the batch, node types first and then edge types.
@@ -893,16 +956,32 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                 self._feature_fetch_client, requests
             )
         futures: list[asyncio.Future[FetchedFeatureRows]] = []
+        timings: Optional[FeatureFetchTimings] = None
+        if self._stats is not None:
+            timings = FeatureFetchTimings()
         for request in requests:
             if request.kind == "node":
                 feature = self.dist_node_feature
             else:
                 feature = self.dist_edge_feature
             assert feature is not None
-            futures.append(
-                wrap_torch_future(feature.async_get(request.ids, request.entity_type))
-            )
-        return list(await asyncio.gather(*futures))
+            if timings is None:
+                # Called exactly as without statistics, so a lookup with the older signature keeps working.
+                lookup = feature.async_get(request.ids, request.entity_type)
+            else:
+                lookup = feature.async_get(
+                    request.ids, request.entity_type, timings=timings
+                )
+            futures.append(wrap_torch_future(lookup))
+        # ``timings`` is only ``None`` when ``_stats`` is, the second test narrows its type.
+        if self._stats is None or timings is None:
+            return list(await asyncio.gather(*futures))
+        issue_end_seconds = time.perf_counter()
+        with self._stats.timer("collate_wait_ms"):
+            values = list(await asyncio.gather(*futures))
+        # Reported only after every lookup succeeded, so a failed batch reports no ``feat_*`` keys, as on tcp.
+        timings.report(self._stats, issue_end_seconds)
+        return values
 
     async def _fetch_features_over_tcp(
         self, client: "AsyncFeatureFetchClient", requests: list[FeatureRequest]
@@ -913,6 +992,10 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
 
         Node ids of other partitions whose rows are cached on this machine (``FusedDistFeature.attach_cached_rows``) are
         not sent; their rows come from the cached copy, as on the RPC path.
+
+        With sampling statistics on, ``feat_remote_rows.<node type>`` counts the rows of each node type that are
+        requested from other partitions, and ``feat_hot_rows.<node type>`` those that the cached copy serves; the node
+        type of homogeneous data is ``homogeneous``.
 
         Args:
             client: The feature fetch client of this sampler.
@@ -935,6 +1018,8 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
         cached_by_request: list[
             Optional[tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]]
         ] = []
+        # (node type, rows requested from other partitions, rows served from the cached copy) per node request.
+        node_row_counts: list[tuple[str, int, int]] = []
         for request in requests:
             fused_store = self._fused_store(request)
             type_index = self._feature_type_index_by_key[
@@ -946,24 +1031,40 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                 None
             )
             node_feature = self.dist_node_feature
-            if (
-                request.kind == "node"
-                and node_feature is not None
-                and node_feature.has_cached_rows
-            ):
-                _, cached_reply = node_feature.route_with_cached_rows(
-                    ids, request.entity_type
-                )
-                if cached_reply is not None:
-                    is_sent = torch.ones(ids.numel(), dtype=torch.bool)
-                    is_sent[cached_reply[1]] = False
-                    sent_positions = torch.nonzero(is_sent).flatten()
-                    ids = ids[sent_positions]
-                    cached = (sent_positions, cached_reply)
+            if request.kind == "node" and node_feature is not None:
+                if self._stats is not None or node_feature.has_cached_rows:
+                    partition_ids, cached_reply = node_feature.route_with_cached_rows(
+                        ids, request.entity_type
+                    )
+                    num_cached = 0
+                    if cached_reply is not None:
+                        is_sent = torch.ones(ids.numel(), dtype=torch.bool)
+                        is_sent[cached_reply[1]] = False
+                        sent_positions = torch.nonzero(is_sent).flatten()
+                        ids = ids[sent_positions]
+                        cached = (sent_positions, cached_reply)
+                        num_cached = cached_reply[1].numel()
+                    num_remote = int(
+                        (partition_ids != node_feature.partition_idx).sum()
+                    )
+                    node_type = request.entity_type or "homogeneous"
+                    node_row_counts.append((str(node_type), num_remote, num_cached))
             cached_by_request.append(cached)
             items.append((type_index, mask, ids))
         future = client.start_fetch(items)
-        completion = await future
+        if self._stats is None:
+            completion = await future
+        else:
+            with self._stats.timer("collate_wait_ms"):
+                completion = await future
+            # A failed fetch raised at the await above, so these maps are only read for a successful completion.
+            for key, value in completion.stats.items():
+                self._stats.add(key, value)
+            for key, count in client.client.take_counters().items():
+                self._stats.add(key, count)
+            for node_type, num_remote, num_cached in node_row_counts:
+                self._stats.add(f"feat_remote_rows.{node_type}", num_remote)
+                self._stats.add(f"feat_hot_rows.{node_type}", num_cached)
         values: list[FetchedFeatureRows] = []
         for request, rows, cached in zip(
             requests, completion.rows_by_item, cached_by_request, strict=True
@@ -1050,6 +1151,8 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
             packed_key: str,
             node_labels_key: Optional[str] = None,
         ) -> None:
+            if self._stats is not None:
+                self._stats.add(f"feature_rows.{raw_key}", ids.numel())
             requests.append(
                 FeatureRequest(
                     kind=kind,
@@ -1544,6 +1647,10 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                 )
             return cached_outputs
 
+        stats = self._stats
+        issue_start = 0.0
+        if stats is not None:
+            issue_start = time.perf_counter()
         node_pb_all = self.dist_graph.node_pb
         srcs_by_etype_on_device: dict[Optional[EdgeType], torch.Tensor] = {}
         # The (edge type, ids, orders) of each local lookup, run after the remote requests are sent.
@@ -1579,6 +1686,14 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
 
         # One RPC per remote partition, carrying every edge type routed there.
         rpc_requests = list(requests_by_partition.items())
+        frontier_stats = self._frontier_stats
+        if frontier_stats is not None:
+            for _, requests in rpc_requests:
+                frontier_stats.record_request(sum(ids.numel() for _, ids in requests))
+            frontier_stats.record_round(
+                len(rpc_requests),
+                sum(p_ids.numel() for _, p_ids, _ in local_requests),
+            )
 
         # GLT's callee replies with ``NeighborOutput``s; the native lookup with the tuples of their fields.
         futs: list[
@@ -1611,6 +1726,21 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                     )
                 )
 
+        local_start = 0.0
+        if stats is not None:
+            local_start = time.perf_counter()
+            stats.add("nbr_issue_ms", (local_start - issue_start) * 1e3)
+            stats.add("nbr_rounds", 1)
+            if self._rpc_stats_enabled:
+                stats.add("nbr_rpc_count", len(rpc_requests))
+                stats.add(
+                    "nbr_req_mb",
+                    sum(
+                        payload_bytes([ids for _, ids in requests])
+                        for _, requests in rpc_requests
+                    )
+                    / 2**20,
+                )
         # The local lookups run while the remote requests are in flight.
         local_results: dict[Optional[EdgeType], list[PartialNeighborOutput]] = (
             defaultdict(list)
@@ -1622,6 +1752,11 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                 )
             )
 
+        wait_start = 0.0
+        if stats is not None:
+            wait_start = time.perf_counter()
+            if self._rpc_stats_enabled:
+                stats.add("nbr_local_ms", (wait_start - local_start) * 1e3)
         remote_outputs: dict[tuple[int, Optional[EdgeType]], NeighborOutput] = {}
         if futs:
             res_fut_list = await wrap_torch_future(torch.futures.collect_all(futs))
@@ -1633,7 +1768,13 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                     if self._native_neighbor_lookup:
                         reply = NeighborOutput(*reply)
                     remote_outputs[(pidx, etype)] = reply
+                    if stats is not None and self._rpc_stats_enabled:
+                        stats.add("nbr_reply_mb", payload_bytes(reply) / 2**20)
 
+        stitch_start = 0.0
+        if stats is not None:
+            stitch_start = time.perf_counter()
+            stats.add("nbr_wait_ms", (stitch_start - wait_start) * 1e3)
         results: dict[Optional[EdgeType], NeighborOutput] = {}
         for etype, srcs in srcs_by_etype_on_device.items():
             partition_results = list(local_results[etype])
@@ -1654,6 +1795,8 @@ class BaseDistNeighborSampler(GLTDistNeighborSampler):
                     )
                 )
             results[etype] = self._stitch_sample_results(srcs, partition_results)
+        if stats is not None and self._rpc_stats_enabled:
+            stats.add("nbr_stitch_ms", (time.perf_counter() - stitch_start) * 1e3)
         return results
 
     async def _sample_from_nodes(
