@@ -1,0 +1,120 @@
+"""Tests for choosing the cached node feature rows, checking the request, and carrying the rows through IPC."""
+
+from multiprocessing.reduction import ForkingPickler
+from typing import Any
+from unittest import mock
+
+import torch
+import torch.distributed as dist
+from absl.testing import absltest
+from parameterized import parameterized
+
+from gigl.common.data.load_torch_tensors import SerializedGraphMetadata
+from gigl.common.data.loader_types import SerializedTFRecordInfo
+from gigl.distributed.dataset_factory import _check_num_cached_node_feature_rows
+from gigl.distributed.dist_dataset import DistDataset
+from gigl.distributed.utils.feature_cache import (
+    build_cached_node_features,
+)
+from gigl.distributed.utils.fused_feature import CachedFeatureRows
+from gigl.src.common.types.graph_data import NodeType
+from tests.test_assets.distributed.utils import create_test_process_group
+from tests.test_assets.test_case import TestCase
+
+
+def _metadata(heterogeneous: bool) -> SerializedGraphMetadata:
+    with_features = mock.Mock(
+        spec=SerializedTFRecordInfo, feature_keys=["f"], packed_feature_key=None
+    )
+    if not heterogeneous:
+        return SerializedGraphMetadata(
+            node_entity_info=with_features, edge_entity_info={}
+        )
+    without_features = mock.Mock(
+        spec=SerializedTFRecordInfo, feature_keys=[], packed_feature_key=None
+    )
+    return SerializedGraphMetadata(
+        node_entity_info={
+            NodeType("item"): with_features,
+            NodeType("category"): without_features,
+        },
+        edge_entity_info={},
+    )
+
+
+class CheckNumCachedNodeFeatureRowsTest(TestCase):
+    @parameterized.expand(
+        [
+            ("homogeneous", False, 5),
+            ("heterogeneous", True, {NodeType("item"): 5}),
+            ("homogeneous_every_node", False, -1),
+            ("heterogeneous_every_node", True, {NodeType("item"): -1}),
+        ]
+    )
+    def test_valid_requests_pass(
+        self, _name: str, heterogeneous: bool, num_rows: Any
+    ) -> None:
+        _check_num_cached_node_feature_rows(_metadata(heterogeneous), num_rows)
+
+    @parameterized.expand(
+        [
+            ("dict_for_homogeneous", False, {NodeType("item"): 5}),
+            ("int_for_heterogeneous", True, 5),
+            ("unknown_type", True, {NodeType("tag"): 5}),
+            ("type_without_features", True, {NodeType("category"): 5}),
+            ("count_below_one", True, {NodeType("item"): 0}),
+            ("homogeneous_count_below_one", False, 0),
+            ("negative_count_other_than_minus_one", True, {NodeType("item"): -2}),
+        ]
+    )
+    def test_invalid_requests_raise(
+        self, _name: str, heterogeneous: bool, num_rows: Any
+    ) -> None:
+        with self.assertRaises(ValueError):
+            _check_num_cached_node_feature_rows(_metadata(heterogeneous), num_rows)
+
+
+class OneRankTest(TestCase):
+    def test_one_rank_caches_nothing(self) -> None:
+        create_test_process_group()
+        try:
+            self.assertIsNone(build_cached_node_features(mock.Mock(), 5))
+        finally:
+            dist.destroy_process_group()
+
+
+class DistDatasetIpcTest(TestCase):
+    @parameterized.expand([("homogeneous", False), ("heterogeneous", True)])
+    def test_cached_rows_survive_the_ipc_handle(
+        self, _name: str, heterogeneous: bool
+    ) -> None:
+        dataset = DistDataset(rank=0, world_size=1, edge_dir="out")
+        cached = CachedFeatureRows(
+            keys=torch.tensor([2, 5, 19]),
+            rows=torch.arange(12, dtype=torch.uint8).reshape(3, 4),
+            num_nodes=10,
+        )
+        dataset.cached_node_features = (
+            {NodeType("item"): cached} if heterogeneous else cached
+        )
+        rebuilt = ForkingPickler.loads(
+            ForkingPickler.dumps(dataset)
+        ).cached_node_features
+        if heterogeneous:
+            assert isinstance(rebuilt, dict)
+            rebuilt = rebuilt[NodeType("item")]
+        assert isinstance(rebuilt, CachedFeatureRows)
+        self.assertTrue(torch.equal(rebuilt.keys, cached.keys))
+        self.assertTrue(torch.equal(rebuilt.rows, cached.rows))
+        self.assertEqual(rebuilt.num_nodes, 10)
+        self.assertTrue(rebuilt.keys.is_shared())
+        self.assertTrue(rebuilt.rows.is_shared())
+
+    def test_a_dataset_without_a_cache_round_trips_with_none(self) -> None:
+        dataset = DistDataset(rank=0, world_size=1, edge_dir="out")
+        rebuilt = ForkingPickler.loads(ForkingPickler.dumps(dataset))
+        self.assertIsNone(rebuilt.cached_node_features)
+
+
+if __name__ == "__main__":
+    absltest.main()

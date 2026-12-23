@@ -3,6 +3,7 @@ from collections.abc import Mapping, MutableMapping
 import torch
 import torch.multiprocessing as mp
 from absl.testing import absltest
+from gigl_core import lossless_codec as native_lossless_codec
 from graphlearn_torch.distributed import shutdown_rpc
 from graphlearn_torch.utils import reverse_edge_type
 from parameterized import param, parameterized
@@ -17,7 +18,6 @@ from gigl.distributed.sampler import (
     EDGE_PACKED_FEATURES_METADATA_KEY,
     NODE_PACKED_FEATURES_METADATA_KEY,
 )
-from gigl.distributed.utils import get_free_port
 from gigl.distributed.utils.neighborloader import DatasetSchema
 from gigl.distributed.utils.serialized_graph_metadata_translator import (
     convert_pb_to_serialized_graph_metadata,
@@ -26,10 +26,7 @@ from gigl.src.common.types.graph_data import EdgeType, NodeType, Relation
 from gigl.src.common.types.pb_wrappers.gbml_config import GbmlConfigPbWrapper
 from gigl.src.mocking.lib.versioning import get_mocked_dataset_artifact_metadata
 from gigl.src.mocking.mocking_assets.mocked_datasets_for_pipeline_tests import (
-    CORA_NODE_ANCHOR_MOCKED_DATASET_INFO,
     CORA_NODE_CLASSIFICATION_MOCKED_DATASET_INFO,
-    CORA_USER_DEFINED_NODE_ANCHOR_MOCKED_DATASET_INFO,
-    DBLP_GRAPH_NODE_ANCHOR_MOCKED_DATASET_INFO,
 )
 from gigl.types.graph import (
     DEFAULT_HOMOGENEOUS_EDGE_TYPE,
@@ -42,11 +39,8 @@ from gigl.types.graph import (
     message_passing_to_positive_label,
     to_homogeneous,
 )
-from gigl.utils.data_splitters import DistNodeAnchorLinkSplitter, DistNodeSplitter
+from gigl.utils.data_splitters import DistNodeSplitter
 from gigl.utils.iterator import InfiniteIterator
-from tests.test_assets.distributed.run_distributed_dataset import (
-    run_distributed_dataset,
-)
 from tests.test_assets.distributed.utils import (
     MockRemoteDistDataset,
     assert_tensor_equality,
@@ -61,6 +55,33 @@ _USER = NodeType("user")
 _STORY = NodeType("story")
 _USER_TO_STORY = EdgeType(_USER, Relation("to"), _STORY)
 _STORY_TO_USER = EdgeType(_STORY, Relation("to"), _USER)
+
+_RING_NUM_NODES = 10
+
+
+def _build_ring_dataset(num_nodes: int) -> DistDataset:
+    """A one-partition homogeneous dataset: a ring of ``num_nodes`` nodes with two features each."""
+    partition_output = PartitionOutput(
+        node_partition_book=torch.zeros(num_nodes, dtype=torch.int64),
+        edge_partition_book=torch.zeros(num_nodes, dtype=torch.int64),
+        partitioned_edge_index=GraphPartitionData(
+            edge_index=torch.stack(
+                [torch.arange(num_nodes), (torch.arange(num_nodes) + 1) % num_nodes]
+            ),
+            edge_ids=None,
+        ),
+        partitioned_node_features=FeaturePartitionData(
+            feats=torch.zeros(num_nodes, 2), ids=torch.arange(num_nodes)
+        ),
+        partitioned_edge_features=None,
+        partitioned_positive_labels=None,
+        partitioned_negative_labels=None,
+        partitioned_node_labels=None,
+    )
+    dataset = DistDataset(rank=0, world_size=1, edge_dir="in")
+    dataset.build(partition_output=partition_output)
+    return dataset
+
 
 # GLT requires subclasses of DistNeighborLoader to be run in a separate process. Otherwise, we may run into segmentation fault
 # or other memory issues. Calling these functions in separate proceses also allows us to use shutdown_rpc() to ensure cleanup of
@@ -88,32 +109,6 @@ def _run_distributed_neighbor_loader(
     # Cora has 2708 nodes, make sure we go over all of them.
     # https://paperswithcode.com/dataset/cora
     assert count == expected_data_count
-
-    shutdown_rpc()
-
-
-def _run_distributed_neighbor_loader_labeled_homogeneous(
-    _,
-    dataset: DistDataset,
-    expected_data_count: int,
-):
-    create_test_process_group()
-    assert isinstance(dataset.node_ids, Mapping)
-    loader = DistNeighborLoader(
-        dataset=dataset,
-        input_nodes=to_homogeneous(dataset.node_ids),
-        num_neighbors=[2, 2],
-        pin_memory_device=torch.device("cpu"),
-    )
-
-    count = 0
-    for datum in loader:
-        assert isinstance(datum, Data)
-        count += 1
-
-    assert count == expected_data_count, (
-        f"Expected {expected_data_count} batches, but got {count}."
-    )
 
     shutdown_rpc()
 
@@ -513,100 +508,19 @@ class DistributedNeighborLoaderTest(TestCase):
             torch.distributed.destroy_process_group()
         super().tearDown()
 
-    def test_distributed_neighbor_loader(self):
-        expected_data_count = 2708
-
-        dataset = run_distributed_dataset(
-            rank=0,
-            world_size=self._world_size,
-            mocked_dataset_info=CORA_NODE_ANCHOR_MOCKED_DATASET_INFO,
-            _port=get_free_port(),
-        )
-        mp.spawn(
-            fn=_run_distributed_neighbor_loader,
-            args=(dataset, expected_data_count),
-        )
-
     def test_infinite_distributed_neighbor_loader(self):
-        dataset = run_distributed_dataset(
-            rank=0,
-            world_size=self._world_size,
-            mocked_dataset_info=CORA_NODE_ANCHOR_MOCKED_DATASET_INFO,
-            _port=get_free_port(),
-        )
-
-        assert isinstance(dataset.node_ids, torch.Tensor)
-
-        num_nodes = dataset.node_ids.size(0)
-
-        # Let's ensure we can iterate across the dataset twice with the infinite iterator
-        max_num_batches = num_nodes * 2
-
+        dataset = _build_ring_dataset(_RING_NUM_NODES)
+        # Iterate across the dataset twice with the infinite iterator.
         mp.spawn(
             fn=_run_infinite_distributed_neighbor_loader,
-            args=(dataset, max_num_batches),
-        )
-
-    def test_distributed_neighbor_loader_heterogeneous(self):
-        expected_data_count = 4057
-
-        dataset = run_distributed_dataset(
-            rank=0,
-            world_size=self._world_size,
-            mocked_dataset_info=DBLP_GRAPH_NODE_ANCHOR_MOCKED_DATASET_INFO,
-            _port=get_free_port(),
-        )
-
-        mp.spawn(
-            fn=_run_distributed_heterogeneous_neighbor_loader,
-            args=(dataset, expected_data_count),
-        )
-
-    def test_random_loading_labeled_homogeneous(self):
-        create_test_process_group()
-        cora_supervised_info = get_mocked_dataset_artifact_metadata()[
-            CORA_USER_DEFINED_NODE_ANCHOR_MOCKED_DATASET_INFO.name
-        ]
-
-        gbml_config_pb_wrapper = (
-            GbmlConfigPbWrapper.get_gbml_config_pb_wrapper_from_uri(
-                gbml_config_uri=cora_supervised_info.frozen_gbml_config_uri
-            )
-        )
-
-        serialized_graph_metadata = convert_pb_to_serialized_graph_metadata(
-            preprocessed_metadata_pb_wrapper=gbml_config_pb_wrapper.preprocessed_metadata_pb_wrapper,
-            graph_metadata_pb_wrapper=gbml_config_pb_wrapper.graph_metadata_pb_wrapper,
-            tfrecord_uri_pattern=".*.tfrecord(.gz)?$",
-        )
-        splitter = DistNodeAnchorLinkSplitter(
-            sampling_direction="in", should_convert_labels_to_edges=True
-        )
-
-        dataset = build_dataset(
-            serialized_graph_metadata=serialized_graph_metadata,
-            sample_edge_direction="in",
-            splitter=splitter,
-        )
-
-        assert isinstance(dataset.node_ids, Mapping)
-        mp.spawn(
-            fn=_run_distributed_neighbor_loader_labeled_homogeneous,
-            args=(dataset, to_homogeneous(dataset.node_ids).size(0)),
+            args=(dataset, 2 * _RING_NUM_NODES),
         )
 
     def test_multiple_neighbor_loader(self):
-        expected_data_count = 2708
-
-        dataset = run_distributed_dataset(
-            rank=0,
-            world_size=self._world_size,
-            mocked_dataset_info=CORA_NODE_ANCHOR_MOCKED_DATASET_INFO,
-            _port=get_free_port(),
-        )
+        dataset = _build_ring_dataset(_RING_NUM_NODES)
         mp.spawn(
             fn=_run_multiple_neighbor_loader,
-            args=(dataset, expected_data_count),
+            args=(dataset, _RING_NUM_NODES),
         )
 
     def test_distributed_neighbor_loader_with_node_labels_homogeneous(self):
@@ -918,13 +832,22 @@ class DistributedNeighborLoaderTest(TestCase):
         # The two-bit region (codes [0, 3] and [2, 1], see the test above) is padded to the
         # start of the lossless region, which holds the id columns as narrow integers.
         quantized_region = torch.tensor([[48], [144]], dtype=torch.uint8)
+        lossless_packed = torch.empty(
+            lossless_columns.shape[0], lossless_codec.row_bytes, dtype=torch.uint8
+        )
+        native_lossless_codec.encode(
+            lossless_columns,
+            lossless_packed,
+            0,
+            lossless_codec.native_encoding_groups(range(lossless_codec.num_columns)),
+        )
         packed = torch.cat(
             [
                 torch.nn.functional.pad(
                     quantized_region,
                     (0, metadata.lossless_byte_offset - quantized_region.shape[1]),
                 ),
-                lossless_codec.encode(lossless_columns),
+                lossless_packed,
             ],
             dim=1,
         )

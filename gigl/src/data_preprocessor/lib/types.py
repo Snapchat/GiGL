@@ -32,6 +32,12 @@ DEFAULT_TF_STRING_DTYPE = tf.string
 # Task config feature flag that selects the data preprocessor output format.
 DATA_PREPROCESSOR_OUTPUT_FORMAT_FLAG: Final[str] = "data_preprocessor_output_format"
 
+# Task config feature flag that selects the order in which the data preprocessor enumerates node ids.
+# "true" orders nodes by a hash of the original id; "false" (the default) orders them by the original id.
+DATA_PREPROCESSOR_HASHED_NODE_ENUMERATION_FLAG: Final[str] = (
+    "data_preprocessor_hashed_node_enumeration"
+)
+
 
 class DataPreprocessorOutputFormat(str, Enum):
     """Storage format of the transformed features written by the data preprocessor.

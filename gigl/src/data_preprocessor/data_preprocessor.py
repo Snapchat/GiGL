@@ -173,6 +173,12 @@ class DataPreprocessor:
                 DataPreprocessorOutputFormat.PARQUET.value,
             )
         )
+        self.__hashed_node_enumeration = (
+            self.gbml_config_pb_wrapper.should_use_hashed_node_enumeration
+        )
+        logger.info(
+            f"Node ids will be enumerated in {'hashed' if self.__hashed_node_enumeration else 'sorted'} order."
+        )
         self.__prepare_staging_paths()
 
     def __prepare_staging_paths(self) -> None:
@@ -937,6 +943,7 @@ class DataPreprocessor:
             node_data_references=list(node_refs_to_specs.keys()),
             edge_data_references=list(edge_refs_to_specs.keys()),
             gcp_project=bq_gcp_project,
+            hashed_node_enumeration=self.__hashed_node_enumeration,
         )
 
         (

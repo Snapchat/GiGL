@@ -17,8 +17,8 @@ The Inferencer undertakes the following actions:
 - Reads the frozen `GbmlConfig` and resource config.
 - Clears staging paths for inference assets so retries do not clobber or mix outputs.
 - Chooses the inference backend:
-  - Legacy tabularized path when `featureFlags.should_run_glt_backend` is not enabled.
-  - In-memory subgraph sampling path when `featureFlags.should_run_glt_backend` is `True`.
+  - In-memory subgraph sampling path when `featureFlags.should_run_glt_backend` is `True` or unset (the default).
+  - Legacy tabularized path when `featureFlags.should_run_glt_backend` is `False`.
 
 ### In-Memory Subgraph Sampling Path
 

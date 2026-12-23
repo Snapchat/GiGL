@@ -18,8 +18,8 @@ The Trainer undertakes the following actions:
 - Reads the frozen `GbmlConfig` and resource config.
 - Cleans existing trainer output paths so retries do not mix old and new assets.
 - Chooses the training backend:
-  - Legacy tabularized path when `featureFlags.should_run_glt_backend` is not enabled.
-  - In-memory subgraph sampling path when `featureFlags.should_run_glt_backend` is `True`.
+  - In-memory subgraph sampling path when `featureFlags.should_run_glt_backend` is `True` or unset (the default).
+  - Legacy tabularized path when `featureFlags.should_run_glt_backend` is `False`.
 - Launches the selected training runtime and persists output metadata such as model parameters and offline metrics.
 
 ### In-Memory Subgraph Sampling Path

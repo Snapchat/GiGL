@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Any, Optional
 from unittest.mock import Mock, patch
 
 import torch
@@ -17,13 +17,16 @@ from graphlearn_torch.distributed.rpc import (
     rpc_sync_data_partitions,
 )
 from graphlearn_torch.utils import id2idx
+from parameterized import parameterized
 
 from gigl.distributed.utils import get_free_port
 from gigl.distributed.utils.fused_feature import (
+    CachedFeatureRows,
     FusedDistFeature,
     FusedFeatureStore,
     build_fused_dist_feature,
 )
+from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE
 from tests.test_assets.test_case import TestCase
 
 _NUM_ENTITIES = 12
@@ -663,6 +666,228 @@ class FusedDistFeatureTest(TestCase):
             # request for each store a type has, which is 4 across the three types.
             self.assertEqual(separate_requests, 4)
             self.assertEqual(fused_requests, 3)
+
+
+class FusedDistFeatureCachedRowsTest(TestCase):
+    """Cached rows serve remote ids from local memory; results match the lookup without them."""
+
+    _CACHED_IDS = torch.tensor([1, 2, 4, 8])
+
+    def _store(self, raw_columns: int, packed_columns: int, label_columns: int):
+        id2index = torch.arange(_NUM_ENTITIES)
+        raw = torch.randn(_NUM_ENTITIES, raw_columns)
+        packed = torch.randint(
+            0, 255, (_NUM_ENTITIES, packed_columns), dtype=torch.uint8
+        )
+        labels = torch.randint(0, 9, (_NUM_ENTITIES, label_columns), dtype=torch.int64)
+        return FusedFeatureStore(
+            Feature(raw, id2index=id2index, with_gpu=False) if raw_columns else None,
+            Feature(packed, id2index=id2index, with_gpu=False, dtype=torch.uint8)
+            if packed_columns
+            else None,
+            Feature(labels, id2index=id2index, with_gpu=False, dtype=torch.int64)
+            if label_columns
+            else None,
+        )
+
+    def _feature(
+        self,
+        store: Any,
+    ) -> FusedDistFeature:
+        # Three partitions, this one is partition 0.
+        owner = torch.arange(_NUM_ENTITIES) % 3
+        books: Any = owner
+        if isinstance(store, dict):
+            books = {node_type: owner for node_type in store}
+        with patch("gigl.distributed.utils.fused_feature.rpc_register"):
+            feature = FusedDistFeature(
+                3,
+                0,
+                store,
+                books,
+                Mock(spec=RpcDataPartitionRouter),
+                torch.device("cpu"),
+            )
+        return feature
+
+    def _cached_rows(
+        self, store: FusedFeatureStore, cached_ids: torch.Tensor
+    ) -> CachedFeatureRows:
+        """The cache the build makes: rows grouped by owner (``id % 3``), then by id."""
+        keys = ((cached_ids % 3) * _NUM_ENTITIES + cached_ids).sort().values
+        return CachedFeatureRows(
+            keys=keys, rows=store.cpu_get(keys % _NUM_ENTITIES), num_nodes=_NUM_ENTITIES
+        )
+
+    def _lookup(
+        self,
+        feature: FusedDistFeature,
+        store: Any,
+        ids: torch.Tensor,
+        native: bool = False,
+        input_type: Optional[str] = None,
+    ):
+        """Runs async_get with the remote request replaced by a fake owner; returns the result and requested ids."""
+        requested: list[torch.Tensor] = []
+
+        def fake_request(remote_ids, requested_type):
+            requested.append(remote_ids.clone())
+            future: torch.futures.Future = torch.futures.Future()
+            owner_store = store[requested_type] if isinstance(store, dict) else store
+            future.set_result(owner_store.cpu_get(remote_ids))
+            return future
+
+        def fake_native(worker, callee_id, requested_type, remote_ids):
+            return fake_request(remote_ids, requested_type)
+
+        feature.native_lookup = native
+        with (
+            patch(
+                "gigl.distributed.utils.fused_feature.rpc_request_async",
+                side_effect=lambda worker, callee, args: fake_request(*args),
+            ),
+            patch(
+                "gigl.distributed.utils.fused_feature.lookup_remote",
+                side_effect=fake_native,
+            ),
+        ):
+            result = feature.async_get(ids, input_type).wait()
+        return result, requested
+
+    def _assert_same(self, with_cache, without_cache) -> None:
+        for left, right in zip(with_cache, without_cache):
+            if left is None:
+                self.assertIsNone(right)
+            else:
+                self.assertTrue(torch.equal(left, right))
+
+    @parameterized.expand(
+        [
+            ("raw_only", 3, 0, 0),
+            ("packed_only", 0, 5, 0),
+            ("raw_packed_labels", 3, 5, 2),
+        ]
+    )
+    def test_cached_ids_are_not_requested_and_results_match(
+        self, _name: str, raw: int, packed: int, labels: int
+    ) -> None:
+        store = self._store(raw, packed, labels)
+        feature = self._feature(store)
+        # Owners are id % 3: 0 local; 1, 4, 7, 10 and 2, 5, 8, 11 remote. Cached: 1, 2, 4, 8.
+        ids = torch.tensor([3, 1, 5, 4, 1, 7, 0, 8, 10, 2, 11])
+        expected, requested_before = self._lookup(feature, store, ids)
+        feature.attach_cached_rows(self._cached_rows(store, self._CACHED_IDS))
+        actual, requested_after = self._lookup(feature, store, ids)
+        self._assert_same(actual, expected)
+        self.assertEqual(
+            sorted(torch.cat(requested_before).tolist()),
+            sorted(i for i in ids.tolist() if i % 3 != 0),
+        )
+        requested = torch.cat(requested_after).tolist()
+        self.assertEqual(set(requested), {5, 7, 10, 11})
+        self.assertFalse(set(requested) & set(self._CACHED_IDS.tolist()))
+
+    def test_all_remote_ids_cached_sends_nothing(self) -> None:
+        store = self._store(3, 5, 2)
+        feature = self._feature(store)
+        ids = torch.tensor([3, 1, 2, 4, 1, 0])
+        expected, _ = self._lookup(feature, store, ids)
+        feature.attach_cached_rows(self._cached_rows(store, self._CACHED_IDS))
+        actual, requested = self._lookup(feature, store, ids)
+        self.assertEqual(requested, [])
+        self._assert_same(actual, expected)
+
+    def test_native_path_also_skips_cached_ids(self) -> None:
+        store = self._store(3, 5, 2)
+        feature = self._feature(store)
+        ids = torch.tensor([3, 1, 5, 4, 1, 7, 0, 8, 10, 2, 11])
+        expected, _ = self._lookup(feature, store, ids, native=True)
+        feature.attach_cached_rows(self._cached_rows(store, self._CACHED_IDS))
+        actual, requested = self._lookup(feature, store, ids, native=True)
+        self._assert_same(actual, expected)
+        self.assertEqual(set(torch.cat(requested).tolist()), {5, 7, 10, 11})
+
+    def test_a_local_id_that_is_also_cached_is_read_from_the_local_store(self) -> None:
+        store = self._store(3, 5, 2)
+        feature = self._feature(store)
+        # Ids 0 and 3 are owned here. Their cached rows are all zeros, so they would show if they were used.
+        cached_rows = self._cached_rows(store, torch.tensor([0, 1, 3]))
+        cached_rows.rows[cached_rows.keys < _NUM_ENTITIES] = 0
+        feature.attach_cached_rows(cached_rows)
+        ids = torch.tensor([0, 1, 3, 4])
+        expected, _ = self._lookup(self._feature(store), store, ids)
+        actual, requested = self._lookup(feature, store, ids)
+        self._assert_same(actual, expected)
+        self.assertEqual(sorted(torch.cat(requested).tolist()), [4])
+
+    @parameterized.expand(
+        [("homogeneous_keys", None), ("default_type_keys", "default")]
+    )
+    def test_stores_keyed_by_the_default_type_accept_cached_rows(
+        self, _name: str, keyed_by: Optional[str]
+    ) -> None:
+        # A labeled homogeneous dataset keys its node stores by the default node type.
+        store = self._store(3, 5, 2)
+        if keyed_by is None:
+            stores: Any = store
+            input_type = None
+        else:
+            stores = {DEFAULT_HOMOGENEOUS_NODE_TYPE: store}
+            input_type = DEFAULT_HOMOGENEOUS_NODE_TYPE
+        feature = self._feature(stores)
+        ids = torch.tensor([3, 1, 5, 4, 1, 7, 0, 8, 10, 2, 11])
+        expected, _ = self._lookup(feature, stores, ids, input_type=input_type)
+        cached_rows: Any = self._cached_rows(store, self._CACHED_IDS)
+        if keyed_by is not None:
+            cached_rows = {DEFAULT_HOMOGENEOUS_NODE_TYPE: cached_rows}
+        feature.attach_cached_rows(cached_rows)
+        actual, requested = self._lookup(feature, stores, ids, input_type=input_type)
+        self._assert_same(actual, expected)
+        self.assertEqual(set(torch.cat(requested).tolist()), {5, 7, 10, 11})
+
+    def test_one_type_with_cached_rows_and_one_without(self) -> None:
+        stores = {"item": self._store(3, 5, 0), "category": self._store(2, 0, 0)}
+        feature = self._feature(stores)
+        ids = torch.tensor([3, 1, 5, 4, 7, 0, 8, 10, 2, 11])
+        expected = {
+            name: self._lookup(feature, stores, ids, input_type=name)[0]
+            for name in stores
+        }
+        feature.attach_cached_rows(
+            {"item": self._cached_rows(stores["item"], self._CACHED_IDS)}
+        )
+        item, item_requested = self._lookup(feature, stores, ids, input_type="item")
+        category, category_requested = self._lookup(
+            feature, stores, ids, input_type="category"
+        )
+        self._assert_same(item, expected["item"])
+        self._assert_same(category, expected["category"])
+        self.assertEqual(set(torch.cat(item_requested).tolist()), {5, 7, 10, 11})
+        self.assertEqual(len(torch.cat(category_requested)), 8)
+
+    def test_cached_rows_that_do_not_match_the_store_are_rejected(self) -> None:
+        store = self._store(3, 5, 2)
+        feature = self._feature(store)
+        cached_rows = self._cached_rows(store, self._CACHED_IDS)
+        narrow = CachedFeatureRows(
+            keys=cached_rows.keys,
+            rows=cached_rows.rows[:, :-1].contiguous(),
+            num_nodes=cached_rows.num_nodes,
+        )
+        with self.assertRaises(ValueError):
+            feature.attach_cached_rows(narrow)
+        with self.assertRaises(ValueError):
+            feature.attach_cached_rows({"missing": cached_rows})
+
+    def test_without_cached_rows_nothing_changes(self) -> None:
+        store = self._store(3, 5, 2)
+        feature = self._feature(store)
+        ids = torch.tensor([3, 1, 5, 4, 7, 0, 8, 10, 2, 11])
+        _, requested = self._lookup(feature, store, ids)
+        self.assertEqual(
+            sorted(torch.cat(requested).tolist()),
+            sorted(i for i in ids.tolist() if i % 3 != 0),
+        )
 
 
 if __name__ == "__main__":
