@@ -162,6 +162,12 @@ def _build_sampler_stub(edge_dir: str = "out") -> BaseDistNeighborSampler:
     sampler = BaseDistNeighborSampler.__new__(BaseDistNeighborSampler)
     sampler.device = torch.device("cpu")
     sampler.edge_dir = edge_dir
+    # What the real constructor sets when sampling statistics are off.
+    sampler._stats = None
+    sampler._frontier_stats = None
+    sampler._loop_lag_probe = None
+    sampler._rpc_stats_enabled = False
+    sampler._feature_fetch_client = None
     return sampler
 
 
@@ -287,9 +293,9 @@ class _CountingFusedDistFeature(FusedDistFeature):
 
     requested_types: list[Optional[str]]
 
-    def async_get(self, ids, input_type=None):  # type: ignore[override]
+    def async_get(self, ids, input_type=None, timings=None):  # type: ignore[override]
         self.requested_types.append(input_type)
-        return super().async_get(ids, input_type)
+        return super().async_get(ids, input_type, timings)
 
 
 def _fused_node_lookup(

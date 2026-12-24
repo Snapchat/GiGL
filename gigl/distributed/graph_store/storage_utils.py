@@ -108,6 +108,7 @@ def build_storage_dataset(
         partitioner_class=DistPartitioner,
         splitter=splitter,
         _ssl_positive_label_percentage=ssl_positive_label_percentage,
+        native_neighbor_server=False,
         num_cached_node_feature_rows=num_cached_node_feature_rows,
     )
     dataset.max_labels_per_anchor_node = max_labels_per_anchor_node

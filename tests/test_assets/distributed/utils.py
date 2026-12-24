@@ -1,3 +1,4 @@
+import select
 from typing import Callable, Optional
 
 import torch
@@ -199,3 +200,18 @@ class MockRemoteDistDataset(RemoteDistDataset):
     def fetch_free_ports_on_storage_cluster(self, num_ports: int) -> list[int]:
         """Returns a list of mock free port numbers."""
         return get_free_ports(num_ports=num_ports)
+
+
+def wait_until_readable(file_descriptor: int, timeout_seconds: float) -> None:
+    """Blocks until ``file_descriptor`` is readable or ``timeout_seconds`` pass.
+
+    Uses ``poll`` rather than ``select``, because ``select`` raises ``ValueError`` for descriptor numbers of 1024 and
+    above, which a long single-process test run reaches.
+
+    Args:
+        file_descriptor: The descriptor to wait on.
+        timeout_seconds: The longest time to wait, in seconds. Returns without raising when it passes.
+    """
+    poller = select.poll()
+    poller.register(file_descriptor, select.POLLIN)
+    poller.poll(timeout_seconds * 1000)

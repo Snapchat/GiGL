@@ -16,6 +16,7 @@ from graphlearn_torch.distributed import (
 from graphlearn_torch.sampler import EdgeSamplerInput, NodeSamplerInput, SamplingConfig
 from graphlearn_torch.typing import NodeType
 
+from gigl.distributed.constants import FeatureTransport, NeighborTransport
 from gigl.distributed.dist_neighbor_sampler import DistNeighborSampler
 from gigl.distributed.dist_ppr_sampler import DistPPRNeighborSampler
 from gigl.distributed.sampler import ABLPNodeSamplerInput
@@ -41,6 +42,8 @@ def create_dist_sampler(
     sampler_options: SamplerOptions,
     degree_tensors: Optional[Union[torch.Tensor, dict[NodeType, torch.Tensor]]],
     current_device: torch.device,
+    neighbor_transport: Optional[NeighborTransport] = None,
+    feature_transport: Optional[FeatureTransport] = None,
 ) -> SamplerRuntime:
     """Create a GiGL sampler runtime for one channel on one worker.
 
@@ -53,10 +56,28 @@ def create_dist_sampler(
         degree_tensors: Pre-computed degree tensors required by PPR sampling.
             Must not be ``None`` when ``sampler_options`` is :class:`PPRSamplerOptions`.
         current_device: The device on which sampling will run.
+        neighbor_transport: How a PPR sampler fetches neighbor rows of other partitions.
+
+            ``NeighborTransport.TCP`` builds :class:`NativeFetchDistPPRNeighborSampler`.
+
+            ``None`` and ``NeighborTransport.RPC`` build :class:`DistPPRNeighborSampler`.
+
+            K-hop sampling ignores it.
+
+            The environment is not read here; the caller resolves it once and passes it in.
+        feature_transport: How the sampler fetches feature rows of other partitions.
+
+            ``FeatureTransport.TCP`` is passed on to the k-hop and the PPR sampler.
+
+            ``None`` (and ``RPC``, which callers pass as ``None``) adds no keyword, so the sampler is built exactly as
+            before.
+
+            The environment is not read here; the caller resolves it once and passes it in.
 
     Returns:
-        A configured sampler runtime, either :class:`DistNeighborSampler` or
-        :class:`DistPPRNeighborSampler`.
+        A configured sampler runtime: :class:`DistNeighborSampler`,
+        :class:`DistPPRNeighborSampler`, or :class:`NativeFetchDistPPRNeighborSampler`
+        (a subclass of the PPR sampler).
 
     Raises:
         NotImplementedError: If ``sampler_options`` is an unsupported type.
@@ -112,13 +133,26 @@ def create_dist_sampler(
             else random.getrandbits(32)
         ),
     )
+    if feature_transport is not None:
+        shared_sampler_kwargs["feature_transport"] = feature_transport
     if isinstance(sampler_options, KHopNeighborSamplerOptions):
         sampler: SamplerRuntime = DistNeighborSampler(
             **shared_sampler_kwargs,
         )
     elif isinstance(sampler_options, PPRSamplerOptions):
         assert degree_tensors is not None
-        sampler = DistPPRNeighborSampler(
+        sampler_class: type[DistPPRNeighborSampler]
+        if neighbor_transport is NeighborTransport.TCP:
+            # Imported here, not at module level: the module loads the native extension, and a job that
+            # does not select the TCP transport must not load it.
+            from gigl.distributed.native_fetch_ppr_sampler import (
+                NativeFetchDistPPRNeighborSampler,
+            )
+
+            sampler_class = NativeFetchDistPPRNeighborSampler
+        else:
+            sampler_class = DistPPRNeighborSampler
+        sampler = sampler_class(
             **shared_sampler_kwargs,
             alpha=sampler_options.alpha,
             eps=sampler_options.eps,

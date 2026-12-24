@@ -1,0 +1,445 @@
+"""The ``gigl_core.neighbor_fetch`` bindings and ``AsyncNeighborFetchClient``, in a single process with no RPC.
+
+A server for partition 1 and a client for partition 0 run in the same process and talk over a loopback socket.
+"""
+
+import asyncio
+import os
+import socket
+import threading
+import time
+from typing import Callable, Final, Optional, cast
+
+import torch
+import torch.multiprocessing as mp
+from gigl_core import neighbor_fetch
+from gigl_core import neighbor_lookup as native_lookup
+
+from gigl.distributed.utils.native_neighbor_fetch import AsyncNeighborFetchClient
+from tests.test_assets.distributed.utils import wait_until_readable
+from tests.test_assets.test_case import TestCase
+
+_NUM_NODES: Final[int] = 12
+_NUM_PARTITIONS: Final[int] = 2
+_LARGE_FANOUT: Final[int] = 100
+_WAIT_SECONDS: Final[float] = 10.0
+_EDGE_TYPE_KEYS: Final[list[str]] = ["a", "b"]
+_FETCH_IDS: Final[list[int]] = [5, 0, 7, 2]
+_NUMBER_OF_UNGATED_SUBMITS: Final[int] = 50
+
+
+def _edge_targets(key: str, source: int) -> list[int]:
+    """The destinations of the line graph's edges out of ``source`` for the edge type ``key``."""
+    if key == "a":
+        return [(source + 1) % _NUM_NODES, (source + 3) % _NUM_NODES]
+    return [(source + 2) % _NUM_NODES]
+
+
+def _line_graph_partition(
+    partition_index: int, num_partitions: int
+) -> dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Builds one partition of the 12-node test graph as int64 CSR over global ids.
+
+    Edge type ``"a"`` has the edges ``i -> (i+1)%12, (i+3)%12`` and edge type ``"b"`` has ``i -> (i+2)%12``.
+    The partition holds the rows of its contiguous range of ``12 / num_partitions`` nodes; the other rows are empty.
+    Edge ids are the positions in the whole graph's edge list of that edge type.
+
+    Args:
+        partition_index (int): The partition to build.
+        num_partitions (int): The number of partitions.
+
+    Returns:
+        dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]: ``indptr``, ``indices`` and ``edge_ids`` per key.
+    """
+    result: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    for key in _EDGE_TYPE_KEYS:
+        indptr: list[int] = [0]
+        indices: list[int] = []
+        edge_ids: list[int] = []
+        global_edge_id = 0
+        for source in range(_NUM_NODES):
+            targets = _edge_targets(key, source)
+            if source // (_NUM_NODES // num_partitions) == partition_index:
+                indices.extend(targets)
+                edge_ids.extend(range(global_edge_id, global_edge_id + len(targets)))
+            global_edge_id += len(targets)
+            indptr.append(len(indices))
+        result[key] = (
+            torch.tensor(indptr, dtype=torch.int64),
+            torch.tensor(indices, dtype=torch.int64),
+            torch.tensor(edge_ids, dtype=torch.int64),
+        )
+    return result
+
+
+def _make_server(partition_index: int) -> "neighbor_fetch.FetchServer":
+    partition = _line_graph_partition(partition_index, _NUM_PARTITIONS)
+    edge_types = [
+        neighbor_fetch.ServedEdgeType(
+            key=key,
+            indptr=partition[key][0],
+            indices=partition[key][1],
+            edge_ids=partition[key][2],
+            compressed_id_offset=0,
+        )
+        for key in _EDGE_TYPE_KEYS
+    ]
+    return neighbor_fetch.FetchServer(
+        partition_index=partition_index,
+        num_partitions=_NUM_PARTITIONS,
+        edge_direction="out",
+        edge_types=edge_types,
+        bind_host="127.0.0.1",
+        port=0,
+        io_threads=2,
+        lookup_threads=2,
+        seed=0,
+    )
+
+
+def _make_client(
+    peer_port: int,
+    edge_type_keys: Optional[list[str]] = None,
+    gate: Optional["neighbor_fetch._SubmitGate"] = None,
+) -> "neighbor_fetch.NeighborFetchClient":
+    partition = _line_graph_partition(0, _NUM_PARTITIONS)
+    keys = edge_type_keys if edge_type_keys is not None else _EDGE_TYPE_KEYS
+    edge_types = [
+        neighbor_fetch.LocalEdgeType(
+            key=key,
+            indptr=partition[key][0],
+            indices=partition[key][1],
+            edge_ids=partition[key][2],
+            compressed_id_offset=0,
+            source_node_type_index=0,
+        )
+        for key in keys
+    ]
+    return neighbor_fetch.NeighborFetchClient(
+        partition_index=0,
+        num_partitions=_NUM_PARTITIONS,
+        edge_direction="out",
+        edge_types=edge_types,
+        partition_book_by_node_type_index=[
+            neighbor_fetch.PartitionBookView(
+                torch.tensor([6, _NUM_NODES], dtype=torch.int64)
+            )
+        ],
+        peers=[
+            neighbor_fetch.PeerAddress(
+                host="127.0.0.1", port=peer_port, partition_index=1
+            )
+        ],
+        with_edge=True,
+        request_timeout_seconds=_WAIT_SECONDS,
+        merge_window_microseconds=0,
+        seed=None,
+        _test_submit_gate=gate,
+    )
+
+
+def _wait_for_completions(
+    client: "neighbor_fetch.NeighborFetchClient", count: int
+) -> list["neighbor_fetch.FetchCompletion"]:
+    """Blocks on the completion file descriptor until ``count`` completions were taken, or raises ``TimeoutError``."""
+    completions: list["neighbor_fetch.FetchCompletion"] = []
+    deadline = time.monotonic() + _WAIT_SECONDS
+    while len(completions) < count:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("no completion arrived in time")
+        wait_until_readable(client.completion_file_descriptor(), remaining)
+        completions.extend(client.take_completions())
+    return completions
+
+
+def _gil_child_main() -> None:
+    """Runs in a spawned child. Raises (so the exit code is non-zero) unless the GIL is released as required.
+
+    The main thread calls ``submit`` while a gate holds it inside C++; a second Python thread must be able to run and
+    open the gate. Then 50 submits run while another Python thread takes completions in a loop.
+    """
+    server = _make_server(1)
+    gate = neighbor_fetch._SubmitGate()
+    client = _make_client(server.port(), gate=gate)
+    try:
+        ran: list[str] = []
+
+        def open_the_gate() -> None:
+            while not gate.is_waiting():
+                time.sleep(0.001)
+            ran.append("ran")
+            gate.open()
+
+        opener = threading.Thread(target=open_the_gate)
+        opener.start()
+        client.submit(
+            token=1000,
+            ids_by_edge_type_index=[(0, torch.tensor(_FETCH_IDS, dtype=torch.int64))],
+            requested_neighbors_per_id=_LARGE_FANOUT,
+        )
+        opener.join()
+        if ran != ["ran"]:
+            raise AssertionError(f"the opener thread did not run exactly once: {ran}")
+        first = _wait_for_completions(client, 1)
+        if first[0].token != 1000 or first[0].error_message is not None:
+            raise AssertionError("the gated fetch did not complete successfully")
+
+        seen_tokens: list[int] = []
+        taker_failure: list[str] = []
+
+        def take_in_a_loop() -> None:
+            try:
+                while len(seen_tokens) < _NUMBER_OF_UNGATED_SUBMITS:
+                    wait_until_readable(client.completion_file_descriptor(), 1.0)
+                    for completion in client.take_completions():
+                        if completion.error_message is not None:
+                            taker_failure.append(completion.error_message)
+                        seen_tokens.append(completion.token)
+            except Exception as e:
+                taker_failure.append(repr(e))
+
+        taker = threading.Thread(target=take_in_a_loop)
+        taker.start()
+        for token in range(_NUMBER_OF_UNGATED_SUBMITS):
+            client.submit(
+                token=token,
+                ids_by_edge_type_index=[
+                    (0, torch.tensor(_FETCH_IDS, dtype=torch.int64))
+                ],
+                requested_neighbors_per_id=_LARGE_FANOUT,
+            )
+        taker.join()
+        if taker_failure:
+            raise AssertionError(f"the taker thread failed: {taker_failure}")
+        if sorted(seen_tokens) != list(range(_NUMBER_OF_UNGATED_SUBMITS)):
+            raise AssertionError("not every token was seen")
+    finally:
+        client.shutdown()
+        server.stop()
+
+
+class NativeNeighborFetchBindingsTest(TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self._sampler_id = 987_654
+
+    def _start_pair(
+        self,
+    ) -> tuple["neighbor_fetch.FetchServer", "neighbor_fetch.NeighborFetchClient"]:
+        server = _make_server(1)
+        self.addCleanup(server.stop)
+        client = _make_client(server.port())
+        # Cleanups run last in, first out, so the client shuts down before the server stops.
+        self.addCleanup(client.shutdown)
+        return server, client
+
+    def _reference_rows(
+        self, ids: list[int]
+    ) -> list[tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]:
+        """The lookup over the whole graph, for each edge type, through the existing single-process kernel."""
+        whole_graph = _line_graph_partition(0, 1)
+        self.addCleanup(native_lookup.unregister_csr, self._sampler_id)
+        for key in _EDGE_TYPE_KEYS:
+            native_lookup.register_csr(
+                sampler_id=self._sampler_id,
+                edge_type=key,
+                indptr=whole_graph[key][0],
+                indices=whole_graph[key][1],
+                edge_ids=whole_graph[key][2],
+                edge_weights=None,
+                compressed_id_offset=0,
+                with_edge=True,
+            )
+        id_tensor = torch.tensor(ids, dtype=torch.int64)
+        lookup_neighbors = cast(
+            Callable[
+                [int, str, torch.Tensor, int],
+                tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
+            ],
+            torch.ops.gigl_core.lookup_neighbors,
+        )
+        return [
+            lookup_neighbors(self._sampler_id, key, id_tensor, _LARGE_FANOUT)
+            for key in _EDGE_TYPE_KEYS
+        ]
+
+    def _assert_rows_match_reference(
+        self, completion: "neighbor_fetch.FetchCompletion"
+    ) -> None:
+        self.assertIsNone(completion.error_message)
+        reference = self._reference_rows(_FETCH_IDS)
+        self.assertEqual(
+            [index for index, _ in completion.rows_by_edge_type_index], [0, 1]
+        )
+        for edge_type_index, (
+            neighbors,
+            counts,
+            edge_ids,
+        ) in completion.rows_by_edge_type_index:
+            expected_neighbors, expected_counts, expected_edge_ids = reference[
+                edge_type_index
+            ]
+            self.assertTrue(torch.equal(neighbors, expected_neighbors))
+            self.assertTrue(torch.equal(counts, expected_counts))
+            assert edge_ids is not None and expected_edge_ids is not None
+            self.assertTrue(torch.equal(edge_ids, expected_edge_ids))
+
+    def _ids_for_both_edge_types(self) -> list[tuple[int, torch.Tensor]]:
+        return [
+            (index, torch.tensor(_FETCH_IDS, dtype=torch.int64)) for index in range(2)
+        ]
+
+    def test_two_partition_fetch_matches_a_single_partition_lookup(self) -> None:
+        _, client = self._start_pair()
+        client.submit(
+            token=7,
+            ids_by_edge_type_index=self._ids_for_both_edge_types(),
+            requested_neighbors_per_id=_LARGE_FANOUT,
+        )
+        completions = _wait_for_completions(client, 1)
+        self.assertEqual(completions[0].token, 7)
+        self._assert_rows_match_reference(completions[0])
+
+    def test_fetch_works_through_asyncio_add_reader(self) -> None:
+        _, client = self._start_pair()
+
+        async def run() -> "neighbor_fetch.FetchCompletion":
+            async_client = AsyncNeighborFetchClient(client)
+            try:
+                return await asyncio.wait_for(
+                    async_client.fetch(self._ids_for_both_edge_types(), _LARGE_FANOUT),
+                    timeout=_WAIT_SECONDS,
+                )
+            finally:
+                async_client.close()
+
+        self._assert_rows_match_reference(asyncio.run(run()))
+
+    def test_errors_become_runtime_error(self) -> None:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            closed_port = probe.getsockname()[1]
+        client = _make_client(closed_port)
+        self.addCleanup(client.shutdown)
+
+        async def run() -> None:
+            async_client = AsyncNeighborFetchClient(client)
+            try:
+                with self.assertRaises(RuntimeError):
+                    await asyncio.wait_for(
+                        async_client.fetch(
+                            self._ids_for_both_edge_types(), _LARGE_FANOUT
+                        ),
+                        timeout=_WAIT_SECONDS,
+                    )
+            finally:
+                async_client.close()
+
+        asyncio.run(run())
+
+    def test_bad_inputs_raise_value_error(self) -> None:
+        server, client = self._start_pair()
+        with self.assertRaises(ValueError):
+            client.submit(
+                token=1,
+                ids_by_edge_type_index=[(0, torch.tensor([5], dtype=torch.int32))],
+                requested_neighbors_per_id=_LARGE_FANOUT,
+            )
+        with self.assertRaises(ValueError):
+            client.submit(
+                token=2,
+                ids_by_edge_type_index=[(9, torch.tensor([5], dtype=torch.int64))],
+                requested_neighbors_per_id=_LARGE_FANOUT,
+            )
+        with self.assertRaises(ValueError):
+            _make_client(server.port(), edge_type_keys=["b", "a"])
+
+    def test_a_forked_child_cannot_use_the_client_or_stop_the_parent_server(
+        self,
+    ) -> None:
+        server, client = self._start_pair()
+        process_id = os.fork()
+        if process_id == 0:
+            exit_code = 1
+            try:
+                submit_raised = False
+                try:
+                    client.submit(
+                        token=1,
+                        ids_by_edge_type_index=self._ids_for_both_edge_types(),
+                        requested_neighbors_per_id=_LARGE_FANOUT,
+                    )
+                except RuntimeError:
+                    submit_raised = True
+                server.stop()  # does nothing here; the parent fetches from it below
+                exit_code = 0 if submit_raised else 1
+                del client, server
+            finally:
+                os._exit(exit_code)
+        exit_status: Optional[int] = None
+        deadline = time.monotonic() + _WAIT_SECONDS
+        while time.monotonic() < deadline:
+            finished_id, status = os.waitpid(process_id, os.WNOHANG)
+            if finished_id == process_id:
+                exit_status = status
+                break
+            time.sleep(0.01)
+        if exit_status is None:
+            os.kill(process_id, 9)
+            os.waitpid(process_id, 0)
+            self.fail("the forked child did not exit in time")
+        self.assertEqual(exit_status, 0)
+        client.submit(
+            token=2,
+            ids_by_edge_type_index=self._ids_for_both_edge_types(),
+            requested_neighbors_per_id=_LARGE_FANOUT,
+        )
+        completions = _wait_for_completions(client, 1)
+        self._assert_rows_match_reference(completions[0])
+
+    def test_client_calls_release_the_gil_under_concurrent_python_threads(
+        self,
+    ) -> None:
+        child = mp.get_context("spawn").Process(target=_gil_child_main)
+        child.start()
+        child.join(timeout=30)
+        if child.is_alive():
+            child.kill()
+            child.join()
+            self.fail("the child is stuck: a binding held the GIL")
+        self.assertEqual(child.exitcode, 0)
+
+    def test_closing_the_wrapper_fails_every_pending_fetch(self) -> None:
+        # A peer that accepts the connection but never answers the handshake keeps every fetch pending.
+        with socket.socket() as silent_peer:
+            silent_peer.bind(("127.0.0.1", 0))
+            silent_peer.listen()
+            client = _make_client(silent_peer.getsockname()[1])
+            self.addCleanup(client.shutdown)
+
+            async def run() -> float:
+                async_client = AsyncNeighborFetchClient(client)
+                fetches: list["asyncio.Future[neighbor_fetch.FetchCompletion]"] = []
+                for _ in range(2):
+                    fetch_coroutine = async_client.fetch(
+                        self._ids_for_both_edge_types(), _LARGE_FANOUT
+                    )
+                    fetches.append(asyncio.ensure_future(fetch_coroutine))
+                await asyncio.sleep(0.3)
+                self.assertFalse(any(fetch.done() for fetch in fetches))
+                started = time.monotonic()
+                async_client.close()
+                for fetch in fetches:
+                    with self.assertRaises(RuntimeError):
+                        await asyncio.wait_for(fetch, timeout=_WAIT_SECONDS)
+                return time.monotonic() - started
+
+            # Far below the request deadline: close, not the timeout, ended the fetches.
+            self.assertLess(asyncio.run(run()), _WAIT_SECONDS / 2)
+
+
+if __name__ == "__main__":
+    from absl.testing import absltest
+
+    absltest.main()

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
 project(gigl_core CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -20,15 +20,92 @@ if(NOT CMAKE_CUDA_COMPILER)
 endif()
 if(CMAKE_CUDA_COMPILER)
   enable_language(CUDA)
-  set(CMAKE_CUDA_STANDARD 17)
+  set(CMAKE_CUDA_STANDARD 20)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 endif()
 
 # ---------------------------------------------------------------------------
+# Asio: standalone (no Boost), header-only networking, from the system:
+# libasio-dev on Ubuntu/Debian, asio on Homebrew. Set ASIO_INCLUDE_DIR to use
+# another copy. Targets that use it link the gigl_asio interface library.
+# ---------------------------------------------------------------------------
+find_path(ASIO_INCLUDE_DIR NAMES asio.hpp)
+if(NOT ASIO_INCLUDE_DIR)
+  message(
+    FATAL_ERROR
+      "Cannot find the standalone Asio headers (asio.hpp). Install them with "
+      "`sudo apt-get install libasio-dev` on Ubuntu or Debian (or run "
+      "`bash gigl-core/requirements/install_cpp_deps.sh`), or "
+      "`brew install asio` on macOS. To use another copy, pass "
+      "-DASIO_INCLUDE_DIR=<directory that holds asio.hpp>.")
+endif()
+message(STATUS "Found Asio in ${ASIO_INCLUDE_DIR}")
+add_library(gigl_asio INTERFACE)
+target_include_directories(gigl_asio SYSTEM INTERFACE "${ASIO_INCLUDE_DIR}")
+target_compile_definitions(
+  gigl_asio
+  INTERFACE ASIO_STANDALONE ASIO_NO_DEPRECATED)
+
+# ---------------------------------------------------------------------------
+# Torch, threads, and the kernel library shared by every module and test.
+# ---------------------------------------------------------------------------
+# Locate the torch cmake config by scanning CMAKE_PREFIX_PATH, which
+# scikit-build-core sets to the active environment's site-packages.
+foreach(_prefix IN LISTS CMAKE_PREFIX_PATH)
+  if(NOT TORCH_CMAKE_PREFIX AND EXISTS "${_prefix}/torch/share/cmake")
+    set(TORCH_CMAKE_PREFIX "${_prefix}/torch/share/cmake")
+  endif()
+endforeach()
+if(NOT TORCH_CMAKE_PREFIX)
+  message(
+    FATAL_ERROR
+      "Cannot find torch cmake config in CMAKE_PREFIX_PATH: ${CMAKE_PREFIX_PATH}. Run: make install_dev_deps")
+endif()
+find_package(Torch REQUIRED PATHS "${TORCH_CMAKE_PREFIX}")
+find_package(Threads REQUIRED)
+
+set(GIGL_COMPILE_FLAGS -O3 -g -Wall -Wextra -Wno-unused-parameter)
+# nvcc does not accept bare -Wall/-Wextra; wrap with -Xcompiler for CUDA.
+set(GIGL_COMPILE_FLAGS_CUDA -O3
+    -Xcompiler=-g,-Wall,-Wextra,-Wno-unused-parameter)
+
+# Every core/**/*.cpp except the python_* entry points. Each extension module
+# links this library, so each gets its own copy of the kernels and their
+# registries (hidden visibility keeps the symbols out of the module's exports).
+if(CMAKE_CUDA_COMPILER)
+  file(
+    GLOB_RECURSE _KERNEL_SRCS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/*.cu")
+else()
+  file(GLOB_RECURSE _KERNEL_SRCS CONFIGURE_DEPENDS
+       "${CMAKE_CURRENT_SOURCE_DIR}/core/*.cpp")
+endif()
+list(FILTER _KERNEL_SRCS EXCLUDE REGEX ".*/python_[^/]*$")
+
+add_library(gigl_core_kernels STATIC ${_KERNEL_SRCS})
+set_target_properties(
+  gigl_core_kernels
+  PROPERTIES
+    POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
+target_include_directories(
+  gigl_core_kernels
+  PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/core")
+target_link_libraries(
+  gigl_core_kernels
+  PUBLIC "${TORCH_LIBRARIES}" Threads::Threads gigl_asio)
+target_compile_options(
+  gigl_core_kernels
+  PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:${GIGL_COMPILE_FLAGS}>
+    $<$<COMPILE_LANGUAGE:CUDA>:${GIGL_COMPILE_FLAGS_CUDA}>)
+
+# ---------------------------------------------------------------------------
 # Extension modules — auto-discovered.
 # Files named python_*.cpp under core/ are compiled as pybind11 extension
-# modules. The companion <name>.cpp (without the "python_" prefix) is included
-# automatically when present. Add a new extension by dropping source files
+# modules. Every module links the gigl_core_kernels static library, which holds
+# every other core/**/*.cpp. Add a new extension by dropping source files
 # here; no changes to this CMakeLists.txt are needed.
 # ---------------------------------------------------------------------------
 if(CMAKE_CUDA_COMPILER)
@@ -44,14 +121,11 @@ endif()
 if(_PYTHON_SRCS)
   find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
 
-  # Locate pybind11 and torch cmake configs by scanning CMAKE_PREFIX_PATH,
+  # Locate the pybind11 cmake config by scanning CMAKE_PREFIX_PATH,
   # which scikit-build-core sets to the active environment's site-packages.
   foreach(_prefix IN LISTS CMAKE_PREFIX_PATH)
     if(NOT pybind11_DIR AND EXISTS "${_prefix}/pybind11/share/cmake/pybind11")
       set(pybind11_DIR "${_prefix}/pybind11/share/cmake/pybind11")
-    endif()
-    if(NOT TORCH_CMAKE_PREFIX AND EXISTS "${_prefix}/torch/share/cmake")
-      set(TORCH_CMAKE_PREFIX "${_prefix}/torch/share/cmake")
     endif()
   endforeach()
 
@@ -72,14 +146,6 @@ if(_PYTHON_SRCS)
     fetchcontent_makeavailable(pybind11)
   endif()
 
-  if(NOT TORCH_CMAKE_PREFIX)
-    message(
-      FATAL_ERROR
-        "Cannot find torch cmake config in CMAKE_PREFIX_PATH: ${CMAKE_PREFIX_PATH}. Run: make install_dev_deps")
-  endif()
-
-  find_package(Torch REQUIRED PATHS "${TORCH_CMAKE_PREFIX}")
-
   # torch_python provides the pybind11 type casters for at::Tensor. It is not
   # included in TORCH_LIBRARIES but is required for extensions that pass
   # tensors across the Python/C++ boundary.
@@ -88,28 +154,14 @@ if(_PYTHON_SRCS)
     PATHS "${TORCH_INSTALL_PREFIX}/lib"
     REQUIRED)
 
-  set(GIGL_COMPILE_FLAGS -O3 -g -Wall -Wextra -Wno-unused-parameter)
-  # nvcc does not accept bare -Wall/-Wextra; wrap with -Xcompiler for CUDA.
-  set(GIGL_COMPILE_FLAGS_CUDA -O3
-      -Xcompiler=-g,-Wall,-Wextra,-Wno-unused-parameter)
-
   foreach(_py_src IN LISTS _PYTHON_SRCS)
-    get_filename_component(_dir "${_py_src}" DIRECTORY)
     get_filename_component(_stem "${_py_src}" NAME_WE)
     string(REGEX REPLACE "^python_" "" _name "${_stem}")
 
-    set(_sources "${_py_src}")
-    if(EXISTS "${_dir}/${_name}.cpp")
-      list(APPEND _sources "${_dir}/${_name}.cpp")
-    endif()
-    if(CMAKE_CUDA_COMPILER AND EXISTS "${_dir}/${_name}.cu")
-      list(APPEND _sources "${_dir}/${_name}.cu")
-    endif()
-
-    pybind11_add_module("${_name}" ${_sources})
+    pybind11_add_module("${_name}" "${_py_src}")
     target_link_libraries(
       "${_name}"
-      PRIVATE "${TORCH_LIBRARIES}" "${TORCH_PYTHON_LIBRARY}")
+      PRIVATE gigl_core_kernels "${TORCH_PYTHON_LIBRARY}")
     target_compile_options(
       "${_name}"
       PRIVATE

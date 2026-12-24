@@ -11,6 +11,7 @@ of bytes (the node label columns, the float columns reinterpreted as bytes, then
 All stores are CPU stores: GiGL builds every ``Feature`` with ``with_gpu=False``.
 """
 
+import time
 from dataclasses import dataclass
 from typing import Final, Iterator, Optional, Union
 
@@ -30,6 +31,7 @@ from graphlearn_torch.typing import EdgeType, NodeType
 from graphlearn_torch.utils import ensure_device, get_available_device
 from jaxtyping import Float, Int64, Integer, UInt8
 
+from gigl.distributed.utils.feature_fetch_timings import FeatureFetchTimings
 from gigl.distributed.utils.native_feature_lookup import (
     lookup_remote,
     register_type_rows,
@@ -164,6 +166,21 @@ class FusedFeatureStore:
         for store in (self._raw, self._packed, self._node_labels):
             if store is not None:
                 store.lazy_init_with_ipc_handle()
+
+    @property
+    def raw_store(self) -> Optional[Feature]:
+        """The raw float store, or ``None`` if the type has none."""
+        return self._raw
+
+    @property
+    def packed_store(self) -> Optional[Feature]:
+        """The packed ``uint8`` sidecar store, or ``None`` if the type has none."""
+        return self._packed
+
+    @property
+    def node_label_store(self) -> Optional[Feature]:
+        """The ``int64`` node label store, or ``None`` if the type has none."""
+        return self._node_labels
 
     @property
     def has_features(self) -> bool:
@@ -408,6 +425,52 @@ class FusedDistFeature(DistFeature):
                 )
         self._cached_rows = rows_by_type
 
+    @property
+    def has_cached_rows(self) -> bool:
+        """Whether rows of other partitions are attached with ``attach_cached_rows``."""
+        return bool(self._cached_rows)
+
+    def route_with_cached_rows(
+        self,
+        ids: Int64[torch.Tensor, "num_ids"],
+        input_type: Optional[Union[NodeType, EdgeType]] = None,
+    ) -> tuple[
+        Integer[torch.Tensor, "num_ids"],
+        Optional[
+            tuple[
+                UInt8[torch.Tensor, "_num_cached row_bytes"],
+                Int64[torch.Tensor, "_num_cached"],
+            ]
+        ],
+    ]:
+        """The owning partition of each id, with the remote ids whose rows are cached routed to this partition.
+
+        Both feature transports call this, so an id with a cached row is never requested from its owner.
+
+        Args:
+            ids: Ids to look up.
+            input_type: Node or edge type of the ids for heterogeneous data.
+
+        Returns:
+            The CPU partition of each id, and the cached served byte rows with their positions in ``ids``, or ``None``
+            if no remote id is cached.
+        """
+        _, pb = self._get_local_store(input_type)
+        partition_ids: Integer[torch.Tensor, "num_ids"] = pb[ids.to(pb.device)].cpu()
+        cached_rows = self._cached_rows.get(input_type)
+        if cached_rows is None or cached_rows.keys.numel() == 0:
+            return partition_ids, None
+        hit_positions, cached_index = _find_cached_rows(
+            cached_rows,
+            ids.cpu(),
+            partition_ids,
+            partition_ids != self.partition_idx,
+        )
+        if hit_positions.numel() == 0:
+            return partition_ids, None
+        partition_ids[hit_positions] = self.partition_idx
+        return partition_ids, (cached_rows.rows[cached_index], hit_positions)
+
     def _stores_by_type(
         self,
     ) -> dict[Optional[Union[NodeType, EdgeType]], FusedFeatureStore]:
@@ -476,6 +539,7 @@ class FusedDistFeature(DistFeature):
         self,
         ids: Int64[torch.Tensor, "num_ids"],
         input_type: Optional[Union[NodeType, EdgeType]] = None,
+        timings: Optional[FeatureFetchTimings] = None,
     ) -> torch.futures.Future[
         list[
             tuple[
@@ -496,6 +560,8 @@ class FusedDistFeature(DistFeature):
         Args:
             ids: Ids to look up.
             input_type: Node or edge type of the ids for heterogeneous data.
+            timings: If given, receives the issue time, the remote rows and requests, the reply bytes and the time the
+                replies arrived. With ``None`` no clock is read.
 
         Returns:
             A future of one ``(rows, positions)`` pair per remote partition that owns some of ``ids``, in partition
@@ -504,28 +570,14 @@ class FusedDistFeature(DistFeature):
         assert self.rpc_callee_id is not None, (
             "Remote feature lookup is disabled in 'local_only' mode."
         )
+        issue_start = 0.0
+        if timings is not None:
+            issue_start = time.perf_counter()
         _, pb = self._get_local_store(input_type)
         ids = ids.to(pb.device)
-        partition_ids: Integer[torch.Tensor, "num_ids"] = pb[ids].cpu()
         # GiGL: remote ids whose rows are cached locally are routed as local, so they are not requested, and are
         # answered from the cached rows.
-        cached_reply: Optional[
-            tuple[
-                UInt8[torch.Tensor, "_num_selected row_bytes"],
-                Int64[torch.Tensor, "_num_selected"],
-            ]
-        ] = None
-        cached_rows = self._cached_rows.get(input_type)
-        if cached_rows is not None and cached_rows.keys.numel() > 0:
-            hit_positions, cached_index = _find_cached_rows(
-                cached_rows,
-                ids.cpu(),
-                partition_ids,
-                partition_ids != self.partition_idx,
-            )
-            if hit_positions.numel() > 0:
-                partition_ids[hit_positions] = self.partition_idx
-                cached_reply = (cached_rows.rows[cached_index], hit_positions)
+        partition_ids, cached_reply = self.route_with_cached_rows(ids, input_type)
         futs: list[
             torch.futures.Future[UInt8[torch.Tensor, "_num_selected row_bytes"]]
         ] = []
@@ -547,6 +599,11 @@ class FusedDistFeature(DistFeature):
                 args = (remote_ids.cpu(), input_type)
                 futs.append(rpc_request_async(to_worker, self.rpc_callee_id, args=args))
             indexes.append(remote_index)
+            if timings is not None:
+                timings.add("feat_remote_rows", remote_ids.shape[0])
+                timings.add("feat_requests", 1)
+        if timings is not None:
+            timings.add("feat_issue_ms", (time.perf_counter() - issue_start) * 1e3)
         collect_fut = torch.futures.collect_all(futs)
         res_fut: torch.futures.Future[
             list[
@@ -563,6 +620,13 @@ class FusedDistFeature(DistFeature):
                 result = [
                     (fut.wait(), indexes[i]) for i, fut in enumerate(collect_fut.wait())
                 ]
+                if timings is not None and result:
+                    timings.mark_remote_done(time.perf_counter())
+                    for reply_rows, _reply_positions in result:
+                        timings.add(
+                            "feat_reply_mb",
+                            reply_rows.numel() * reply_rows.element_size() / 2**20,
+                        )
                 # GiGL: the cached rows are one more reply, stitched like any remote one.
                 if cached_reply is not None:
                     result.append(cached_reply)
@@ -579,6 +643,7 @@ class FusedDistFeature(DistFeature):
         self,
         ids: Int64[torch.Tensor, "num_ids"],
         input_type: Optional[Union[NodeType, EdgeType]] = None,
+        timings: Optional[FeatureFetchTimings] = None,
     ) -> torch.futures.Future[
         tuple[
             Float[torch.Tensor, "num_ids raw_dim"],
@@ -591,14 +656,22 @@ class FusedDistFeature(DistFeature):
         Args:
             ids: Ids to look up.
             input_type: Node or edge type of the ids for heterogeneous data.
+            timings: If given, receives the components of this lookup (see ``FeatureFetchTimings``).
+                With ``None`` no clock is read.
 
         Returns:
             A future of the ``[len(ids), raw_dim]`` raw matrix, the ``[len(ids), packed_dim]`` sidecar rows and the
             ``[len(ids), label_dim]`` node label rows. The sidecar rows are ``None`` if the type has no sidecar and the
             node label rows are ``None`` if it has no labels.
         """
-        remote_future = self._remote_selecting_get(ids, input_type)
+        remote_future = self._remote_selecting_get(ids, input_type, timings)
+        local_start = 0.0
+        if timings is not None:
+            local_start = time.perf_counter()
         local_rows, local_index = self._local_selecting_get(ids, input_type)
+        if timings is not None:
+            timings.add("feat_local_ms", (time.perf_counter() - local_start) * 1e3)
+            timings.add("feat_local_rows", local_index.numel())
         result_future: torch.futures.Future[
             tuple[
                 Float[torch.Tensor, "num_ids raw_dim"],
@@ -609,9 +682,15 @@ class FusedDistFeature(DistFeature):
 
         def on_done(*_: object) -> None:
             try:
-                result = self._stitch_fused(
-                    ids, local_rows, local_index, remote_future.wait()
-                )
+                remotes = remote_future.wait()
+                if timings is None or not remotes:
+                    result = self._stitch_fused(ids, local_rows, local_index, remotes)
+                else:
+                    stitch_start = time.perf_counter()
+                    result = self._stitch_fused(ids, local_rows, local_index, remotes)
+                    timings.add(
+                        "feat_copy_ms", (time.perf_counter() - stitch_start) * 1e3
+                    )
             except Exception as e:
                 # torch types set_exception as taking the result type, not an exception.
                 result_future.set_exception(e)  # ty: ignore[invalid-argument-type]
