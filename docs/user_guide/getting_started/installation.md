@@ -103,9 +103,21 @@ Below we provide two ways to bootstrap an environment for using and/or developin
       See: https://formulae.brew.sh/formula/make
 
 
-  5. Follow the glcoud cli install [instructions](https://cloud.google.com/sdk/docs/install)
+  5. Install the Asio C++ headers, which the gigl-core build needs.
 
-  6. Then, setup your gcloud environment:
+      **Linux:**
+      ```bash
+      sudo apt-get install libasio-dev
+      ```
+
+      **MAC:**
+      ```bash
+      brew install asio
+      ```
+
+  6. Follow the glcoud cli install [instructions](https://cloud.google.com/sdk/docs/install)
+
+  7. Then, setup your gcloud environment:
 
     ```bash
     gcloud init # setup glcoud CLI

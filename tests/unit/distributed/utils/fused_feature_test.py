@@ -1,4 +1,6 @@
-from typing import Any, Optional
+import threading
+import time
+from typing import Any, Optional, cast
 from unittest.mock import Mock, patch
 
 import torch
@@ -20,12 +22,17 @@ from graphlearn_torch.utils import id2idx
 from parameterized import parameterized
 
 from gigl.distributed.utils import get_free_port
+from gigl.distributed.utils.feature_fetch_timings import (
+    FEATURE_STATS_KEYS,
+    FeatureFetchTimings,
+)
 from gigl.distributed.utils.fused_feature import (
     CachedFeatureRows,
     FusedDistFeature,
     FusedFeatureStore,
     build_fused_dist_feature,
 )
+from gigl.distributed.utils.sampling_stats import SamplingStats
 from gigl.types.graph import DEFAULT_HOMOGENEOUS_NODE_TYPE
 from tests.test_assets.test_case import TestCase
 
@@ -633,6 +640,139 @@ class FusedDistFeatureStitchTest(TestCase):
         self.assertTrue(torch.equal(stitched_packed, packed[ids]))
         assert stitched_node_labels is not None
         self.assertTrue(torch.equal(stitched_node_labels, node_labels[ids]))
+
+
+def _added_values(stats: Mock) -> dict[str, float]:
+    """The sum of the values added to a mocked ``SamplingStats``, by key."""
+    recorded: dict[str, float] = {}
+    for call in stats.add.call_args_list:
+        key, value = call.args
+        recorded[key] = recorded.get(key, 0.0) + value
+    return recorded
+
+
+class FusedDistFeatureTimingsTest(TestCase):
+    def _feature_and_store(self) -> tuple[FusedDistFeature, FusedFeatureStore]:
+        owner = torch.arange(_NUM_ENTITIES) % 2
+        raw, packed = _features(0)
+        store = _store(raw, packed)
+        router = Mock(spec=RpcDataPartitionRouter)
+        router.get_to_worker.side_effect = lambda partition: partition
+        with patch("gigl.distributed.utils.fused_feature.rpc_register"):
+            feature = FusedDistFeature(2, 0, store, owner, router, torch.device("cpu"))
+        return feature, store
+
+    def test_async_get_records_every_component_with_timings(self) -> None:
+        feature, store = self._feature_and_store()
+        # Ids 5, 7, 7 and 11 are owned by partition 1, ids 0, 2 and 4 by this partition.
+        ids = torch.tensor([5, 0, 7, 7, 2, 11, 4])
+        reply_future: torch.futures.Future = torch.futures.Future()
+        requested: list[Any] = []
+
+        def request(to_worker: int, callee_id: int, args: tuple) -> Any:
+            requested.append((to_worker, args))
+            return reply_future
+
+        timings = FeatureFetchTimings()
+        with patch("gigl.distributed.utils.fused_feature.rpc_request_async", request):
+            result_future = feature.async_get(ids, None, timings)
+            issue_end_seconds = time.perf_counter()
+            self.assertFalse(result_future.done())
+            time.sleep(0.01)
+            reply_future.set_result(store.cpu_get(torch.tensor([5, 7, 7, 11])))
+            raw, packed, _ = result_future.wait()
+        self.assertEqual(len(requested), 1)
+        raw_expected, packed_expected = _features(0)
+        self.assertTrue(torch.equal(raw, raw_expected[ids]))
+        self.assertTrue(torch.equal(cast(torch.Tensor, packed), packed_expected[ids]))
+        stats = Mock(spec=SamplingStats)
+        timings.report(stats, issue_end_seconds)
+        recorded = _added_values(stats)
+        self.assertEqual(set(recorded), set(FEATURE_STATS_KEYS))
+        self.assertEqual(recorded["feat_remote_rows"], 4)
+        self.assertEqual(recorded["feat_local_rows"], 3)
+        self.assertEqual(recorded["feat_requests"], 1)
+        self.assertGreater(recorded["feat_reply_mb"], 0.0)
+        self.assertGreater(recorded["feat_issue_ms"], 0.0)
+        self.assertGreater(recorded["feat_local_ms"], 0.0)
+        self.assertGreater(recorded["feat_copy_ms"], 0.0)
+        # The reply was completed after a 10 ms sleep that started after the issue ended.
+        self.assertGreaterEqual(recorded["feat_wait_ms"], 5.0)
+
+    def test_a_reply_completed_on_another_thread_is_recorded_before_the_result(
+        self,
+    ) -> None:
+        feature, store = self._feature_and_store()
+        ids = torch.tensor([5, 0, 7, 2])
+        reply_future: torch.futures.Future = torch.futures.Future()
+
+        def request(to_worker: int, callee_id: int, args: tuple) -> Any:
+            return reply_future
+
+        def complete_later() -> None:
+            time.sleep(0.02)
+            reply_future.set_result(store.cpu_get(torch.tensor([5, 7])))
+
+        timings = FeatureFetchTimings()
+        with patch("gigl.distributed.utils.fused_feature.rpc_request_async", request):
+            result_future = feature.async_get(ids, None, timings)
+            issue_end_seconds = time.perf_counter()
+            thread = threading.Thread(target=complete_later)
+            thread.start()
+            result_future.wait()
+            # Reported as soon as the result exists, as the sampler does after its await.
+            stats = Mock(spec=SamplingStats)
+            timings.report(stats, issue_end_seconds)
+            thread.join()
+        recorded = _added_values(stats)
+        self.assertGreater(recorded["feat_reply_mb"], 0.0)
+        self.assertGreater(recorded["feat_copy_ms"], 0.0)
+        self.assertGreaterEqual(recorded["feat_wait_ms"], 10.0)
+
+    def test_an_unknown_timing_key_raises(self) -> None:
+        timings = FeatureFetchTimings()
+        with self.assertRaises(ValueError):
+            timings.add("feat_remote_rowz", 1.0)
+        with self.assertRaises(ValueError):
+            timings.add("feat_wait_ms", 1.0)
+
+    def test_report_gives_zero_for_components_that_did_not_happen(self) -> None:
+        feature, _ = self._feature_and_store()
+        ids = torch.tensor([0, 2, 4])
+        timings = FeatureFetchTimings()
+        feature.async_get(ids, None, timings).wait()
+        stats = Mock(spec=SamplingStats)
+        timings.report(stats, time.perf_counter())
+        recorded = _added_values(stats)
+        self.assertEqual(set(recorded), set(FEATURE_STATS_KEYS))
+        self.assertEqual(recorded["feat_local_rows"], 3)
+        for key in (
+            "feat_remote_rows",
+            "feat_requests",
+            "feat_wait_ms",
+            "feat_copy_ms",
+            "feat_reply_mb",
+        ):
+            self.assertEqual(recorded[key], 0.0, key)
+
+    def test_async_get_without_timings_reads_no_clock(self) -> None:
+        feature, store = self._feature_and_store()
+        ids = torch.tensor([5, 0, 7, 2])
+
+        def request(to_worker: int, callee_id: int, args: tuple) -> Any:
+            reply: torch.futures.Future = torch.futures.Future()
+            reply.set_result(store.cpu_get(args[0]))
+            return reply
+
+        with (
+            patch("gigl.distributed.utils.fused_feature.rpc_request_async", request),
+            patch(
+                "gigl.distributed.utils.fused_feature.time.perf_counter",
+                side_effect=AssertionError("a clock was read"),
+            ),
+        ):
+            raw, _, _ = feature.async_get(ids).wait()
+        self.assertEqual(raw.shape[0], 4)
 
 
 class FusedDistFeatureTest(TestCase):

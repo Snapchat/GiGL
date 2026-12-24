@@ -268,14 +268,12 @@ torch::Tensor cumulativeRowWeights(const torch::Tensor& indptr, const torch::Ten
     return cumulative;
 }
 
-void registerCsr(int64_t samplerId,
-                 const std::string& edgeType,
-                 torch::Tensor indptr,
-                 torch::Tensor indices,
-                 std::optional<torch::Tensor> edgeIds,
-                 std::optional<torch::Tensor> edgeWeights,
-                 int64_t compressedIdOffset,
-                 bool withEdge) {
+RegisteredCsr makeRegisteredCsr(torch::Tensor indptr,
+                                torch::Tensor indices,
+                                std::optional<torch::Tensor> edgeIds,
+                                std::optional<torch::Tensor> edgeWeights,
+                                int64_t compressedIdOffset,
+                                bool withEdge) {
     TORCH_CHECK(indptr.device().is_cpu(), "registerCsr: indptr must be on the CPU");
     TORCH_CHECK(indices.device().is_cpu(), "registerCsr: indices must be on the CPU");
     TORCH_CHECK(indptr.dim() == 1, "registerCsr: indptr must be 1-D");
@@ -305,12 +303,28 @@ void registerCsr(int64_t samplerId,
         cumulativeWeights = cumulativeRowWeights(indptr, *edgeWeights);
         TORCH_CHECK(edgeWeights->size(0) == indices.size(0), "registerCsr: edge weights and indices differ in length");
     }
-    auto csr = std::make_shared<const RegisteredCsr>(RegisteredCsr{std::move(indptr),
-                                                                   std::move(indices),
-                                                                   std::move(edgeIds),
-                                                                   std::move(cumulativeWeights),
-                                                                   compressedIdOffset,
-                                                                   withEdge});
+    return RegisteredCsr{std::move(indptr),
+                         std::move(indices),
+                         std::move(edgeIds),
+                         std::move(cumulativeWeights),
+                         compressedIdOffset,
+                         withEdge};
+}
+
+void registerCsr(int64_t samplerId,
+                 const std::string& edgeType,
+                 torch::Tensor indptr,
+                 torch::Tensor indices,
+                 std::optional<torch::Tensor> edgeIds,
+                 std::optional<torch::Tensor> edgeWeights,
+                 int64_t compressedIdOffset,
+                 bool withEdge) {
+    auto csr = std::make_shared<const RegisteredCsr>(makeRegisteredCsr(std::move(indptr),
+                                                                       std::move(indices),
+                                                                       std::move(edgeIds),
+                                                                       std::move(edgeWeights),
+                                                                       compressedIdOffset,
+                                                                       withEdge));
     std::unique_lock<std::shared_mutex> lock(registryMutex());
     registry()[{samplerId, edgeType}] = std::move(csr);
 }

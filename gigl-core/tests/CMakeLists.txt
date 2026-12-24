@@ -2,7 +2,7 @@ include(CheckLanguage)
 check_language(CUDA)
 if(CMAKE_CUDA_COMPILER)
   enable_language(CUDA)
-  set(CMAKE_CUDA_STANDARD 17)
+  set(CMAKE_CUDA_STANDARD 20)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 endif()
 
@@ -24,30 +24,6 @@ fetchcontent_makeavailable(googletest)
 enable_testing()
 
 # ---------------------------------------------------------------------------
-# Torch + kernel library (required by tests that use C++ kernels)
-# ---------------------------------------------------------------------------
-foreach(_prefix IN LISTS CMAKE_PREFIX_PATH)
-  if(NOT TORCH_CMAKE_PREFIX AND EXISTS "${_prefix}/torch/share/cmake")
-    set(TORCH_CMAKE_PREFIX "${_prefix}/torch/share/cmake")
-  endif()
-endforeach()
-find_package(Torch REQUIRED PATHS "${TORCH_CMAKE_PREFIX}")
-
-# Auto-discover all kernel sources under core/. python_*.cpp are pybind11
-# extension entry points that belong to the wheel, not to the test library.
-if(CMAKE_CUDA_COMPILER)
-  file(GLOB_RECURSE _KERNEL_SRCS "${CMAKE_SOURCE_DIR}/core/*.cpp"
-       "${CMAKE_SOURCE_DIR}/core/*.cu")
-else()
-  file(GLOB_RECURSE _KERNEL_SRCS "${CMAKE_SOURCE_DIR}/core/*.cpp")
-endif()
-list(FILTER _KERNEL_SRCS EXCLUDE REGEX ".*/python_[^/]*$")
-
-add_library(gigl_core_kernels STATIC ${_KERNEL_SRCS})
-target_include_directories(gigl_core_kernels PUBLIC "${CMAKE_SOURCE_DIR}/core")
-target_link_libraries(gigl_core_kernels PUBLIC "${TORCH_LIBRARIES}")
-
-# ---------------------------------------------------------------------------
 # Auto-discover test targets
 # ---------------------------------------------------------------------------
 # Any file named *_test.cpp in this directory (or subdirectories) is
@@ -60,16 +36,68 @@ else()
   file(GLOB_RECURSE TEST_SOURCES "*_test.cpp")
 endif()
 
-foreach(test_source ${TEST_SOURCES})
-  # Derive a unique binary name from the path relative to this directory, e.g.:
-  #   foo_test.cpp         → foo_test
-  #   sampling/foo_test.cpp → sampling_foo_test
+# The torch-free tests are built below, under sanitizers; keep them out of the
+# generic loop.
+set(SANITIZED_TEST_REGEX
+    ".*/tests/(networking/[^/]*_test|distributed/[^/]*_messages_test)\\.cpp$")
+set(SANITIZED_TEST_SOURCES ${TEST_SOURCES})
+list(FILTER SANITIZED_TEST_SOURCES INCLUDE REGEX "${SANITIZED_TEST_REGEX}")
+list(FILTER TEST_SOURCES EXCLUDE REGEX "${SANITIZED_TEST_REGEX}")
+
+# Derive a unique binary name from the path relative to this directory, e.g.:
+#   foo_test.cpp          -> foo_test
+#   sampling/foo_test.cpp -> sampling_foo_test
+function(gigl_test_name test_source out_name)
   file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}" "${test_source}")
-  string(REPLACE "/" "_" test_name "${_rel}")
-  string(REGEX REPLACE "\\.[^.]+$" "" test_name "${test_name}")
+  string(REPLACE "/" "_" _name "${_rel}")
+  string(REGEX REPLACE "\\.[^.]+$" "" _name "${_name}")
+  set(${out_name} "${_name}" PARENT_SCOPE)
+endfunction()
+
+foreach(test_source ${TEST_SOURCES})
+  gigl_test_name("${test_source}" test_name)
   add_executable(${test_name} ${test_source})
   target_link_libraries(${test_name} GTest::gtest_main gigl_core_kernels)
   # add_test registers the binary with CTest. Each *_test binary is one
   # CTest entry; GoogleTest itself reports individual TEST() results inside it.
   add_test(NAME ${test_name} COMMAND ${test_name})
 endforeach()
+
+# ---------------------------------------------------------------------------
+# The transport and the task messages alone, built with AddressSanitizer and
+# UBSan so a decoder over-read or undefined behavior fails the test. Neither the
+# library nor its tests link gigl_core_kernels or torch, which keeps these
+# sources free of torch.
+# ---------------------------------------------------------------------------
+file(
+  GLOB _SANITIZED_SRCS CONFIGURE_DEPENDS
+  "${PROJECT_SOURCE_DIR}/core/networking/*.cpp"
+  "${PROJECT_SOURCE_DIR}/core/distributed/neighbor_messages.cpp"
+  "${PROJECT_SOURCE_DIR}/core/distributed/feature_messages.cpp")
+set(_SANITIZER_FLAGS -fsanitize=address,undefined -fno-omit-frame-pointer)
+add_library(gigl_networking_sanitized STATIC ${_SANITIZED_SRCS})
+target_include_directories(
+  gigl_networking_sanitized
+  PUBLIC "${PROJECT_SOURCE_DIR}/core" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(
+  gigl_networking_sanitized
+  PUBLIC
+    -g -O1 -Wall -Wextra ${_SANITIZER_FLAGS} -fno-sanitize-recover=undefined)
+target_link_options(gigl_networking_sanitized PUBLIC ${_SANITIZER_FLAGS})
+target_link_libraries(
+  gigl_networking_sanitized
+  PUBLIC gigl_asio Threads::Threads)
+
+foreach(test_source ${SANITIZED_TEST_SOURCES})
+  gigl_test_name("${test_source}" test_name)
+  add_executable(${test_name} ${test_source})
+  target_link_libraries(
+    ${test_name}
+    PRIVATE gigl_networking_sanitized GTest::gtest_main)
+  add_test(NAME ${test_name} COMMAND ${test_name})
+endforeach()
+
+# The layering test reads the #include lines of the sources.
+target_compile_definitions(
+  networking_layering_test
+  PRIVATE GIGL_CORE_SOURCE_DIR="${PROJECT_SOURCE_DIR}/core")

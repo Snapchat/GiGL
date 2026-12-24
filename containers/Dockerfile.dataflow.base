@@ -23,6 +23,7 @@ RUN apt-get update && apt-get install -y \
     git \
     wget \
     cmake \
+    libasio-dev \
     iputils-ping \
     curl \
     && apt-get clean \

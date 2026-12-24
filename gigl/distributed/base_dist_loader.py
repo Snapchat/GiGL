@@ -8,6 +8,8 @@ Subclasses GLT's DistLoader and handles:
 - Graph Store mode: barrier loop + async RPC dispatch + channel creation
 """
 
+import os
+import socket
 import sys
 import time
 from collections import Counter
@@ -39,6 +41,14 @@ import gigl.distributed.utils
 from gigl.common.logger import Logger
 from gigl.distributed.constants import (
     DEFAULT_MASTER_INFERENCE_PORT,
+    FEATURE_TRANSPORT_ENV,
+    NATIVE_NEIGHBOR_LOOKUP_ENV,
+    PPR_NEIGHBOR_TRANSPORT_ENV,
+    FeatureTransport,
+    NeighborTransport,
+    resolve_feature_transport,
+    resolve_native_neighbor_lookup,
+    resolve_ppr_neighbor_transport,
     sampling_rpc_init_timeout_seconds,
 )
 from gigl.distributed.dist_context import DistributedContext
@@ -71,6 +81,11 @@ from gigl.distributed.utils.neighborloader import (
     extract_edge_type_metadata,
     patch_fanout_for_sampling,
     strip_non_ppr_edge_types,
+)
+from gigl.distributed.utils.sampling_stats import (
+    SamplingStats,
+    sampling_stats_every_n_batches,
+    tensor_map_bytes,
 )
 from gigl.env.constants import GIGL_ENABLE_PERF_MONITORING, is_env_flag_enabled
 from gigl.src.common.utils.metrics_service_provider import get_metrics_service_instance
@@ -404,6 +419,17 @@ class BaseDistLoader(DistLoader):
         self._num_recv = 0
         self._epoch = 0
 
+        # Opt-in consumer-side statistics (``GIGL_SAMPLING_STATS_EVERY_N_BATCHES``); ``None`` leaves ``__next__`` on
+        # GLT's path. What they report: gigl/distributed/utils/sampling_stats.py.
+        self._loader_stats: Optional[SamplingStats] = None
+        every_n_batches = sampling_stats_every_n_batches()
+        if every_n_batches > 0:
+            self._loader_stats = SamplingStats(
+                "GLT_LOADER_STATS",
+                every_n_batches=every_n_batches,
+                scope=f"rank={runtime.rank} local_rank={runtime.local_rank} pid={os.getpid()} host={socket.gethostname()}",
+            )
+
         # --- Mode-specific attributes and connection initialization ---
         if (
             isinstance(dataset, DistDataset)
@@ -656,7 +682,60 @@ class BaseDistLoader(DistLoader):
         Returns:
             A fully constructed DistSamplingProducer, ready to be passed to
             ``_init_colocated_connections``.
+
+        Raises:
+            ValueError: If ``sampler_options`` is PPR and ``GIGL_PPR_NEIGHBOR_TRANSPORT`` is neither
+                ``rpc`` nor ``tcp``, or is ``tcp`` and the dataset has no native neighbor server address (the flag
+                was set after ``build_dataset``) or the sampling config asks for weighted sampling. Both are raised
+                before any sampling worker starts, so a misconfigured job fails at once and not at the worker barrier.
+            ValueError: If ``GIGL_FEATURE_TRANSPORT`` is neither ``rpc`` nor ``tcp``, or is ``tcp`` and the dataset has
+                no native neighbor server address, ``GIGL_NATIVE_NEIGHBOR_LOOKUP`` is off, or a worker device is not
+                the CPU. Raised before the channel is created.
+
+        Note:
+            For PPR, the neighbor transport is resolved here once and handed to every sampling worker of this
+            loader, so it is consistent inside one process. It must also be identical in every process of the job.
+            The producer gets ``None`` for ``rpc``, so the default path builds the same worker arguments as without a
+            native transport.
+
+            The feature transport is resolved the same way for k-hop and PPR samplers. The samplers compare it across
+            ranks themselves, so no extra cross-rank check is made here.
         """
+        feature_transport: Optional[FeatureTransport] = resolve_feature_transport()
+        if feature_transport is FeatureTransport.TCP:
+            if dataset.native_neighbor_server_address is None:
+                raise ValueError(
+                    f"{FEATURE_TRANSPORT_ENV}=tcp, but this dataset has no native neighbor server. The flag "
+                    f"must be set before build_dataset, which starts the server."
+                )
+            if not resolve_native_neighbor_lookup():
+                raise ValueError(
+                    f"{FEATURE_TRANSPORT_ENV}=tcp requires {NATIVE_NEIGHBOR_LOOKUP_ENV} to be on."
+                )
+            for worker_device in worker_options.worker_devices:
+                if worker_device.type != "cpu":
+                    raise ValueError(
+                        f"{FEATURE_TRANSPORT_ENV}=tcp requires CPU sampling devices, got {worker_device}."
+                    )
+            logger.info(
+                f"{FEATURE_TRANSPORT_ENV}=tcp: samplers of this loader fetch remote features over the native TCP "
+                f"servers. {FEATURE_TRANSPORT_ENV} must be identical in every process of the job."
+            )
+        else:
+            feature_transport = None
+        neighbor_transport: Optional[NeighborTransport] = None
+        if isinstance(sampler_options, PPRSamplerOptions):
+            neighbor_transport = resolve_ppr_neighbor_transport()
+            if neighbor_transport is NeighborTransport.TCP:
+                if dataset.native_neighbor_server_address is None:
+                    raise ValueError(
+                        f"{PPR_NEIGHBOR_TRANSPORT_ENV}=tcp, but this dataset has no native neighbor server. The flag "
+                        f"must be set before build_dataset, which starts the server."
+                    )
+                if sampling_config.with_weight:
+                    raise ValueError(
+                        f"{PPR_NEIGHBOR_TRANSPORT_ENV}=tcp does not support weighted sampling: PPR samples uniformly."
+                    )
         channel = BaseDistLoader.create_colocated_channel(
             worker_options,
             channel_name=channel_name,
@@ -674,8 +753,18 @@ class BaseDistLoader(DistLoader):
                     f"Pre-computed degree tensor for PPR sampling with "
                     f"{degree_tensors.size(0)} nodes."
                 )
+            if neighbor_transport is NeighborTransport.TCP:
+                logger.info(
+                    f"{PPR_NEIGHBOR_TRANSPORT_ENV}=tcp: PPR samplers of this loader fetch remote neighbors "
+                    f"over the native TCP servers. {PPR_NEIGHBOR_TRANSPORT_ENV} must be identical in every "
+                    f"process of the job; a process that builds the plain sampler never joins the extra "
+                    f"peer-discovery gather and the job can wait without end."
+                )
+            else:
+                neighbor_transport = None
         else:
             degree_tensors = None
+            neighbor_transport = None
         return DistSamplingProducer(
             data=dataset,
             sampler_input=sampler_input,
@@ -684,6 +773,8 @@ class BaseDistLoader(DistLoader):
             channel=channel,
             sampler_options=sampler_options,
             degree_tensors=degree_tensors,
+            neighbor_transport=neighbor_transport,
+            feature_transport=feature_transport,
         )
 
     @staticmethod
@@ -1205,6 +1296,27 @@ class BaseDistLoader(DistLoader):
             # the message.
             torch.cuda.current_stream().synchronize()
         return super()._collate_fn(msg)
+
+    def __next__(self) -> Union[Data, HeteroData]:
+        """Receive and collate the next batch.
+
+        GLT's ``__next__`` when statistics are off. Otherwise the same two steps are timed: ``recv_wait_ms`` is time
+        blocked on the channel (the sampling workers are the bottleneck when it is large) and ``collate_ms`` covers
+        host-to-device copies, the stream synchronize, and the PyG conversion. ``msg_mb`` is the received message size.
+        """
+        stats = self._loader_stats
+        if stats is None or not self._with_channel:
+            return super().__next__()
+        if self._num_recv == self._num_expected:
+            raise StopIteration
+        with stats.timer("recv_wait_ms"):
+            msg = self._channel.recv()
+        stats.add("msg_mb", tensor_map_bytes(msg) / 2**20)
+        with stats.timer("collate_ms"):
+            result = self._collate_fn(msg)
+        self._num_recv += 1
+        stats.batch_done()
+        return result
 
     # Overwrite DistLoader.__iter__ to so we can use our own __iter__ and rpc calls
     def __iter__(self) -> Self:

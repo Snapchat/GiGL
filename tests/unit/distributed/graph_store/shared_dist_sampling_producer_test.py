@@ -13,7 +13,11 @@ import torch.multiprocessing as mp
 from graphlearn_torch.channel import QueueTimeoutError
 from graphlearn_torch.sampler import NodeSamplerInput, SamplingConfig, SamplingType
 
-from gigl.distributed.constants import SAMPLING_RPC_CHANNELS_ENV
+from gigl.distributed.constants import (
+    FEATURE_TRANSPORT_ENV,
+    PPR_NEIGHBOR_TRANSPORT_ENV,
+    SAMPLING_RPC_CHANNELS_ENV,
+)
 from gigl.distributed.graph_store.shared_dist_sampling_producer import (
     EPOCH_DONE_EVENT,
     ActiveEpochState,
@@ -341,30 +345,9 @@ class DistSamplingProducerTest(TestCase):
         )
         self.assertNotIn(1, backend._channel_sampling_config)
 
-    @patch("gigl.distributed.graph_store.shared_dist_sampling_producer.shutdown_rpc")
-    @patch(
-        "gigl.distributed.graph_store.shared_dist_sampling_producer.init_rpc_from_env"
-    )
-    @patch(
-        "gigl.distributed.graph_store.shared_dist_sampling_producer.init_worker_group"
-    )
-    @patch(
-        "gigl.distributed.graph_store.shared_dist_sampling_producer._set_worker_signal_handlers"
-    )
-    @patch(
-        "gigl.distributed.graph_store.shared_dist_sampling_producer.torch.set_num_threads"
-    )
-    @patch(
-        "gigl.distributed.graph_store.shared_dist_sampling_producer.create_dist_sampler"
-    )
-    def test_worker_unregister_drains_buffered_output_and_waits_for_completion(
+    def _run_worker_unregister_scenario(
         self,
         mock_create_dist_sampler: MagicMock,
-        _mock_set_num_threads: MagicMock,
-        _mock_signal_handlers: MagicMock,
-        _mock_init_worker_group: MagicMock,
-        _mock_init_rpc: MagicMock,
-        _mock_shutdown_rpc: MagicMock,
     ) -> None:
         worker_options = MagicMock()
         worker_options.worker_world_size = 1
@@ -454,13 +437,78 @@ class DistSamplingProducerTest(TestCase):
         worker_thread.join(timeout=5.0)
         self.assertFalse(worker_thread.is_alive())
 
+    @patch("gigl.distributed.graph_store.shared_dist_sampling_producer.shutdown_rpc")
+    @patch(
+        "gigl.distributed.graph_store.shared_dist_sampling_producer.init_rpc_from_env"
+    )
+    @patch(
+        "gigl.distributed.graph_store.shared_dist_sampling_producer.init_worker_group"
+    )
+    @patch(
+        "gigl.distributed.graph_store.shared_dist_sampling_producer._set_worker_signal_handlers"
+    )
+    @patch(
+        "gigl.distributed.graph_store.shared_dist_sampling_producer.torch.set_num_threads"
+    )
+    @patch(
+        "gigl.distributed.graph_store.shared_dist_sampling_producer.create_dist_sampler"
+    )
+    def test_worker_unregister_drains_buffered_output_and_waits_for_completion(
+        self,
+        mock_create_dist_sampler: MagicMock,
+        _mock_set_num_threads: MagicMock,
+        _mock_signal_handlers: MagicMock,
+        _mock_init_worker_group: MagicMock,
+        _mock_init_rpc: MagicMock,
+        _mock_shutdown_rpc: MagicMock,
+    ) -> None:
+        self._run_worker_unregister_scenario(mock_create_dist_sampler)
+
+    @patch("gigl.distributed.graph_store.shared_dist_sampling_producer.shutdown_rpc")
+    @patch(
+        "gigl.distributed.graph_store.shared_dist_sampling_producer.init_rpc_from_env"
+    )
+    @patch(
+        "gigl.distributed.graph_store.shared_dist_sampling_producer.init_worker_group"
+    )
+    @patch(
+        "gigl.distributed.graph_store.shared_dist_sampling_producer._set_worker_signal_handlers"
+    )
+    @patch(
+        "gigl.distributed.graph_store.shared_dist_sampling_producer.torch.set_num_threads"
+    )
+    @patch(
+        "gigl.distributed.graph_store.shared_dist_sampling_producer.create_dist_sampler"
+    )
+    def test_transport_env_vars_do_not_reach_graph_store_samplers(
+        self,
+        mock_create_dist_sampler: MagicMock,
+        _mock_set_num_threads: MagicMock,
+        _mock_signal_handlers: MagicMock,
+        _mock_init_worker_group: MagicMock,
+        _mock_init_rpc: MagicMock,
+        _mock_shutdown_rpc: MagicMock,
+    ) -> None:
+        with patch.dict(
+            os.environ,
+            {PPR_NEIGHBOR_TRANSPORT_ENV: "tcp", FEATURE_TRANSPORT_ENV: "tcp"},
+        ):
+            self._run_worker_unregister_scenario(mock_create_dist_sampler)
+        self.assertGreater(mock_create_dist_sampler.call_count, 0)
+        for call in mock_create_dist_sampler.call_args_list:
+            self.assertNotIn("neighbor_transport", call.kwargs)
+            self.assertNotIn("feature_transport", call.kwargs)
+
 
 class AllToAllRejectionTest(TestCase):
+    # The worker loop's cleanup shuts RPC down. The test process may hold an RPC group that other tests share,
+    # and GLT cannot initialise RPC again after a shutdown.
+    @patch("gigl.distributed.graph_store.shared_dist_sampling_producer.shutdown_rpc")
     @patch(
         "gigl.distributed.graph_store.shared_dist_sampling_producer.init_worker_group"
     )
     def test_shared_worker_rejects_all_to_all(
-        self, _mock_init_worker_group: MagicMock
+        self, _mock_init_worker_group: MagicMock, _mock_shutdown_rpc: MagicMock
     ) -> None:
         worker_options = MagicMock()
         worker_options.worker_world_size = 1
