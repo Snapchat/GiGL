@@ -92,7 +92,13 @@ class NativeFetchDistPPRNeighborSampler(DistPPRNeighborSampler):
                 "NativeFetchDistPPRNeighborSampler does not support weighted sampling: PPR samples uniformly."
             )
         super().__init__(*args, **kwargs)
-        self._build_neighbor_fetch_client()
+        try:
+            self._build_neighbor_fetch_client()
+        except Exception:
+            # The base class may have built a feature client, whose IO thread would otherwise outlive the failed sampler.
+            if self._feature_fetch_client is not None:
+                self._feature_fetch_client.close()
+            raise
 
     def _build_neighbor_fetch_client(self) -> None:
         """Checks the sampler's setup and builds the native neighbor fetch client, after the base class is built.

@@ -423,6 +423,52 @@ class FusedDistFeature(DistFeature):
                 )
         self._cached_rows = rows_by_type
 
+    @property
+    def has_cached_rows(self) -> bool:
+        """Whether rows of other partitions are attached with ``attach_cached_rows``."""
+        return bool(self._cached_rows)
+
+    def route_with_cached_rows(
+        self,
+        ids: Int64[torch.Tensor, "num_ids"],
+        input_type: Optional[Union[NodeType, EdgeType]] = None,
+    ) -> tuple[
+        Integer[torch.Tensor, "num_ids"],
+        Optional[
+            tuple[
+                UInt8[torch.Tensor, "_num_cached row_bytes"],
+                Int64[torch.Tensor, "_num_cached"],
+            ]
+        ],
+    ]:
+        """The owning partition of each id, with the remote ids whose rows are cached routed to this partition.
+
+        Both feature transports call this, so an id with a cached row is never requested from its owner.
+
+        Args:
+            ids: Ids to look up.
+            input_type: Node or edge type of the ids for heterogeneous data.
+
+        Returns:
+            The CPU partition of each id, and the cached served byte rows with their positions in ``ids``, or ``None``
+            if no remote id is cached.
+        """
+        _, pb = self._get_local_store(input_type)
+        partition_ids: Integer[torch.Tensor, "num_ids"] = pb[ids.to(pb.device)].cpu()
+        cached_rows = self._cached_rows.get(input_type)
+        if cached_rows is None or cached_rows.keys.numel() == 0:
+            return partition_ids, None
+        hit_positions, cached_index = _find_cached_rows(
+            cached_rows,
+            ids.cpu(),
+            partition_ids,
+            partition_ids != self.partition_idx,
+        )
+        if hit_positions.numel() == 0:
+            return partition_ids, None
+        partition_ids[hit_positions] = self.partition_idx
+        return partition_ids, (cached_rows.rows[cached_index], hit_positions)
+
     def _stores_by_type(
         self,
     ) -> dict[Optional[Union[NodeType, EdgeType]], FusedFeatureStore]:
@@ -521,26 +567,9 @@ class FusedDistFeature(DistFeature):
         )
         _, pb = self._get_local_store(input_type)
         ids = ids.to(pb.device)
-        partition_ids: Integer[torch.Tensor, "num_ids"] = pb[ids].cpu()
         # GiGL: remote ids whose rows are cached locally are routed as local, so they are not requested, and are
         # answered from the cached rows.
-        cached_reply: Optional[
-            tuple[
-                UInt8[torch.Tensor, "_num_selected row_bytes"],
-                Int64[torch.Tensor, "_num_selected"],
-            ]
-        ] = None
-        cached_rows = self._cached_rows.get(input_type)
-        if cached_rows is not None and cached_rows.keys.numel() > 0:
-            hit_positions, cached_index = _find_cached_rows(
-                cached_rows,
-                ids.cpu(),
-                partition_ids,
-                partition_ids != self.partition_idx,
-            )
-            if hit_positions.numel() > 0:
-                partition_ids[hit_positions] = self.partition_idx
-                cached_reply = (cached_rows.rows[cached_index], hit_positions)
+        partition_ids, cached_reply = self.route_with_cached_rows(ids, input_type)
         futs: list[
             torch.futures.Future[UInt8[torch.Tensor, "_num_selected row_bytes"]]
         ] = []

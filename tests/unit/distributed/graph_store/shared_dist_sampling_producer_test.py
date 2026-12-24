@@ -14,6 +14,7 @@ from graphlearn_torch.channel import QueueTimeoutError
 from graphlearn_torch.sampler import NodeSamplerInput, SamplingConfig, SamplingType
 
 from gigl.distributed.constants import (
+    FEATURE_TRANSPORT_ENV,
     PPR_NEIGHBOR_TRANSPORT_ENV,
     SAMPLING_RPC_CHANNELS_ENV,
 )
@@ -488,11 +489,15 @@ class DistSamplingProducerTest(TestCase):
         _mock_init_rpc: MagicMock,
         _mock_shutdown_rpc: MagicMock,
     ) -> None:
-        with patch.dict(os.environ, {PPR_NEIGHBOR_TRANSPORT_ENV: "tcp"}):
+        with patch.dict(
+            os.environ,
+            {PPR_NEIGHBOR_TRANSPORT_ENV: "tcp", FEATURE_TRANSPORT_ENV: "tcp"},
+        ):
             self._run_worker_unregister_scenario(mock_create_dist_sampler)
         self.assertGreater(mock_create_dist_sampler.call_count, 0)
         for call in mock_create_dist_sampler.call_args_list:
             self.assertNotIn("neighbor_transport", call.kwargs)
+            self.assertNotIn("feature_transport", call.kwargs)
 
 
 class AllToAllRejectionTest(TestCase):

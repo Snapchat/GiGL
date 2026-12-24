@@ -10,7 +10,9 @@ import torch
 from absl.testing import absltest
 
 from gigl.distributed.constants import (
+    FEATURE_TRANSPORT_ENV,
     PPR_NEIGHBOR_TRANSPORT_ENV,
+    FeatureTransport,
     NeighborTransport,
 )
 from gigl.distributed.sampler_options import (
@@ -61,6 +63,7 @@ class CreateDistSamplerTransportTest(TestCase):
         self,
         sampler_options: KHopNeighborSamplerOptions | PPRSamplerOptions,
         neighbor_transport: Optional[NeighborTransport] = None,
+        feature_transport: Optional[FeatureTransport] = None,
     ) -> None:
         create_dist_sampler(
             data=self._data,
@@ -71,6 +74,7 @@ class CreateDistSamplerTransportTest(TestCase):
             degree_tensors=self._degree_tensors,
             current_device=torch.device("cpu"),
             neighbor_transport=neighbor_transport,
+            feature_transport=feature_transport,
         )
 
     def test_create_dist_sampler_builds_the_native_fetch_sampler_only_when_asked(
@@ -112,6 +116,36 @@ class CreateDistSamplerTransportTest(TestCase):
             python_sampler.assert_not_called()
             native_sampler.assert_not_called()
             khop_sampler.assert_called_once()
+
+    def test_create_dist_sampler_passes_the_feature_transport_only_when_set(
+        self,
+    ) -> None:
+        for sampler_options, sampler_path in (
+            (
+                KHopNeighborSamplerOptions(num_neighbors=[2]),
+                "gigl.distributed.utils.dist_sampler.DistNeighborSampler",
+            ),
+            (
+                PPRSamplerOptions(),
+                "gigl.distributed.utils.dist_sampler.DistPPRNeighborSampler",
+            ),
+        ):
+            with patch(sampler_path) as sampler_class:
+                self._create(sampler_options)
+                default_kwargs = sampler_class.call_args.kwargs
+                self.assertNotIn("feature_transport", default_kwargs)
+
+                sampler_class.reset_mock()
+                with patch.dict(os.environ, {FEATURE_TRANSPORT_ENV: "tcp"}):
+                    self._create(sampler_options)
+                self.assertEqual(sampler_class.call_args.kwargs, default_kwargs)
+
+                sampler_class.reset_mock()
+                self._create(sampler_options, feature_transport=FeatureTransport.TCP)
+                self.assertIs(
+                    sampler_class.call_args.kwargs["feature_transport"],
+                    FeatureTransport.TCP,
+                )
 
     def test_importing_the_factory_and_loader_does_not_load_the_native_extension(
         self,
