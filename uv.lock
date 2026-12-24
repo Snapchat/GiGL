@@ -1140,6 +1140,7 @@ dev = [
     { name = "pandas-stubs" },
     { name = "parameterized" },
     { name = "pre-commit" },
+    { name = "protobuf-protoc-bin" },
     { name = "pybind11" },
     { name = "pydata-sphinx-theme" },
     { name = "ruff" },
@@ -1286,6 +1287,7 @@ dev = [
     { name = "pandas-stubs", specifier = "==2.2.2.240807" },
     { name = "parameterized", specifier = "==0.9.0" },
     { name = "pre-commit", specifier = "==3.3.2" },
+    { name = "protobuf-protoc-bin", specifier = "==31.1" },
     { name = "pybind11", specifier = ">=2.12" },
     { name = "pydata-sphinx-theme", specifier = "==0.16.1" },
     { name = "ruff", specifier = "==0.15.10" },
@@ -4081,6 +4083,17 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/9b/ca/25afc144934014700c52e05103c2421997482d561f3101ff352e1292fb81/protobuf-6.33.6-cp39-abi3-manylinux2014_s390x.whl", hash = "sha256:c96c37eec15086b79762ed265d59ab204dabc53056e3443e702d2681f4b39ce3", size = 339381, upload-time = "2026-03-18T19:04:54.616Z" },
     { url = "https://files.pythonhosted.org/packages/16/92/d1e32e3e0d894fe00b15ce28ad4944ab692713f2e7f0a99787405e43533a/protobuf-6.33.6-cp39-abi3-manylinux2014_x86_64.whl", hash = "sha256:e9db7e292e0ab79dd108d7f1a94fe31601ce1ee3f7b79e0692043423020b0593", size = 323436, upload-time = "2026-03-18T19:04:55.768Z" },
     { url = "https://files.pythonhosted.org/packages/c4/72/02445137af02769918a93807b2b7890047c32bfb9f90371cbc12688819eb/protobuf-6.33.6-py3-none-any.whl", hash = "sha256:77179e006c476e69bf8e8ce866640091ec42e1beb80b213c3900006ecfba6901", size = 170656, upload-time = "2026-03-18T19:04:59.826Z" },
+]
+
+[[package]]
+name = "protobuf-protoc-bin"
+version = "31.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/39/d8/ec0947b2a6f792bb50d0543c5f8b0fffb363b4dc7651ffeb8e7e3efcd1fc/protobuf_protoc_bin-31.1.tar.gz", hash = "sha256:3017851300dc5ffee6ed423651186d6e8a413dc2597215568a0b328bec429f5b", size = 8502, upload-time = "2025-05-29T05:55:31.582Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/8b/0e/5661ac406d1ef3209ae9de41544d364139604a9e635dc511ab8b5c8ea0e3/protobuf_protoc_bin-31.1-py2.py3-none-macosx_10_13_universal2.whl", hash = "sha256:8d31c31e6094bd6726506e55df9af9846ddca23a7a9a635a1cac70b3def9d72a", size = 2607995, upload-time = "2025-05-29T05:55:27.052Z" },
+    { url = "https://files.pythonhosted.org/packages/e3/67/297a81ba9c0a1510461d5ffe2ee0d18ee77eae512b6e609a28dac7e36848/protobuf_protoc_bin-31.1-py2.py3-none-manylinux_2_24_x86_64.whl", hash = "sha256:35f1f65eb2f4ee29c1ebf4aea46f3696f5e3a69be8727bb743a726c78f637f57", size = 3525981, upload-time = "2025-05-29T05:55:28.818Z" },
+    { url = "https://files.pythonhosted.org/packages/75/2c/7133704d7b581e1decd58a588c36a19ec9318ddde9a92e48ae3e5cd896e3/protobuf_protoc_bin-31.1-py2.py3-none-win_amd64.whl", hash = "sha256:7bb451a4835989c2272643b6770da079a4b0935a1f4ff0d772a5a6731762b715", size = 3379695, upload-time = "2025-05-29T05:55:30.445Z" },
 ]
 
 [[package]]

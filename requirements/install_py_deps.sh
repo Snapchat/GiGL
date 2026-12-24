@@ -3,7 +3,7 @@ set -e
 set -x
 
 DEV=0  # Flag to install dev dependencies.
-# Flag to skip installing GiGL lib dependencies, i.e. only dev tools will be installed if DEV=1.
+# Flag to skip installing GiGL lib dependencies, i.e. only uv will be installed.
 SKIP_GIGL_LIB_DEPS_INSTALL=0
 # Flag to skip GLT post install. Note: if SKIP_GIGL_LIB_DEPS_INSTALL=1,
 # GLT will never be installed (i.e. SKIP_GLT_POST_INSTALL flag will be treated as set to 1)
@@ -84,28 +84,6 @@ install_uv() {
     export PATH="$UV_INSTALL_DIR:$PATH"
 }
 
-install_dev_tools() {
-    echo "Setting up required dev tooling"
-    # Install tools needed to run spark/scala code
-    mkdir -p tools/python_protoc
-
-    echo "Installing tooling for python protobuf"
-    # https://github.com/protocolbuffers/protobuf/releases/tag/v3.19.6
-    # This version should be smaller than the one used by client i.e. the protobuf client version specified in
-    # pyproject.toml file should be >= v3.19.6
-    # TODO (svij-sc): update protoc + protobuff
-    if is_running_on_mac;
-    then
-        curl -L -o tools/python_protoc/python_protoc_3_19_6.zip "https://github.com/protocolbuffers/protobuf/releases/download/v3.19.6/protoc-3.19.6-osx-x86_64.zip"
-    else
-        curl -L -o tools/python_protoc/python_protoc_3_19_6.zip "https://github.com/protocolbuffers/protobuf/releases/download/v3.19.6/protoc-3.19.6-linux-x86_64.zip"
-    fi
-    unzip -o tools/python_protoc/python_protoc_3_19_6.zip -d tools/python_protoc
-    rm tools/python_protoc/python_protoc_3_19_6.zip
-
-    echo "Finished setting up required dev tooling"
-}
-
 install_gigl_lib_deps() {
     echo "Installing GiGL lib"
     extra_deps=("experimental" "transform")
@@ -157,11 +135,6 @@ install_gigl_lib_deps() {
 ### Main Script ###
 main() {
     install_uv
-
-    if [[ $DEV -eq 1 ]]
-    then
-        install_dev_tools
-    fi
 
     if [[ $SKIP_GIGL_LIB_DEPS_INSTALL -eq 0 ]]
     then

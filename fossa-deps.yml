@@ -13,7 +13,7 @@ referenced-dependencies:
   version: "v0.2.4"
 - type: git
   name: https://github.com/protocolbuffers/protobuf
-  version: "v3.19.6"
+  version: "v31.1"
 - type: git
   name: https://github.com/scalapb/ScalaPB
   version: "v0.11.14"
