@@ -120,6 +120,9 @@ if(_PYTHON_SRCS)
     target_compile_definitions(
       "${_name}"
       PRIVATE "TORCH_EXTENSION_NAME=${_name}")
+    target_include_directories(
+      "${_name}"
+      PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core")
     # Install into gigl_core/ so the .so is importable as gigl_core.<name>.
     install(TARGETS "${_name}" DESTINATION gigl_core)
   endforeach()

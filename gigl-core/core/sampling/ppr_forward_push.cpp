@@ -1,5 +1,6 @@
 #include "ppr_forward_push.h"
 #include "typed_ppr_feature_layout.h"
+#include "utils/tensor.h"
 
 #include <torch/torch.h>
 
@@ -255,7 +256,7 @@ std::optional<std::unordered_map<int32_t, torch::Tensor>> PPRForwardPush::drainQ
     std::unordered_map<int32_t, torch::Tensor> result;
     for (const auto& [edgeTypeId, nodeSet] : nodesToLookup) {
         std::vector<int64_t> nodeIdsToLookup(nodeSet.begin(), nodeSet.end());
-        result[edgeTypeId] = torch::tensor(nodeIdsToLookup, torch::kLong);
+        result[edgeTypeId] = tensorFromVector(std::move(nodeIdsToLookup));
     }
     return result;
 }
@@ -335,7 +336,7 @@ TypedPPRQueueDrainResult drainTypedPPRChannelQueues(const std::vector<PPRForward
 
     for (const auto& [edgeTypeId, unionedSourceNodeIds] : unionedSourceNodeIdsByEdgeTypeId) {
         std::vector<int64_t> nodeIdsToLookup(unionedSourceNodeIds.begin(), unionedSourceNodeIds.end());
-        queueDrainResult.unionedNodeIdsByEdgeTypeId[edgeTypeId] = torch::tensor(nodeIdsToLookup, torch::kLong);
+        queueDrainResult.unionedNodeIdsByEdgeTypeId[edgeTypeId] = tensorFromVector(std::move(nodeIdsToLookup));
     }
     return queueDrainResult;
 }
@@ -552,18 +553,6 @@ std::vector<SelectedNodes> buildSelectedNodesByNodeType(
         }
     }
     return selectedNodesByNodeType;
-}
-
-// Wraps a vector's heap buffer as an int64 tensor without copying. The tensor owns the vector.
-// TODO: Make this generic over the element type, move it above its first user, and use it for
-// the other returned tensors in this file, which copy through torch::tensor(vector) today.
-torch::Tensor tensorFromVector(std::vector<int64_t>&& values) {
-    auto* const owner = new std::vector<int64_t>(std::move(values));
-    return torch::from_blob(
-        owner->data(),
-        {static_cast<int64_t>(owner->size())},
-        [owner](void*) { delete owner; },
-        torch::TensorOptions().dtype(torch::kLong));
 }
 
 struct EdgeTypeBuffers {
@@ -1064,12 +1053,12 @@ PPRExtractResult PPRForwardPush::extractTopKWithResidualTopUp(int32_t maxPPRNode
             validCounts.push_back(static_cast<int64_t>(selectedPairs.size()));
         }
 
-        auto flatWeights = torch::tensor(flatFeatureValues, torch::kDouble)
+        auto flatWeights = tensorFromVector(std::move(flatFeatureValues))
                                .reshape({static_cast<int64_t>(flatIds.size()), /*numEdgeAttrFeatures=*/2});
-        extractedPPRByNodeTypeId[nodeTypeId] = {torch::tensor(flatIds, torch::kLong),
+        extractedPPRByNodeTypeId[nodeTypeId] = {tensorFromVector(std::move(flatIds)),
                                                 flatWeights,
-                                                torch::tensor(validCounts, torch::kLong),
-                                                torch::tensor(flatIsExpanded, torch::kLong)};
+                                                tensorFromVector(std::move(validCounts)),
+                                                tensorFromVector(std::move(flatIsExpanded))};
     }
     return extractedPPRByNodeTypeId;
 }
@@ -1178,13 +1167,13 @@ PPRExtractResult extractTypedTopKWithResidualTopUp(const std::vector<PPRForwardP
         }
 
         auto flatWeights =
-            torch::tensor(flatFeatureValues, torch::kDouble)
+            tensorFromVector(std::move(flatFeatureValues))
                 .reshape({static_cast<int64_t>(flatIds.size()), static_cast<int64_t>(numEdgeAttrFeatures)});
         extractedTypedPPRByNodeTypeId[nodeTypeId] = {
-            torch::tensor(flatIds, torch::kLong),
+            tensorFromVector(std::move(flatIds)),
             flatWeights,
-            torch::tensor(validCounts, torch::kLong),
-            torch::tensor(flatIsExpanded, torch::kLong),
+            tensorFromVector(std::move(validCounts)),
+            tensorFromVector(std::move(flatIsExpanded)),
         };
     }
 
